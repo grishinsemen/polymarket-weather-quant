@@ -37,6 +37,8 @@ from weather_quant.strategy.engine import (
     v3_1_multi_kelly_strict_manifest,
     v3_multi_kelly_strict_manifest,
     v5_multi_kelly_strict_manifest,
+    v6_1_multi_kelly_strict_manifest,
+    v6_multi_kelly_strict_manifest,
 )
 from weather_quant.strategy.kelly import (
     baker_mchale_shrinkage,
@@ -1354,5 +1356,21 @@ async def test_no_only_flag_side_specific_spread_inside_and_roi_ranking() -> Non
         ) > engine_roi._candidate_score(
             type("_C", (), {"edge": 0.10, "limit": 0.70})()
         )
+
+        # 3) Ensure seeded kelly-multi-strict-v6 matches manifest byte-for-byte
+        registered_v6 = await store.register_strategy_version(v6_multi_kelly_strict_manifest(t_open))
+        assert registered_v6.strategy_version == "kelly-multi-strict-v6"
+        assert registered_v6.is_active is False
+        assert registered_v6.config_json["enable_buy_yes"] is False
+        assert registered_v6.config_json["taker_no_only"] is True
+        assert registered_v6.config_json["spread_inside_edge_share"] == 0.0
+
+        # 4) Ensure seeded kelly-multi-strict-v6.1 matches manifest byte-for-byte
+        registered_v61 = await store.register_strategy_version(v6_1_multi_kelly_strict_manifest(t_open))
+        assert registered_v61.strategy_version == "kelly-multi-strict-v6.1"
+        assert registered_v61.is_active is False
+        assert registered_v61.config_json["rank_candidates_by_roi"] is True
+        assert registered_v61.config_json["enable_buy_yes"] is False
+        assert registered_v61.config_json["spread_inside_edge_share"] == 0.0
     finally:
         await db.close()

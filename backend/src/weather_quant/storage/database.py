@@ -238,8 +238,30 @@ class Database:
             await self._conn.execute("PRAGMA journal_mode = WAL")
         await self._conn.executescript(SCHEMA_SQL)
         await self._migrate_columns()
+        await self._ensure_indexes()
         await self._seed_default_versions()
         await self._conn.commit()
+
+    async def _ensure_indexes(self) -> None:
+        """Idempotently create query/prune performance indexes after column migrations."""
+        await self.conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_predictions_event_model_ts
+                ON predictions(event_id, model_version, computed_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_predictions_model_event_ts
+                ON predictions(model_version, event_id, computed_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_predictions_computed_at
+                ON predictions(computed_at_utc);
+            CREATE INDEX IF NOT EXISTS idx_metar_station_obs
+                ON metar_observations(station_icao, is_routine, observed_at_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_orders_status
+                ON orders(status, event_id);
+            CREATE INDEX IF NOT EXISTS idx_positions_status
+                ON positions(status, event_id);
+            CREATE INDEX IF NOT EXISTS idx_fills_event_bucket_side
+                ON fills(event_id, bucket_id, side, outcome_side, filled_at_utc);
+            """
+        )
 
     async def connect_readonly(self) -> None:
         """Open an existing SQLite database strictly read-only (zero write locks)."""
@@ -587,6 +609,115 @@ class Database:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                "kelly-multi-strict-v6",
+                "V6 Multi-Outcome Fractional Kelly NO-Only passive quoting + selective NO IOC taker (>=12c outside blackout, no spread-inside)",
+                100.0,
+                0.2,
+                5.0,
+                8.0,
+                0.4,
+                0.05,
+                5.0,
+                30,
+                30,
+                json.dumps(
+                    {
+                        "post_only": True,
+                        "phases": ["PREMARKET_ENTRY", "INTRADAY_REPRICING"],
+                        "enable_buy_no": True,
+                        "enable_market_shrinkage": True,
+                        "market_shrinkage_us": 0.30,
+                        "market_shrinkage_intl": 0.15,
+                        "enable_multi_kelly": True,
+                        "enable_blackout_windows": True,
+                        "max_anomaly_divergence": 0.18,
+                        "anomaly_divergence_intraday": True,
+                        "strict_maker_fills": True,
+                        "enforce_fresh_executor_books": True,
+                        "max_order_age_minutes": 45.0,
+                        "crash_cancel_ask_threshold": 0.05,
+                        "crash_cancel_drop_ratio": 0.60,
+                        "spread_inside_edge_share": 0.0,
+                        "spread_inside_min_spread": 0.04,
+                        "spread_inside_max_improve": 0.05,
+                        "spread_inside_reprice_ticks": 2,
+                        "enable_selective_taker": True,
+                        "taker_no_only": True,
+                        "taker_min_net_edge": 0.12,
+                        "taker_max_spread": 0.10,
+                        "cancel_resting_on_blackout": True,
+                        "enable_buy_yes": False,
+                    }
+                ),
+                0,
+                now_iso,
+            ),
+        )
+        await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO strategy_versions (
+                strategy_version, description, reference_bankroll, kelly_fraction,
+                max_bucket_usd, max_city_exposure_usd, intraday_cash_reserve_ratio,
+                min_edge, min_top_liquidity_usd, stale_feed_seconds,
+                cutoff_minutes_before_settlement, config_json, is_active, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "kelly-multi-strict-v6.1",
+                "V6.1 Multi-Outcome Fractional Kelly NO-Only + ROI ranking (edge/limit), no spread-inside, selective NO IOC taker",
+                100.0,
+                0.2,
+                5.0,
+                8.0,
+                0.4,
+                0.05,
+                5.0,
+                30,
+                30,
+                json.dumps(
+                    {
+                        "post_only": True,
+                        "phases": ["PREMARKET_ENTRY", "INTRADAY_REPRICING"],
+                        "enable_buy_no": True,
+                        "enable_market_shrinkage": True,
+                        "market_shrinkage_us": 0.30,
+                        "market_shrinkage_intl": 0.15,
+                        "enable_multi_kelly": True,
+                        "enable_blackout_windows": True,
+                        "max_anomaly_divergence": 0.18,
+                        "anomaly_divergence_intraday": True,
+                        "strict_maker_fills": True,
+                        "enforce_fresh_executor_books": True,
+                        "max_order_age_minutes": 45.0,
+                        "crash_cancel_ask_threshold": 0.05,
+                        "crash_cancel_drop_ratio": 0.60,
+                        "spread_inside_edge_share": 0.0,
+                        "spread_inside_min_spread": 0.04,
+                        "spread_inside_max_improve": 0.05,
+                        "spread_inside_reprice_ticks": 2,
+                        "enable_selective_taker": True,
+                        "taker_no_only": True,
+                        "taker_min_net_edge": 0.12,
+                        "taker_max_spread": 0.10,
+                        "cancel_resting_on_blackout": True,
+                        "enable_buy_yes": False,
+                        "rank_candidates_by_roi": True,
+                    }
+                ),
+                0,
+                now_iso,
+            ),
+        )
+        await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO strategy_versions (
+                strategy_version, description, reference_bankroll, kelly_fraction,
+                max_bucket_usd, max_city_exposure_usd, intraday_cash_reserve_ratio,
+                min_edge, min_top_liquidity_usd, stale_feed_seconds,
+                cutoff_minutes_before_settlement, config_json, is_active, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
                 "kelly-multi-strict-v3.1",
                 (
                     "V3.1 Patch: V3 protections + minimum +4c convergence take-profit "
@@ -722,6 +853,18 @@ class Database:
             rows = await cursor.fetchall()
             return [self._row_to_weather_event(row) for row in rows]
 
+    async def get_weather_event(
+        self, event_id: str, *, active_only: bool = True
+    ) -> WeatherEvent | None:
+        """Fetch a single WeatherEvent by primary key."""
+        sql = "SELECT * FROM weather_events WHERE event_id = ?"
+        if active_only:
+            sql += " AND active = 1"
+        sql += " LIMIT 1"
+        async with self.conn.execute(sql, (event_id,)) as cursor:
+            row = await cursor.fetchone()
+            return None if row is None else self._row_to_weather_event(row)
+
     async def upsert_quarantined_event(self, event: QuarantinedEvent) -> None:
         await self.conn.execute(
             """
@@ -789,22 +932,34 @@ class Database:
         )
         await self.conn.commit()
 
-    async def list_latest_metar_by_station(self) -> dict[str, MetarObservation]:
-        async with self.conn.execute(
+    async def list_latest_metar_by_station(
+        self, *, station_icao: str | None = None
+    ) -> dict[str, MetarObservation]:
+        if station_icao is not None:
+            norm_icao = station_icao.strip().upper()
+            sql = """
+                SELECT * FROM metar_observations
+                WHERE station_icao = ? AND is_routine = 1
+                ORDER BY observed_at_utc DESC, id DESC
+                LIMIT 1
             """
-            SELECT m.*
-            FROM metar_observations m
-            INNER JOIN (
-                SELECT station_icao, MAX(observed_at_utc) AS max_obs
-                FROM metar_observations
-                WHERE is_routine = 1
-                GROUP BY station_icao
-            ) latest
-            ON m.station_icao = latest.station_icao AND m.observed_at_utc = latest.max_obs
-            WHERE m.is_routine = 1
-            ORDER BY m.id DESC
+            params: tuple[Any, ...] = (norm_icao,)
+        else:
+            sql = """
+                SELECT m.*
+                FROM metar_observations m
+                INNER JOIN (
+                    SELECT station_icao, MAX(observed_at_utc) AS max_obs
+                    FROM metar_observations
+                    WHERE is_routine = 1
+                    GROUP BY station_icao
+                ) latest
+                ON m.station_icao = latest.station_icao AND m.observed_at_utc = latest.max_obs
+                WHERE m.is_routine = 1
+                ORDER BY m.id DESC
             """
-        ) as cursor:
+            params = ()
+        async with self.conn.execute(sql, params) as cursor:
             rows = await cursor.fetchall()
             result: dict[str, MetarObservation] = {}
             for row in rows:

@@ -461,6 +461,55 @@ def v5_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> St
     )
 
 
+def v6_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6 ``kelly-multi-strict-v6``: NO-Only passive bid+1t + selective NO IOC taker."""
+    v5_cfg = dict(v5_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6",
+        description="V6 Multi-Outcome Fractional Kelly NO-Only passive quoting + selective NO IOC taker (>=12c outside blackout, no spread-inside)",
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v5_cfg,
+            "enable_buy_yes": False,
+            "spread_inside_edge_share": 0.0,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.1 ``kelly-multi-strict-v6.1``: V6 NO-Only passive+taker ranked by ROI (edge / limit)."""
+    v6_cfg = dict(v6_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.1",
+        description="V6.1 Multi-Outcome Fractional Kelly NO-Only + ROI ranking (edge/limit), no spread-inside, selective NO IOC taker",
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_cfg,
+            "rank_candidates_by_roi": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------
@@ -482,6 +531,11 @@ CREATE TABLE IF NOT EXISTS strategy_state (
     value TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_strategy_audit_decision_ts
+    ON strategy_audit_log(decision, created_at_utc);
+CREATE INDEX IF NOT EXISTS idx_strategy_audit_created_ts
+    ON strategy_audit_log(created_at_utc DESC, audit_id DESC);
 """
 
 PAUSE_KEY = "operator_paused"

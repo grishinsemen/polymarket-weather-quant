@@ -46,6 +46,8 @@ from weather_quant.strategy.engine import (
     v3_1_multi_kelly_strict_manifest,
     v4_multi_kelly_strict_manifest,
     v5_multi_kelly_strict_manifest,
+    v6_1_multi_kelly_strict_manifest,
+    v6_multi_kelly_strict_manifest,
 )
 from weather_quant.strategy.paper_executor import PaperExecutor
 
@@ -96,4 +98,6 @@ __all__ = [
     "v3_1_multi_kelly_strict_manifest",
     "v4_multi_kelly_strict_manifest",
     "v5_multi_kelly_strict_manifest",
+    "v6_1_multi_kelly_strict_manifest",
+    "v6_multi_kelly_strict_manifest",
 ]

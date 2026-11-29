@@ -74,7 +74,11 @@ class AutonomousRuntime:
         self.ws_reaction_cooldown_seconds = max(0.0, float(ws_reaction_cooldown_seconds))
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
-        self._pending_ws_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_ws_event_ids: dict[str, None] = {}
+        self._ws_drain_task: asyncio.Task[None] | None = None
+        self._priority_waiters: int = 0
+        self._priority_clear_event: asyncio.Event = asyncio.Event()
+        self._priority_clear_event.set()
         self._ws_callback_attached: bool = False
         self._ensemble_cache: dict[str, EnsembleSnapshot] = {}
         self._ensemble_warmed_from_archive: bool = False
@@ -410,6 +414,16 @@ class AutonomousRuntime:
 
     async def run_cycle(self) -> dict[str, int]:
         """Run one complete sync -> Parquet -> CLOB -> Probability/MOS -> Strategy -> Alert cycle."""
+        self._priority_waiters += 1
+        self._priority_clear_event.clear()
+        try:
+            return await self._run_cycle_locked()
+        finally:
+            self._priority_waiters = max(0, self._priority_waiters - 1)
+            if self._priority_waiters == 0:
+                self._priority_clear_event.set()
+
+    async def _run_cycle_locked(self) -> dict[str, int]:
         async with self._cycle_lock:
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
@@ -733,15 +747,18 @@ class AutonomousRuntime:
                     await bot.notify_fill(fill, event=event_by_id.get(fill.event_id))
         return signals_count, fills_count
 
+    async def _refresh_watched_event_ids(self, strategy_engine: StrategyEngine) -> None:
+        open_pos = await strategy_engine.store.list_positions(status="OPEN")
+        open_rest = await strategy_engine.store.list_resting_orders()
+        self._watched_event_ids = {p.event_id for p in open_pos} | {o.event_id for o in open_rest}
+
     async def _refresh_reactive_watch_state(
         self,
         events: list[WeatherEvent],
         strategy_engine: StrategyEngine,
     ) -> None:
         self._reactive_events_by_id = {e.event_id: e for e in events}
-        open_pos = await strategy_engine.store.list_positions(status="OPEN")
-        open_rest = await strategy_engine.store.list_resting_orders()
-        self._watched_event_ids = {p.event_id for p in open_pos} | {o.event_id for o in open_rest}
+        await self._refresh_watched_event_ids(strategy_engine)
 
     def _should_react_to_snapshot(self, snap: OrderBookSnapshot, now_utc: datetime) -> bool:
         if not snap.event_id or snap.event_id not in self._reactive_events_by_id:
@@ -755,8 +772,9 @@ class AutonomousRuntime:
         is_watched = snap.event_id in self._watched_event_ids
         is_crash_or_jump = False
         if snap.best_ask is not None and snap.best_ask <= 0.05:
-            is_crash_or_jump = True
-        elif prev_top is not None:
+            if prev_top is None or prev_top[1] is None or prev_top[1] > 0.05:
+                is_crash_or_jump = True
+        if not is_crash_or_jump and prev_top is not None:
             p_bid, p_ask, p_stale = prev_top
             if p_stale != bool(snap.is_stale):
                 is_crash_or_jump = True
@@ -772,16 +790,30 @@ class AutonomousRuntime:
             return False
         return True
 
+    async def _drain_ws_queue(self) -> None:
+        while self._pending_ws_event_ids:
+            if self._priority_waiters > 0:
+                await self._priority_clear_event.wait()
+                continue
+            event_id = next(iter(self._pending_ws_event_ids))
+            self._pending_ws_event_ids.pop(event_id, None)
+            try:
+                await self.react_to_event(event_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("AutonomousRuntime WS reaction failed for %s", event_id)
+
     async def react_to_book_snapshot(self, snap: OrderBookSnapshot) -> bool:
-        """Schedule a debounced StrategyEngine reaction on meaningful live WS orderbook shifts."""
+        """Schedule a coalesced, debounced StrategyEngine reaction on live WS orderbook shifts."""
         clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
         now_utc = ensure_utc(clock.now())
         if not self._should_react_to_snapshot(snap, now_utc):
             return False
         self._last_ws_reaction_utc[snap.event_id] = now_utc
-        task = asyncio.create_task(self.react_to_event(snap.event_id))
-        self._pending_ws_tasks.add(task)
-        task.add_done_callback(self._pending_ws_tasks.discard)
+        self._pending_ws_event_ids[snap.event_id] = None
+        if self._ws_drain_task is None or self._ws_drain_task.done():
+            self._ws_drain_task = asyncio.create_task(self._drain_ws_queue())
         return True
 
     async def react_to_event(self, event_id: str) -> dict[str, int]:
@@ -791,8 +823,9 @@ class AutonomousRuntime:
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
             radar = self.app.state.radar_service
             now_utc = ensure_utc(clock.now())
-            events = await db.list_weather_events(active_only=True)
-            event = next((e for e in events if e.event_id == event_id), None)
+            event = self._reactive_events_by_id.get(event_id)
+            if event is None:
+                event = await db.get_weather_event(event_id, active_only=True)
             if event is None or settlement_close_utc(event) <= now_utc:
                 return {"evaluated": 0, "signals_count": 0, "fills_count": 0, "cancelled_count": 0}
 
@@ -821,7 +854,7 @@ class AutonomousRuntime:
                 )
                 is not None
             }
-            latest_metars = await db.list_latest_metar_by_station()
+            latest_metars = await db.list_latest_metar_by_station(station_icao=event.station.icao)
             latest_metar = latest_metars.get(event.station.icao.upper())
             speci_alerts = getattr(radar, "latest_speci_alerts", None)
             speci_alert = speci_alerts.get(event.station.icao.upper()) if speci_alerts else None
@@ -834,7 +867,7 @@ class AutonomousRuntime:
             )
             bot = getattr(self.app.state, "telegram_bot", None)
             signals_count, fills_count = await self._dispatch_tick_alerts([res], [event], bot)
-            await self._refresh_reactive_watch_state(events, strategy_engine)
+            await self._refresh_watched_event_ids(strategy_engine)
             await radar.broadcast_live_tick(1.0)
             return {
                 "evaluated": 1,
@@ -845,6 +878,16 @@ class AutonomousRuntime:
 
     async def run_metar_poll_once(self) -> dict[str, int]:
         """Lightweight 15-20s METAR/SPECI poll; recomputes & ticks only affected stations on change."""
+        self._priority_waiters += 1
+        self._priority_clear_event.clear()
+        try:
+            return await self._run_metar_poll_once_locked()
+        finally:
+            self._priority_waiters = max(0, self._priority_waiters - 1)
+            if self._priority_waiters == 0:
+                self._priority_clear_event.set()
+
+    async def _run_metar_poll_once_locked(self) -> dict[str, int]:
         async with self._cycle_lock:
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
@@ -1020,14 +1063,16 @@ class AutonomousRuntime:
                 except asyncio.CancelledError:
                     pass
                 setattr(self, task_attr, None)
-        for ws_task in list(self._pending_ws_tasks):
-            if not ws_task.done():
-                ws_task.cancel()
-                try:
-                    await ws_task
-                except BaseException:
-                    pass
-        self._pending_ws_tasks.clear()
+        self._pending_ws_event_ids.clear()
+        if self._ws_drain_task is not None and not self._ws_drain_task.done():
+            self._ws_drain_task.cancel()
+            try:
+                await self._ws_drain_task
+            except BaseException:
+                pass
+        self._ws_drain_task = None
+        self._priority_waiters = 0
+        self._priority_clear_event.set()
 
     async def _loop(self, interval_seconds: int) -> None:
         while True:

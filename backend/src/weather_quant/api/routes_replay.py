@@ -12,7 +12,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from weather_quant.api.routes_clob import get_archive_store, get_clob_stream
@@ -434,6 +434,21 @@ def _countdown(event: WeatherEvent, now: datetime) -> tuple[int, str]:
     return secs, f"{hours}h {mins:02d}m"
 
 
+def _fan_quantiles(
+    trajectories: list[list[float]],
+    unit: str,
+    *,
+    start_idx: int = 0,
+) -> tuple[list[float], list[float], list[float]]:
+    mat = np.asarray([traj[start_idx:] for traj in trajectories], dtype=np.float64)
+    q = np.percentile(mat, [10, 50, 90], axis=0)
+    return (
+        [round(to_event_unit(float(v), unit), 2) for v in q[0]],
+        [round(to_event_unit(float(v), unit), 2) for v in q[1]],
+        [round(to_event_unit(float(v), unit), 2) for v in q[2]],
+    )
+
+
 def _build_ensemble_fan(
     event: WeatherEvent,
     ensemble: EnsembleSnapshot | None,
@@ -487,14 +502,7 @@ def _build_ensemble_fan(
         scale=prob_engine.default_spread_inflation,
     )
 
-    p10: list[float] = []
-    p50: list[float] = []
-    p90: list[float] = []
-    for h_idx in range(len(timestamps)):
-        arr = np.asarray([traj[h_idx] for traj in cal_trajectories], dtype=np.float64)
-        p10.append(round(to_event_unit(float(np.percentile(arr, 10)), event.unit), 2))
-        p50.append(round(to_event_unit(float(np.percentile(arr, 50)), event.unit), 2))
-        p90.append(round(to_event_unit(float(np.percentile(arr, 90)), event.unit), 2))
+    p10, p50, p90 = _fan_quantiles(cal_trajectories, event.unit)
 
     adjusted_p10: list[float | None] = []
     adjusted_p50: list[float | None] = []
@@ -519,16 +527,11 @@ def _build_ensemble_fan(
             len(timestamps) - 1,
         )
         anchor_idx = max(0, first_active - 1) if first_active > 0 and timestamps[first_active] > latest_obs_utc else first_active
-        for h_idx in range(len(timestamps)):
-            if h_idx < anchor_idx:
-                adjusted_p10.append(None)
-                adjusted_p50.append(None)
-                adjusted_p90.append(None)
-            else:
-                arr = np.asarray([traj[h_idx] for traj in shifted_trajs], dtype=np.float64)
-                adjusted_p10.append(round(to_event_unit(float(np.percentile(arr, 10)), event.unit), 2))
-                adjusted_p50.append(round(to_event_unit(float(np.percentile(arr, 50)), event.unit), 2))
-                adjusted_p90.append(round(to_event_unit(float(np.percentile(arr, 90)), event.unit), 2))
+        q10, q50, q90 = _fan_quantiles(shifted_trajs, event.unit, start_idx=anchor_idx)
+        prefix: list[float | None] = [None] * anchor_idx
+        adjusted_p10 = [*prefix, *q10]
+        adjusted_p50 = [*prefix, *q50]
+        adjusted_p90 = [*prefix, *q90]
 
     return EnsembleFanSeries(
         timestamps=timestamps,
@@ -1210,6 +1213,24 @@ def _build_terminal_views(
     model_map = {m.model_version: m for m in model_versions}
     model_rec = model_map.get(selected_mv)
 
+    orders_by_event: dict[str, list[MakerOrder]] = {}
+    for o in orders:
+        if o.model_version == selected_mv and o.strategy_version == selected_sv:
+            orders_by_event.setdefault(o.event_id, []).append(o)
+    fills_by_event: dict[str, list[FillRecord]] = {}
+    for f in fills:
+        if f.model_version == selected_mv and f.strategy_version == selected_sv:
+            fills_by_event.setdefault(f.event_id, []).append(f)
+    positions_by_event: dict[str, list[PositionRecord]] = {}
+    for p in positions:
+        if p.model_version == selected_mv and p.strategy_version == selected_sv:
+            positions_by_event.setdefault(p.event_id, []).append(p)
+    audit_by_event: dict[str, list[TerminalAuditItem]] = {}
+    for a in audit_items:
+        if a.event_id is not None and a.model_version == selected_mv and a.strategy_version == selected_sv:
+            audit_by_event.setdefault(a.event_id, []).append(a)
+    tz_cache: dict[str, Any] = {}
+
     screener: list[ScreenerRow] = []
     xrays: dict[str, CityXRay] = {}
 
@@ -1221,10 +1242,14 @@ def _build_terminal_views(
         prob_map = {b.bucket_id: b for b in snap.buckets} if snap else {}
         books = books_by_event.get(eid, {})
         station_metars = metars_by_station.get(icao, [])
-        try:
-            ev_tz: Any = ZoneInfo(event.station.timezone)
-        except ZoneInfoNotFoundError:
-            ev_tz = timezone.utc
+        tz_key = event.station.timezone
+        ev_tz = tz_cache.get(tz_key)
+        if ev_tz is None:
+            try:
+                ev_tz = ZoneInfo(tz_key)
+            except ZoneInfoNotFoundError:
+                ev_tz = timezone.utc
+            tz_cache[tz_key] = ev_tz
         day_station_metars = [
             m
             for m in station_metars
@@ -1234,26 +1259,10 @@ def _build_terminal_views(
         ]
         latest_metar = day_station_metars[-1] if day_station_metars else None
 
-        ev_orders = [
-            o
-            for o in orders
-            if o.event_id == eid and o.model_version == selected_mv and o.strategy_version == selected_sv
-        ]
-        ev_fills = [
-            f
-            for f in fills
-            if f.event_id == eid and f.model_version == selected_mv and f.strategy_version == selected_sv
-        ]
-        ev_positions = [
-            p
-            for p in positions
-            if p.event_id == eid and p.model_version == selected_mv and p.strategy_version == selected_sv
-        ]
-        ev_audit = [
-            a
-            for a in audit_items
-            if a.event_id == eid and a.model_version == selected_mv and a.strategy_version == selected_sv
-        ]
+        ev_orders = orders_by_event.get(eid, [])
+        ev_fills = fills_by_event.get(eid, [])
+        ev_positions = positions_by_event.get(eid, [])
+        ev_audit = audit_by_event.get(eid, [])
 
         resting_by_bucket = {
             o.bucket_id: o
@@ -1837,8 +1846,54 @@ async def get_terminal_snapshot(
     model_version: str | None = Query(default=None),
     strategy_version: str | None = Query(default=None),
     include_demo: bool = Query(default=True),
-) -> TerminalSnapshotResponse:
+) -> Any:
     """Return complete version-filtered Pro Terminal snapshot (with demo fallback on empty DB)."""
+    db: Database = request.app.state.db
+    clock: Clock = getattr(request.app.state, "clock", None) or SystemClock()
+    if isinstance(clock, SystemClock) and getattr(db, "db_path", None) != ":memory:":
+        cache: dict[tuple[str | None, str | None, bool], tuple[float, str]] = getattr(
+            request.app.state, "_terminal_snapshot_cache", None
+        ) or {}
+        if not hasattr(request.app.state, "_terminal_snapshot_cache"):
+            request.app.state._terminal_snapshot_cache = cache
+        lock: asyncio.Lock | None = getattr(request.app.state, "_terminal_snapshot_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            request.app.state._terminal_snapshot_lock = lock
+        cache_key = (model_version, strategy_version, include_demo)
+        cached = cache.get(cache_key)
+        now_mono = time.monotonic()
+        if cached is not None and (now_mono - cached[0]) < 5.0:
+            return Response(content=cached[1], media_type="application/json")
+        async with lock:
+            cached = cache.get(cache_key)
+            now_mono = time.monotonic()
+            if cached is not None and (now_mono - cached[0]) < 5.0:
+                return Response(content=cached[1], media_type="application/json")
+            resp_obj = await _build_terminal_snapshot_response(
+                request=request,
+                model_version=model_version,
+                strategy_version=strategy_version,
+                include_demo=include_demo,
+            )
+            payload_json = resp_obj.model_dump_json()
+            cache[cache_key] = (time.monotonic(), payload_json)
+            return Response(content=payload_json, media_type="application/json")
+    return await _build_terminal_snapshot_response(
+        request=request,
+        model_version=model_version,
+        strategy_version=strategy_version,
+        include_demo=include_demo,
+    )
+
+
+async def _build_terminal_snapshot_response(
+    *,
+    request: Request,
+    model_version: str | None,
+    strategy_version: str | None,
+    include_demo: bool,
+) -> TerminalSnapshotResponse:
     db: Database = request.app.state.db
     clock: Clock = getattr(request.app.state, "clock", None) or SystemClock()
     now = _ensure_utc(clock.now())
@@ -1979,22 +2034,48 @@ async def get_terminal_snapshot(
         if icao not in metars_by_station:
             metars_by_station[icao] = await list_station_routine_metars(db, icao)
 
+    archive_cache: dict[str, tuple[datetime, Any, Any]] = getattr(
+        request.app.state, "_terminal_archive_fallback_cache", {}
+    )
+    if not hasattr(request.app.state, "_terminal_archive_fallback_cache"):
+        request.app.state._terminal_archive_fallback_cache = archive_cache
+    archive_dir_key = str(getattr(archive_store, "base_dir", ""))
+
     if missing_book_events:
-        missing_set = set(missing_book_events)
-        archived_books = await archive_store.aread_latest_orderbook_snapshots(
-            start_utc=now - timedelta(hours=12),
-            event_ids=missing_set,
-        )
+        missing_set = frozenset(missing_book_events)
+        book_cache_key = f"books:{archive_dir_key}"
+        cached_books = archive_cache.get(book_cache_key)
+        if (
+            cached_books is not None
+            and cached_books[1] == missing_set
+            and timedelta(0) <= (now - cached_books[0]) < timedelta(seconds=60)
+        ):
+            archived_books = cached_books[2]
+        else:
+            archived_books = await archive_store.aread_latest_orderbook_snapshots(
+                start_utc=now - timedelta(hours=12),
+                event_ids=set(missing_set),
+            )
+            archive_cache[book_cache_key] = (now, missing_set, archived_books)
         for b in archived_books:
             if b.event_id in missing_set:
                 books_by_event[b.event_id][b.bucket_id] = b
 
     if missing_ens_events:
-        archived_ens = await archive_store.aread_latest_ensemble_snapshots(
-            start_utc=now - timedelta(days=2),
-            dedupe_by="station",
-            keep="latest",
-        )
+        ens_cache_key = f"ens:{archive_dir_key}"
+        cached_ens_entry = archive_cache.get(ens_cache_key)
+        if (
+            cached_ens_entry is not None
+            and timedelta(0) <= (now - cached_ens_entry[0]) < timedelta(seconds=60)
+        ):
+            archived_ens = cached_ens_entry[2]
+        else:
+            archived_ens = await archive_store.aread_latest_ensemble_snapshots(
+                start_utc=now - timedelta(days=2),
+                dedupe_by="station",
+                keep="latest",
+            )
+            archive_cache[ens_cache_key] = (now, None, archived_ens)
         by_event_id: dict[str, EnsembleSnapshot] = {}
         by_icao: dict[str, EnsembleSnapshot] = {}
         for ens in archived_ens:

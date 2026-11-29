@@ -539,3 +539,127 @@ async def test_reactive_metar_poll_and_ws_book_callback_trigger_without_full_cyc
         await runtime.stop()
     finally:
         await app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_reaction_coalesces_duplicates_yields_to_priority_and_ignores_tail_jitter(
+    tmp_path: Path,
+) -> None:
+    """Coalesce duplicate WS events, preempt for run_cycle/metar, and ignore <=0.05 jitter."""
+    import asyncio
+    from weather_quant.domain.models import OrderBookSnapshot, OrderLevel
+
+    now_utc = datetime(2026, 11, 26, 9, 10, tzinfo=timezone.utc)
+    clock = VirtualClock(now_utc)
+    raw_events = [
+        {
+            "id": f"evt-coal-{idx}",
+            "slug": f"highest-temp-paris-coal-{idx}",
+            "title": "Highest temperature in Paris on November 26?",
+            "description": (
+                "Resolves on routine hourly METAR at Paris-Le Bourget (ICAO: LFPB) "
+                "on November 26, 2026. Tenths of a degree via RMK if available."
+            ),
+            "negRisk": True,
+            "feesEnabled": True,
+            "feeType": "weather_fees",
+            "takerBaseFee": 1000,
+            "makerBaseFee": 0,
+            "markets": [
+                {"id": f"b-c-{idx}-0", "groupItemTitle": "11°C or below", "clobTokenIds": f'["tok-c-{idx}-0","no-c-{idx}-0"]'},
+                {"id": f"b-c-{idx}-1", "groupItemTitle": "12°C", "clobTokenIds": f'["tok-c-{idx}-1","no-c-{idx}-1"]'},
+            ],
+        }
+        for idx in range(4)
+    ]
+    feed = _StubWorldFeed(raw_events, ["METAR LFPB 260800Z 24008KT 9999 SCT030 10/04 Q1016 RMK T01000040"])
+    archive = ParquetArchiveStore(base_dir=tmp_path / "archive_coal")
+    app = create_app(
+        db_path=str(tmp_path / "coalesce.db"),
+        world_feed=feed,
+        clock=clock,
+        enable_background_poll=False,
+    )
+    app.state.parquet_archive = archive
+    app.state.ensemble_fetcher = _StubEnsembleFetcher(now_utc)
+
+    await app.state.db.initialize()
+    try:
+        rt = AutonomousRuntime(app, metar_poll_interval_seconds=20, ws_reaction_cooldown_seconds=2.0)
+        events = [
+            e
+            for e in (await app.state.radar_service.sync_once()).stations
+        ]
+        rt._reactive_events_by_id = {s.event.event_id: s.event for s in events}
+
+        # 1) Crossing into <=0.05 triggers once; subsequent tiny jitter within <=0.05 does NOT trigger
+        def _snap(ev_id: str, tok_id: str, bid: float, ask: float) -> OrderBookSnapshot:
+            return OrderBookSnapshot(
+                event_id=ev_id,
+                bucket_id=tok_id,
+                token_id=tok_id,
+                bids=[OrderLevel(price=bid, size=20.0)],
+                asks=[OrderLevel(price=ask, size=20.0)],
+                best_bid=bid,
+                best_ask=ask,
+                midpoint=round((bid + ask) / 2.0, 4),
+                spread=round(ask - bid, 4),
+                ingested_at_utc=now_utc,
+                is_stale=False,
+            )
+
+        assert rt._should_react_to_snapshot(_snap("evt-coal-0", "tok-c-0-0", 0.02, 0.04), now_utc) is True
+        clock.advance(timedelta(seconds=5))
+        # Tiny jitter while ask stays <= 0.05 (< 2c jump) must be ignored for unwatched events
+        assert rt._should_react_to_snapshot(_snap("evt-coal-0", "tok-c-0-0", 0.015, 0.03), now_utc) is False
+
+        # 2) Priority preemption: while WS events sit in queue, run_metar_poll_once runs before queued tail
+        exec_order: list[str] = []
+        rt._pending_ws_event_ids.clear()
+        orig_react = rt.react_to_event
+
+        async def _slow_react(event_id: str) -> dict[str, int]:
+            exec_order.append(f"ws:{event_id}")
+            await asyncio.sleep(0.02)
+            return await orig_react(event_id)
+
+        rt.react_to_event = _slow_react  # type: ignore[method-assign]
+        orig_metar_locked = rt._run_metar_poll_once_locked
+
+        async def _spy_metar() -> dict[str, int]:
+            exec_order.append("metar_poll")
+            return await orig_metar_locked()
+
+        rt._run_metar_poll_once_locked = _spy_metar  # type: ignore[method-assign]
+
+        # Queue 3 distinct events back-to-back plus a duplicate of evt-coal-1
+        for eid in ("evt-coal-1", "evt-coal-2", "evt-coal-3", "evt-coal-1"):
+            rt._pending_ws_event_ids[eid] = None
+        rt._ws_drain_task = asyncio.create_task(rt._drain_ws_queue())
+        await asyncio.sleep(0.005)  # let first WS item start
+        await rt.run_metar_poll_once()  # must run before remaining queued WS items!
+        if rt._ws_drain_task is not None:
+            await rt._ws_drain_task
+
+        assert exec_order[0] == "ws:evt-coal-1"
+        assert "metar_poll" in exec_order
+        assert exec_order.index("metar_poll") < exec_order.index("ws:evt-coal-3")
+        assert exec_order.count("ws:evt-coal-1") == 1
+
+        # 3) Verify performance indexes exist in sqlite_master
+        await (await rt._get_strategy_engine()).initialize()
+        async with app.state.db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ) as cur:
+            idx_names = {str(r["name"]) for r in await cur.fetchall()}
+        for expected in (
+            "idx_predictions_event_model_ts",
+            "idx_predictions_model_event_ts",
+            "idx_metar_station_obs",
+            "idx_strategy_audit_decision_ts",
+        ):
+            assert expected in idx_names
+
+        await rt.stop()
+    finally:
+        await app.state.db.close()

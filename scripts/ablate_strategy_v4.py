@@ -152,6 +152,17 @@ async def main(suite: str = "full") -> None:
                 },
             ),
         ]
+    elif suite == "v6_roi":
+        v5_cfg = dict(v5_multi_kelly_strict_manifest().config_json)
+        v6_cfg = {**v5_cfg, "enable_buy_yes": False, "spread_inside_edge_share": 0.0}
+        variants = [
+            ("1_v6_baseline", v6_cfg),
+            ("2_v6_roi_ranked", {**v6_cfg, "rank_candidates_by_roi": True}),
+            (
+                "3_v5_nospread_roi",
+                {**v5_cfg, "spread_inside_edge_share": 0.0, "rank_candidates_by_roi": True},
+            ),
+        ]
     elif suite == "no_only":
         v5_cfg = dict(v5_multi_kelly_strict_manifest().config_json)
         variants = [
@@ -322,6 +333,6 @@ async def main(suite: str = "full") -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Contour 2 v4/v5 strategy ablations on shared archive.")
-    parser.add_argument("--suite", choices=("full", "isolate", "v5", "v51", "no_only"), default="full")
+    parser.add_argument("--suite", choices=("full", "isolate", "v5", "v51", "no_only", "v6_roi"), default="full")
     args = parser.parse_args()
     asyncio.run(main(suite=args.suite))
