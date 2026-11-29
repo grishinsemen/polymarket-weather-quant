@@ -18,10 +18,12 @@
 
 Дневные температурные рынки Polymarket (`Weather Event`, разделённые на взаимоисключающие `Bucket`-контракты) часто неэффективны из-за того, что розничные участники смотрят на бытовые прогнозы погоды, игнорируя правила расчёта биржи и микроструктуру стакана:
 
-- **Точный источник истины (`Station` + `Routine METAR`):** расчёт рынка привязан к конкретному аэропорту ICAO (координаты и высота ВПП), а не «центру города». Принимаются только плановые сводки `METAR` (включая десятые доли из секции `RMK`), а внеплановые `SPECI` отбрасываются.
+- **Точный источник истины (`Station` + `Routine METAR`):** расчёт рынка привязан к конкретному аэропорту ICAO (координаты и высота ВПП), а не «центру города». Принимаются только плановые сводки `METAR` (включая десятые доли из секции `RMK`), а внеплановые `SPECI` используются как быстрый защитный триггер отмены ордеров и не попадают в расчётные максимумы.
 - **Отсутствие утечек во времени (Temporal Integrity):** все ML-признаки строятся строго из архивных прогнозов и наблюдений с `timestamp < decision_time`, с хронологическим разбиением выборок (`train < val < test`).
-- **Микроструктура и контроль риска:** торговля ведётся только пассивными `Post-Only` `Maker Order` заявками (`0%` комиссии против taker-комиссий), с `0.2x` Fractional Kelly и жёсткими лимитами (`$5 / Bucket`, `$8 / City Exposure`, `40%` `Intraday Cash Reserve`).
-- **Воспроизводимость решений:** каждое изменение модели или стратегии проверяется через детерминированный `Experiment Replay` по архивам `Parquet` по метрикам `Brier Score`, `Closing Line Value (CLV)`, `Max Drawdown` и `PnL`.
+- **Микроструктура и контроль риска:** базовая ликвидность собирается пассивными `Post-Only` `Maker Order` заявками (`0%` комиссии) с селективным `TAKER_NO_ONLY` (`IOC` при `net_edge_taker >= 12¢` вне `blackout`), `0.2x` Fractional Kelly и жёсткими лимитами (`$5 / Bucket`, `$8 / City Exposure`, `40%` `Intraday Cash Reserve`).
+- **Воспроизводимость решений:** каждое изменение модели или стратегии проверяется через детерминированный `Experiment Replay` по архивам `Parquet` по метрикам `Premarket LogLoss`, `Brier Score`, `Maker CLV 30m` / `Taker Drift 30m`, `Max Drawdown` и `Net PnL` (см. [журнал экспериментов](docs/experiments/README.md)).
+
+> **Текущий боевой стек (LIVE):** вероятностная модель **`emos-student-t-v2`** (`Student-t(7)` EMOS + `Censored-Max` + операционные MOS-якоря NOAA `NBM` / `NWS` / DWD `MOSMIX`) + стратегия **`kelly-multi-strict-v6.1`** (`BUY NO`-Only без переплаты в спред, `TAKER_NO_ONLY`, ранжирование кандидатов по `ROI`).
 
 ## Архитектура системы
 
@@ -73,9 +75,9 @@ flowchart LR
 
 - **Backend (`backend/src/weather_quant/`, Python 3.11 + FastAPI)**:
   - **Discovery & METAR (`discovery/`, `metar/`)**: фильтрация рынков по строгому правилу `Routine METAR` (с отбрасыванием `SPECI` и разбором десятых долей `Remark Tenths`), точные координаты и высота ВПП `Station`, карантин неоднозначных контрактов.
-  - **Hybrid Probability & MOS (`probability/`, `ml/`)**: 3-слойное распределение `Fair Probability` (~120 траекторий `ECMWF` + `GFS` + `ICON`, 30–45-дневный `Station Bias`, внутридневное отсечение невозможных `Bucket` по `Routine METAR`) + квантильные ML-модели (`LightGBM`/`CatBoost`) без утечек во времени.
-  - **Two-Phase Maker Strategy & PaperExecutor (`strategy/`, `clob/`)**: двухфазный жизненный цикл (`Premarket Entry` и `Intraday Repricing`) только через пассивные `Post-Only` `Maker Order` (`0%` комиссии), `0.2x` Fractional Kelly, лимиты `$5 / Bucket`, `$8 / City Exposure`, `40%` `Intraday Cash Reserve`, учёт `Closing Line Value (CLV)`.
-  - **Parquet Archive & Experiment Replay (`archive/`, `replay/`)**: детерминированный прогон кандидатных пар `(Model Version, Strategy Version)` по архивам `Parquet` без затрагивания живой БД.
+  - **Hybrid Probability & MOS (`probability/`, `ml/`, `feeds/`):** `Student-t(7)` EMOS + 3-слойное распределение `Fair Probability` (~120 траекторий `ECMWF` + `GFS` + `ICON`, 30–45-дневный EWMA `Station Bias`, `Censored-Max` по `Routine METAR`, операционные MOS-якоря `NBM`/`NWS`/`MOSMIX`) и квантильные ML-модели (`LightGBM`) без утечек во времени.
+  - **Hybrid Maker/Taker Strategy & PaperExecutor (`strategy/`, `clob/`):** двухфазный жизненный цикл (`Premarket Entry` и `Intraday Repricing`) на базе `kelly-multi-strict-v6.1` (`BUY NO`-Only, пассивный `Post-Only` без шага в спред, селективный `TAKER_NO_ONLY`, ранжирование по `ROI`), `0.2x` Fractional Kelly, лимиты `$5 / Bucket`, `$8 / City Exposure`, `40%` `Intraday Cash Reserve`, раздельный учёт `Maker CLV 30m` и `Taker Midpoint Drift 30m`.
+  - **Event-Driven 24/7 Runtime & Parquet Replay (`api/runtime.py`, `archive/`, `replay/`):** 20-секундный поллер `METAR/SPECI`, коалесцированные WebSocket-реакции `CLOB` с приоритетом фоновых циклов, авто-компакция `Parquet`, индексы `SQLite` и детерминированный `Experiment Replay` без затрагивания живой БД.
   - **Low-Noise Telegram Radar (`telegram/radar_bot.py`, `api/routes_telegram.py`)**: дедуплицированные карточки на значимые переходы (`Edge >= 5¢`, исполнения и ранние выходы `PaperExecutor`, резкие сдвиги `Routine METAR`, дневной отчёт PnL и `CLV`) + команды `/status`, `/positions`, `/pause`, `/resume`.
 - **Frontend (`frontend/`, Next.js + React)**:
   - Тёмный торговый терминал: портфельная шапка с фильтрацией по `Model Version` и `Strategy Version`, мульти-городской Screener по `Edge` с фильтром по датам расчёта, 11-`Bucket` City X-Ray с глубиной `CLOB` и интерактивным фан-графиком `Ensemble Distribution` + `Routine METAR`, таблица сравнения `Experiment Replay`.

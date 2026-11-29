@@ -20,10 +20,12 @@
 | 2026-11-27 | `exp-13c99b466e8d` | `ensemble-3layer-v1` | `conservative-kelly-100-v1` | `2026-11-25..27` | `1.766` (`-0.624`) | `0.762` | `-0.37¢` (`-2.7¢`) | `84` (`85%`) | `78.21%` | `-$67.01` | Отклонено (истор. baseline) |
 | 2026-11-27 | `exp-e0b4a26b5a9f` | `emos-student-t-v2` | `kelly-multi-strict-v2` | `2026-11-25..27` | `1.353` (`-0.207`) | `0.673` | `-5.48¢` (`-6.1¢`) | `43` (`70%`) | `57.73%` | `-$48.81` | **Модель v2 принята** (`LL 1.792→1.353`) |
 | 2026-11-27 | `exp-66773f520959` | `emos-student-t-v2-nocens` | `kelly-multi-strict-v3` | `2026-11-25..27` | `1.348` (`-0.205`) | `0.681` | `-3.58¢` (`-4.3¢`) | `13` (`46%`) | `18.90%` | `-$15.68` | Отклонено (`Censored-Max` нужен) |
-| 2026-11-27 | `exp-12278ebd9f09` | `emos-student-t-v2` | `kelly-multi-strict-v3` | `2026-11-25..27` | `1.344` (`-0.201`) | `0.673` | `-2.04¢` (`-1.6¢`) | `18` (`52%`) | `18.77%` | `-$0.75` | **Promoted (активен в проде)** |
-| 2026-11-27 | `exp-fc641db5efdf` | `emos-student-t-v2` | `kelly-multi-strict-v3` | `2026-11-25..27` (расш.) | `1.314` (`-0.197`) | `0.657` | `-2.04¢` (`-1.6¢`) | `19` (`46%`) | `18.77%` | `-$3.41` | Актуальный срез `v2 + v3` |
+| 2026-11-27 | `exp-12278ebd9f09` | `emos-student-t-v2` | `kelly-multi-strict-v3` | `2026-11-25..27` | `1.344` (`-0.201`) | `0.673` | `-2.04¢` (`-1.6¢`) | `18` (`52%`) | `18.77%` | `-$0.75` | Promoted ранее (заменён на v5→v6→v6.1) |
+| 2026-11-27 | `exp-fc641db5efdf` | `emos-student-t-v2` | `kelly-multi-strict-v3` | `2026-11-25..27` (расш.) | `1.314` (`-0.197`) | `0.657` | `-2.04¢` (`-1.6¢`) | `19` (`46%`) | `18.77%` | `-$3.41` | Архивный baseline `v2 + v3` |
 | 2026-11-28 | `exp-ba7fb1567b2f` | `emos-student-t-v2` | `kelly-multi-strict-v4` | `2026-11-25..28` (`1223t`) | — | — | `-4.77¢` (`-3.11¢`) | `39` (`66.0%`) | `19.21%` | `-$0.64` | Кандидат (`is_active=0`, `Sharpe +0.197`) |
-| 2026-11-28 | `exp-c1ddd31af184` | `emos-student-t-v2` | `kelly-multi-strict-v5` | `2026-11-25..28` (`1630t`) | `1.248` (`-0.178`) | `0.625` | `-2.76¢` (`-1.63¢`) | `45` (`78.4%`) | `15.07%` | **`+$3.44`** | **Кандидат (`is_active=0`, `Sharpe +0.286`, Markout OK)** |
+| 2026-11-28 | `exp-c1ddd31af184` | `emos-student-t-v2` | `kelly-multi-strict-v5` | `2026-11-25..28` (`1630t`) | `1.248` (`-0.178`) | `0.625` | `-2.76¢` (`-1.63¢`) | `45` (`78.4%`) | `15.07%` | `+$3.44` | Принят этапно (`TAKER_NO_ONLY`, `Sharpe +0.286`) |
+| 2026-11-28 | `--suite v6_roi` | `emos-student-t-v2` | `kelly-multi-strict-v6` | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | `+0.58¢` (`Maker +0.98¢`) | `31` (`64.6%`) | `10.57%` | `+$8.01` | `NO-Only` + `spread=0` (`Sharpe +0.443`, обе контур-метки CLV > 0) |
+| 2026-11-29 | `--suite v6_roi` | **`emos-student-t-v2`** | **`kelly-multi-strict-v6.1`** | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | **`+1.18¢`** (`Maker +0.97¢` / `TakerDrift +1.91¢`) | `30` (`63.8%`) | **`9.55%`** | **`+$9.82`** | **Promoted (LIVE: `NO-Only`, `spread=0`, `rank_by_roi`, `Sharpe +0.516`)** |
 | 2026-11-27 | `exp-77ecbe4c4400` | `emos-student-t-v3` | `kelly-multi-strict-v3` | `2026-11-25..27` (расш.) | `1.351` (`-0.235`) | `0.670` | `-5.20¢` (`0.0¢`) | `23` (`62%`) | `22.41%` | `-$15.13` | Кандидат (`is_active=False`, см. ниже) |
 
 ---
@@ -131,20 +133,22 @@
 | **`2_v6_roi_ranked` (`kelly-multi-strict-v6.1`)** | 30 | 63.8% | **+$9.82** | **9.55%** | +0.516 | +0.0937 | **+0.97¢** | **+1.91¢** | **+1.18¢** | -0.670 | 7 / 13 | **Зарегистрирован как `kelly-multi-strict-v6.1` (`is_active=False`): улучшает `v6` по PnL, DD, Sharpe и удваивает `WtdCLV`!** |
 | `3_v5_nospread_roi` (`YES+NO, spread=0, roi=T`) | 26 | 54.3% | **+$11.91** | 10.24% | **+0.636** | **+0.1125** | -0.16¢ | +1.67¢ | -0.24¢ | **+0.060** | 6 / 13 | Макс. PnL/Sharpe и `Entry dLL > 0`, но слабее по `CLV` |
 
-### Внедрено и осталось в бэклоге (`2026-11-28`)
+### Внедрено и осталось в бэклоге (`2026-11-28` — `2026-11-29`)
 
 1. **[Сделано] `TAKER_NO_ONLY` (`kelly-multi-strict-v5`, [`engine.py`](../../backend/src/weather_quant/strategy/engine.py)):**
    - Селективный IOC Taker (`net_edge_taker >= 12¢`, вне blackout/SPECI) работает только для `BUY NO`; покупки `BUY YES` остаются строго `Post-Only` Maker (`0%` комиссии). Прогон `min_entry_shares = 5.0` отклонён из-за `ADVERSE_MARKOUT` (`CLV 30m = -3.34¢`).
-2. **[Сделано] Раздельная диагностика `Maker CLV 30m` и `Taker Midpoint Drift 30m` ([metrics.py](../../backend/src/weather_quant/replay/metrics.py), [ExperimentLabPanel.tsx](../../frontend/src/components/ExperimentLabPanel.tsx)):**
+2. **[Сделано] `NO-Only` + `spread=0` + `ROI` (`kelly-multi-strict-v6` & `kelly-multi-strict-v6.1` — LIVE с `2026-11-29`):**
+   - Отключены убыточные хвосты `MAKER YES` (`enable_buy_yes=False`) и шаг внутрь спреда на пассивных лимитках (`spread_inside_edge_share=0.0`), что перевело `Maker CLV 30m` из `-2.49¢` в `+0.97¢`.
+   - В `v6.1` добавлено ранжирование кандидатов по `ROI` (`rank_candidates_by_roi=True`), что дало `+$9.82`, `DD 9.55%`, `Sharpe +0.516` и удвоило `WtdCLV` (`+0.58¢ → +1.18¢`).
+3. **[Сделано] Раздельная диагностика `Maker CLV 30m` и `Taker Midpoint Drift 30m` ([metrics.py](../../backend/src/weather_quant/replay/metrics.py), [ExperimentLabPanel.tsx](../../frontend/src/components/ExperimentLabPanel.tsx)):**
    - Фиксируется `entry_midpoint` (`mid0`) в `FillRecord`, гейт `ADVERSE_MARKOUT` проверяет `maker_clv_30m` и `taker_midpoint_drift_30m` раздельно.
-3. **[Сделано] Event-driven архитектура в [AutonomousRuntime](../../backend/src/weather_quant/api/runtime.py):**
-   - Подписка на `SnapshotCallback` через `ClobOrderBookStream.add_snapshot_callback` ([orderbook_ws.py](../../backend/src/weather_quant/clob/orderbook_ws.py)) с debounced `react_to_event(event_id)` (`ws_reaction_cooldown_seconds=2.0`) при сдвигах `>= 2¢` / `crash` / активных позициях и ордерах;
-   - отдельный `20s` поллер `METAR/SPECI` (`StationRadarService.poll_metar_only` + `run_metar_poll_once`, `metar_poll_interval_seconds=20`) с пересчётом Layer 1–3 и тиком затронутых станций без запуска Discovery / Open-Meteo / Parquet compaction.
-4. **Калибровка `spread_inside`, ранжирования и фильтров риска (Контур 2):**
-   - Проверить причины просадки `MAKER NON-US` (`-$6.14`) против `MAKER US` (`+$3.54`) и ограничить/отключить `spread_inside` на широких не-US хвостах.
-   - Проверить конфликт `max_anomaly_divergence = 0.18` × `market_shrinkage_us = 0.30` (который режет потолок `net_edge_taker` на US до `~8.5–9.5¢`).
-   - Ранжировать кандидатов `YES vs NO` и порядок входа по ROI/log-growth на `$1` вместо абсолютных центов эджа; проверить тейкер-выход на `R_EARLY_EXIT` при порче эджа свежим METAR.
-5. **Контур 1 (`2026-11-29+`, см. `.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`):**
+4. **[Сделано] Event-driven архитектура и стабильность 24/7 в [AutonomousRuntime](../../backend/src/weather_quant/api/runtime.py):**
+   - Подписка `ClobOrderBookStream.add_snapshot_callback` ([orderbook_ws.py](../../backend/src/weather_quant/clob/orderbook_ws.py)) с коалесцированной очередью `_pending_ws_event_ids`, фильтром микродребезга внутри `<= 0.05` и приоритетом (`_priority_waiters`) для `run_cycle` и 20-секундного поллера `METAR/SPECI`;
+   - индексы SQLite ([database.py](../../backend/src/weather_quant/storage/database.py), [`engine.py`](../../backend/src/weather_quant/strategy/engine.py)) + векторизованный `_build_ensemble_fan` и 5-секундный single-flight JSON-кэш `/api/terminal/snapshot` ([routes_replay.py](../../backend/src/weather_quant/api/routes_replay.py)).
+5. **Бэклог Контура 2 (после накопления статистики на `v6.1`):**
+   - Разобрать отрицательный `Entry dLL` (`-0.670` у `v6`/`v6.1` против `+0.060` у `3_v5_nospread_roi`) на большем объёме свежих дней.
+   - Проверить конфликт `max_anomaly_divergence = 0.18` × `market_shrinkage_us = 0.30` (который режет потолок `net_edge_taker` на US до `~8.5–9.5¢`) и тейкер-выход на `R_EARLY_EXIT` при порче эджа свежим METAR.
+6. **Контур 1 (`2026-11-29+`, см. `.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`):**
    - После накопления `5–7` дней закрытых событий с живыми `model_hourly_means_c` и `mos_anchors_by_date` сравнить `emos-student-t-v2`, чистый `dual-basis`, `mos_anchor_weight` (`0.0` vs `fixed 0.30` vs `dynamic E_TTT`) и `emos-student-t-v3`.
 
 ---
