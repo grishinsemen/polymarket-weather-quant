@@ -36,6 +36,16 @@ _STATIONS: list[Station] = [
     Station(icao="CYYZ", name="Toronto Pearson International Airport", city="Toronto", country="CA", lat=43.6777, lon=-79.6248, elevation_m=173.0, timezone="America/Toronto"),
     Station(icao="LTAC", name="Ankara Esenboga Airport", city="Ankara", country="TR", lat=40.1281, lon=32.9951, elevation_m=953.0, timezone="Europe/Istanbul"),
     Station(icao="NZWN", name="Wellington International Airport", city="Wellington", country="NZ", lat=-41.3272, lon=174.8053, elevation_m=12.0, timezone="Pacific/Auckland"),
+    Station(icao="KAUS", name="Austin-Bergstrom International Airport", city="Austin", country="US", lat=30.1831, lon=-97.6806, elevation_m=148.0, timezone="America/Chicago"),
+    Station(icao="KHOU", name="William P. Hobby Airport", city="Houston", country="US", lat=29.6458, lon=-95.2821, elevation_m=13.0, timezone="America/Chicago"),
+    Station(icao="KDAL", name="Dallas Love Field", city="Dallas Love", country="US", lat=32.8384, lon=-96.8358, elevation_m=148.0, timezone="America/Chicago"),
+    Station(icao="KSFO", name="San Francisco International Airport", city="San Francisco", country="US", lat=37.6196, lon=-122.3656, elevation_m=2.0, timezone="America/Los_Angeles"),
+    Station(icao="EFHK", name="Helsinki-Vantaa Airport", city="Helsinki", country="FI", lat=60.3270, lon=24.9570, elevation_m=56.0, timezone="Europe/Helsinki"),
+    Station(icao="LIMC", name="Milan Malpensa Airport", city="Milan", country="IT", lat=45.6310, lon=8.7280, elevation_m=221.0, timezone="Europe/Rome"),
+    Station(icao="EPWA", name="Warsaw Chopin Airport", city="Warsaw", country="PL", lat=52.1630, lon=20.9610, elevation_m=107.0, timezone="Europe/Warsaw"),
+    Station(icao="UUWW", name="Vnukovo International Airport", city="Moscow Vnukovo", country="RU", lat=55.5920, lon=37.2610, elevation_m=195.0, timezone="Europe/Moscow"),
+    Station(icao="LTFM", name="Istanbul Airport", city="Istanbul", country="TR", lat=41.2620, lon=28.7400, elevation_m=99.0, timezone="Europe/Istanbul"),
+    Station(icao="LLBG", name="Ben Gurion Airport", city="Tel Aviv", country="IL", lat=32.0110, lon=34.8870, elevation_m=35.0, timezone="Asia/Jerusalem"),
 ]
 
 STATION_CATALOG: dict[str, Station] = {s.icao: s for s in _STATIONS}

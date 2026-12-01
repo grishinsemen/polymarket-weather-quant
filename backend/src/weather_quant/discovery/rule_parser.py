@@ -27,6 +27,30 @@ _ICAO_PATTERNS = (
     re.compile(r"\(([A-Z]{4})\)"),
     re.compile(r"\b([A-Z]{4})\b"),
 )
+_NON_ICAO_ACRONYMS = frozenset(
+    {
+        "NOAA",
+        "ASOS",
+        "AWOS",
+        "NWSI",
+        "TIME",
+        "TEMP",
+        "HIGH",
+        "CEST",
+        "EEST",
+        "WEST",
+        "AEDT",
+        "AEST",
+        "ACDT",
+        "ACST",
+        "AKDT",
+        "AKST",
+        "NZDT",
+        "NZST",
+        "AWST",
+        "SGTI",
+    }
+)
 
 _MONTHS = {
     "january": 1, "jan": 1,
@@ -76,10 +100,16 @@ def _extract_icao(text: str) -> str | None:
             candidate = match.group(1).upper()
             if candidate in STATION_CATALOG:
                 return candidate
-    # Fallback: explicit ICAO: XXXX even if not in catalog so caller sees UNKNOWN_ICAO_STATION
-    explicit = _ICAO_PATTERNS[0].search(text)
-    if explicit:
-        return explicit.group(1).upper()
+    # Fallback: explicit ICAO: XXXX or aviationweather ids=XXXX even if not in catalog
+    # so caller surfaces UNKNOWN_ICAO_STATION instead of misleading MISSING_ICAO_STATION.
+    for pattern in (_ICAO_PATTERNS[0], _ICAO_PATTERNS[1]):
+        explicit = pattern.search(text)
+        if explicit:
+            return explicit.group(1).upper()
+    for match in _ICAO_PATTERNS[2].finditer(text):
+        candidate = match.group(1).upper()
+        if candidate not in _NON_ICAO_ACRONYMS:
+            return candidate
     return None
 
 

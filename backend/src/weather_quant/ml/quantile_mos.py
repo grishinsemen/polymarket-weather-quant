@@ -49,6 +49,7 @@ from weather_quant.probability.engine import (
     EnsembleProbabilityEngine,
     map_extremes_c_to_probabilities,
     map_extremes_to_probabilities,
+    round_half_up,
     to_event_unit,
 )
 
@@ -600,7 +601,7 @@ def _eval_buckets_for_sample(target_c: float, baseline_mean_c: float) -> tuple[l
         )
     )
 
-    rounded_target = int(math.floor(target_c + 0.5)) if target_c >= 0 else -int(math.floor(-target_c + 0.5))
+    rounded_target = round_half_up(target_c)
     if rounded_target <= low:
         true_idx = 0
     elif rounded_target >= high:

@@ -17,7 +17,7 @@ Target Run Date: 2026-11-29 (после закрытия событий за 28.
 .\.venv\Scripts\python.exe scripts\ablate_mos_anchors.py
 ```
 
-Он прогоняет в одном окне `Experiment Replay` (`start_utc = 2026-11-27T15:00:00Z` и позже, только события с маяками) поверх актуальной **`kelly-multi-strict-v5`** (включая раздельные `Maker CLV 30m` и `Taker Drift 30m`) сразу 5 вариантов модели:
+Он прогоняет в одном окне `Experiment Replay` (`start_utc = 2026-11-27T15:00:00Z` и позже, только события с маяками, потоковое чтение `orderbook`) поверх актуальной **`kelly-multi-strict-v6.1.1`** (включая раздельные `Maker CLV 30m` и `Taker Drift 30m`) сразу 5 вариантов модели:
 
 1. **No anchors:** `emos-student-t-v2` с `mos_anchor_weight = 0.0`
 2. **Fixed 0.30:** `emos-student-t-v2` с `mos_anchor_weight = 0.30` без учёта `*_uncertainty_c` (игнорируя `E_TTT`)

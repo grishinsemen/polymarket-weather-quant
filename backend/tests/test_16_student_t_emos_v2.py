@@ -192,9 +192,42 @@ def test_engine_from_model_config_preserves_v1_and_enables_student_t_v2_with_war
 
 
 def test_rkpk_has_dwd_mosmix_id_and_ettt_scales_anchor_weight() -> None:
+    from weather_quant.discovery.stations import get_station, list_stations
     from weather_quant.feeds.mosmix import ICAO_TO_DWD_STATION_ID
+    from weather_quant.probability.student_t_emos import region_of_station
 
     assert ICAO_TO_DWD_STATION_ID.get("RKPK") == "47153"
+    assert ICAO_TO_DWD_STATION_ID.get("EGLC") == "P0478"
+    assert ICAO_TO_DWD_STATION_ID.get("RKSI") == "47113"
+    assert ICAO_TO_DWD_STATION_ID.get("SBGR") == "83779"
+    assert ICAO_TO_DWD_STATION_ID.get("UUEE") == "27613"
+    assert ICAO_TO_DWD_STATION_ID.get("NZWN") == "93436"
+    assert ICAO_TO_DWD_STATION_ID.get("UUWW") == "P0567"
+    # Every non-US station in the catalog must have a verified DWD MOSMIX_L station ID
+    missing_dwd = [
+        st.icao
+        for st in list_stations()
+        if st.country.upper() != "US" and st.icao not in ICAO_TO_DWD_STATION_ID
+    ]
+    assert missing_dwd == []
+
+    # Verify US/EU/EMEA expansion stations map into expected regional EMOS pools
+    expected_regions = {
+        "KAUS": "US",
+        "KHOU": "US",
+        "KDAL": "US",
+        "KSFO": "US",
+        "EFHK": "EU",
+        "LIMC": "EU",
+        "EPWA": "EU",
+        "UUWW": "EU",
+        "LTFM": "EU",
+        "LLBG": "ASIA_OTHER",
+    }
+    for icao, expected_reg in expected_regions.items():
+        st = get_station(icao)
+        assert st is not None, f"{icao} missing from STATION_CATALOG"
+        assert region_of_station(st) == expected_reg
 
     engine = EnsembleProbabilityEngine(mos_anchor_weight=0.30)
     t0 = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc)

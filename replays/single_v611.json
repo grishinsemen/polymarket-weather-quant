@@ -1,0 +1,12 @@
+{
+  "model_version": "emos-student-t-v2",
+  "lookback_hours": null,
+  "chunk_ticks": 360,
+  "variants": [
+    {
+      "name": "kelly-multi-strict-v6.1.1",
+      "base_strategy": "kelly-multi-strict-v6.1.1",
+      "overrides": {}
+    }
+  ]
+}

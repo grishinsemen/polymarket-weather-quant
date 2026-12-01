@@ -99,11 +99,18 @@ def to_event_unit(temp_c: float, unit: Literal["C", "F"]) -> float:
     return temp_c * 9.0 / 5.0 + 32.0 if unit == "F" else temp_c
 
 
+def round_half_up(value: float) -> int:
+    """Round to nearest integer, with exact .5 rounded up toward +infinity.
+
+    Matches Polymarket Aviation Weather Center settlement rules across all °C and °F markets
+    (e.g. +16.5 -> +17, -1.7 -> -2, -8.5 -> -8, and -22.5°C == -8.5°F -> -8°F).
+    """
+    return int(math.floor(value + 0.5 + 1e-12))
+
+
 def round_half_away(value: float) -> int:
-    """Round to nearest integer matching aviation METAR whole-degree rounding."""
-    if value >= 0:
-        return int(math.floor(value + 0.5))
-    return -int(math.floor(-value + 0.5))
+    """Compatibility alias delegating to Polymarket half-up settlement rounding."""
+    return round_half_up(value)
 
 
 def bucket_effective_bounds(bucket: Bucket) -> tuple[float, float, bool]:
@@ -123,7 +130,7 @@ def _fahrenheit_int_min_tenth_c(target_f: int) -> float:
     """Smallest 0.1°C tenth whose half-up °F conversion rounds to >= target_f."""
     approx_k = int(math.floor(((target_f - 0.5 - 32.0) * 5.0 / 9.0) * 10.0)) - 3
     k = approx_k
-    while round_half_away((k / 10.0) * 9.0 / 5.0 + 32.0) < target_f:
+    while round_half_up((k / 10.0) * 9.0 / 5.0 + 32.0) < target_f:
         k += 1
     return k / 10.0
 
@@ -132,7 +139,7 @@ def _fahrenheit_int_max_tenth_c(target_f: int) -> float:
     """Largest 0.1°C tenth whose half-up °F conversion rounds to <= target_f."""
     approx_k = int(math.ceil(((target_f + 0.5 - 32.0) * 5.0 / 9.0) * 10.0)) + 3
     k = approx_k
-    while round_half_away((k / 10.0) * 9.0 / 5.0 + 32.0) > target_f:
+    while round_half_up((k / 10.0) * 9.0 / 5.0 + 32.0) > target_f:
         k -= 1
     return k / 10.0
 

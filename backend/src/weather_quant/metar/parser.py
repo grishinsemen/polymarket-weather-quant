@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import math
 import re
 from datetime import datetime, timezone
 
@@ -10,7 +11,7 @@ from pydantic import BaseModel
 
 from weather_quant.domain.models import MetarObservation
 
-_SPECI_HEADER_RE = re.compile(r"^SPECI\s+([A-Z0-9]{4})\s+(\d{2})(\d{2})(\d{2})Z\b")
+_SPECI_HEADER_RE = re.compile(r"^SPECI\s+(?:COR\s+)?([A-Z0-9]{4})\s+(\d{2})(\d{2})(\d{2})Z\b")
 
 
 class SpeciCancelAlert(BaseModel):
@@ -24,7 +25,7 @@ class SpeciCancelAlert(BaseModel):
     observed_at_utc: datetime
     temp_c: float
 
-_HEADER_RE = re.compile(r"^(?:METAR\s+)?([A-Z0-9]{4})\s+(\d{2})(\d{2})(\d{2})Z\b")
+_HEADER_RE = re.compile(r"^(?:METAR\s+)?(?:COR\s+)?([A-Z0-9]{4})\s+(\d{2})(\d{2})(\d{2})Z\b")
 _TEMP_GROUP_RE = re.compile(r"(?:^|\s)(M?\d{2})/(?:M?\d{2}|//)(?=\s|$)")
 _REMARK_TENTHS_RE = re.compile(r"\bT([01])(\d{3})(?:[01]\d{3})?\b")
 _WIND_RE = re.compile(r"(?:^|\s)(\d{3}|VRB)(\d{2,3})(?:G\d{2,3})?(KT|MPS)(?=\s|$)")
@@ -71,6 +72,25 @@ def _decode_whole_temp(token: str) -> int:
     return int(token)
 
 
+def _extract_body_and_remark_temps(body: str, remarks: str) -> tuple[int, float | None] | None:
+    """Extract whole-degree body temperature and/or RMK T-tenths (°C), or None if both missing."""
+    temp_match = _TEMP_GROUP_RE.search(body)
+    remark_tenths_c: float | None = None
+    if remarks:
+        rmk_match = _REMARK_TENTHS_RE.search(remarks)
+        if rmk_match is not None:
+            sign = -1.0 if rmk_match.group(1) == "1" else 1.0
+            remark_tenths_c = round(sign * (int(rmk_match.group(2)) / 10.0), 1)
+    if temp_match is None and remark_tenths_c is None:
+        return None
+    whole_temp_c = (
+        _decode_whole_temp(temp_match.group(1))
+        if temp_match is not None
+        else int(math.floor(remark_tenths_c + 0.5 + 1e-12))
+    )
+    return whole_temp_c, remark_tenths_c
+
+
 def parse_metar_line(
     raw_line: str,
     ingested_at_utc: datetime | None = None,
@@ -110,19 +130,11 @@ def parse_metar_line(
 
     body, _, remarks = upper.partition(" RMK ")
 
-    temp_match = _TEMP_GROUP_RE.search(body)
-    if temp_match is None:
+    extracted = _extract_body_and_remark_temps(body, remarks)
+    if extracted is None:
         return None
-    whole_temp_c = _decode_whole_temp(temp_match.group(1))
-
-    remark_tenths_c: float | None = None
-    has_remark_tenths = False
-    if remarks:
-        rmk_match = _REMARK_TENTHS_RE.search(remarks)
-        if rmk_match is not None:
-            sign = -1.0 if rmk_match.group(1) == "1" else 1.0
-            remark_tenths_c = round(sign * (int(rmk_match.group(2)) / 10.0), 1)
-            has_remark_tenths = True
+    whole_temp_c, remark_tenths_c = extracted
+    has_remark_tenths = remark_tenths_c is not None
 
     wind_dir_deg: int | None = None
     wind_speed_kt: int | None = None
@@ -180,16 +192,11 @@ def parse_speci_cancel_trigger(
     if observed_at is None:
         return None
     body, _, remarks = upper.partition(" RMK ")
-    temp_match = _TEMP_GROUP_RE.search(body)
-    if temp_match is None:
+    extracted = _extract_body_and_remark_temps(body, remarks)
+    if extracted is None:
         return None
-    whole_temp_c = _decode_whole_temp(temp_match.group(1))
-    temp_c = float(whole_temp_c)
-    if remarks:
-        rmk_match = _REMARK_TENTHS_RE.search(remarks)
-        if rmk_match is not None:
-            sign = -1.0 if rmk_match.group(1) == "1" else 1.0
-            temp_c = round(sign * (int(rmk_match.group(2)) / 10.0), 1)
+    whole_temp_c, remark_tenths_c = extracted
+    temp_c = remark_tenths_c if remark_tenths_c is not None else float(whole_temp_c)
     return SpeciCancelAlert(
         station_icao=station_icao,
         raw_report=cleaned,

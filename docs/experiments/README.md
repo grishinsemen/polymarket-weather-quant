@@ -157,8 +157,10 @@
 7. **Бэклог Контура 2 (после накопления статистики на `v6.1.1`):**
    - Разобрать отрицательный `Entry dLL` (`-0.55..-0.67` у `v6.1`/`v6.1.1` против `+0.060` у `3_v5_nospread_roi`) на большем объёме свежих дней.
    - Проверить конфликт `max_anomaly_divergence = 0.18` × `market_shrinkage_us = 0.30` (который режет потолок `net_edge_taker` на US до `~8.5–9.5¢`) и тейкер-выход на `R_EARLY_EXIT` при порче эджа свежим METAR.
-8. **Контур 1 (`2026-12-03+`, см. `.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`):**
-   - После накопления `5–7` дней закрытых событий с живыми `model_hourly_means_c` и `mos_anchors_by_date` сравнить `emos-student-t-v2`, чистый `dual-basis`, `mos_anchor_weight` (`0.0` vs `fixed 0.30` vs `dynamic E_TTT`) и `emos-student-t-v3`.
+8. **Контур 1 (`2026-12-03+`, см. [`.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`](../../.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md)):**
+   - После накопления `5–7` дней закрытых событий с живыми `model_hourly_means_c` и `mos_anchors_by_date` (уже с исправленными `2026-12-01` ID аэропортов `EGLC->P0478`, `RKSI->47113`, `SBGR->83779`, `UUEE->27613`, `NZWN->93436`, единым округлением `round_half_up` и парсингом `METAR COR`) сравнить `emos-student-t-v2`, чистый `dual-basis`, `mos_anchor_weight` (`0.0` vs `fixed 0.30` vs `dynamic E_TTT`) и `emos-student-t-v3`.
+9. **Целевая архитектура нового поколения `emos-phys-ai-v4` (см. [`docs/architecture/hybrid-phys-ai-nowcast-v4.md`](../architecture/hybrid-phys-ai-nowcast-v4.md) и [`.scratch/hybrid-phys-ai-v4/spec.md`](../../.scratch/hybrid-phys-ai-v4/spec.md)):**
+   - Двухсемейная синергия «Физика High-Res (`HRRR 15m`, `NBM`, `UKMO 2km`, `ICON-D2`, `AROME/ARPEGE`, `JMA MSM`) + AI-ансамбли (`ECMWF AIFS 51`, `NOAA AIGEFS 31`)» с инфляцией $\sigma_{\text{total}}$ от межсемейного конфликта, плавным автономным переходом `Premarket → Intraday Nowcast` и двухмоторным исполнением (`BUY NO` ядро + `BUY YES Taker` после `ΔLL > 0`).
 
 ---
 

@@ -50,7 +50,7 @@ def region_of_station(station: Station) -> Literal["US", "EU", "ASIA_OTHER"]:
     c = station.country.strip().upper()
     if c == "US":
         return "US"
-    if c in {"FR", "DE", "GB", "NL", "ES", "IT", "AT", "CH", "RU", "TR"}:
+    if c in {"FR", "DE", "GB", "NL", "ES", "IT", "AT", "CH", "RU", "TR", "FI", "PL"}:
         return "EU"
     return "ASIA_OTHER"
 

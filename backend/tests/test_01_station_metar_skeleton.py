@@ -65,6 +65,33 @@ async def test_database_initializes_all_tables_and_seed_versions() -> None:
             s.strategy_version == "conservative-kelly-100-v1" and s.is_active
             for s in strategy_versions
         )
+
+        # Upserting a valid WeatherEvent clears any stale quarantined_events row for that event_id
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        await db.upsert_quarantined_event(
+            QuarantinedEvent(
+                event_id="evt-promote-1",
+                slug="highest-temperature-in-austin-on-december-1",
+                title="Highest temperature in Austin on December 1?",
+                reason_code="UNKNOWN_ICAO_STATION",
+                reason_detail="KAUS not in catalog",
+                quarantined_at_utc=now,
+            )
+        )
+        assert any(q.event_id == "evt-promote-1" for q in await db.list_quarantined_events())
+        kaus_payload = {
+            "id": "evt-promote-1",
+            "slug": "highest-temperature-in-austin-on-december-1",
+            "title": "Highest temperature in Austin on December 1?",
+            "description": "Highest temperature at Austin-Bergstrom (KAUS) on December 1, 2026 via routine METAR.",
+            "resolutionSource": "https://aviationweather.gov/api/data/metar?ids=KAUS&format=raw",
+            "markets": [{"id": "m1", "groupItemTitle": "70-71°F", "clobTokenIds": '["y","n"]'}],
+        }
+        promoted = parse_gamma_event(kaus_payload, discovered_at_utc=now)
+        assert isinstance(promoted, WeatherEvent)
+        assert promoted.station.icao == "KAUS"
+        await db.upsert_weather_event(promoted)
+        assert all(q.event_id != "evt-promote-1" for q in await db.list_quarantined_events())
     finally:
         await db.close()
 
@@ -122,6 +149,103 @@ def test_metar_parser_rejects_speci_and_decodes_routine_and_remark_tenths() -> N
     assert iem_obs.temp_c == pytest.approx(-2.0)
     assert iem_obs.has_remark_tenths is False
     assert iem_obs.cloud_cover_oktas == 0
+
+
+def test_polymarket_rounding_and_metar_cor_rmk_fallback() -> None:
+    from weather_quant.domain.models import Bucket
+    from weather_quant.metar.parser import parse_speci_cancel_trigger
+    from weather_quant.probability.engine import (
+        bucket_effective_bounds_c,
+        round_half_away,
+        round_half_up,
+        to_event_unit,
+    )
+
+    # Exact Polymarket half-up toward +infinity examples (°C and °F)
+    assert round_half_up(13.9) == 14
+    assert round_half_up(17.4) == 17
+    assert round_half_up(16.5) == 17
+    assert round_half_up(-1.7) == -2
+    assert round_half_up(-8.5) == -8
+    assert round_half_away(-8.5) == -8
+    assert round_half_up(to_event_unit(-22.5, "F")) == -8
+
+    # Negative °F bucket quantization: -22.5°C == -8.5°F must land inside -8°F, not -9°F
+    b_minus_9 = Bucket(
+        bucket_id="b-9",
+        market_id="m-9",
+        token_id="t-9",
+        label="-9°F",
+        unit="F",
+        lower_bound=-9.0,
+        upper_bound=-9.0,
+        outcome_index=0,
+    )
+    b_minus_8 = Bucket(
+        bucket_id="b-8",
+        market_id="m-8",
+        token_id="t-8",
+        label="-8°F",
+        unit="F",
+        lower_bound=-8.0,
+        upper_bound=-8.0,
+        outcome_index=1,
+    )
+    lo9, hi9, _ = bucket_effective_bounds_c(b_minus_9, remark_tenths_enabled=True)
+    lo8, hi8, _ = bucket_effective_bounds_c(b_minus_8, remark_tenths_enabled=True)
+    assert not (lo9 <= -22.5 < hi9)
+    assert lo8 <= -22.5 < hi8
+
+    ref = datetime(2026, 12, 1, 18, 30, tzinfo=timezone.utc)
+
+    # METAR COR <ICAO> and bare COR <ICAO> routine reports must be accepted
+    cor_eglc = parse_metar_line(
+        "METAR COR EGLC 011820Z 24010KT 9999 FEW030 14/10 Q1015",
+        ingested_at_utc=ref,
+        reference_time_utc=ref,
+    )
+    assert cor_eglc is not None
+    assert cor_eglc.station_icao == "EGLC"
+    assert cor_eglc.temp_c == pytest.approx(14.0)
+
+    cor_uuww = parse_metar_line(
+        "COR UUWW 011800Z 18005MPS CAVOK M09/M12 Q1020 RMK T10851120",
+        ingested_at_utc=ref,
+        reference_time_utc=ref,
+    )
+    assert cor_uuww is not None
+    assert cor_uuww.station_icao == "UUWW"
+    assert cor_uuww.temp_c == pytest.approx(-8.5)
+    assert cor_uuww.has_remark_tenths is True
+
+    # Missing body TT/DD but valid RMK T-group must fall back to RMK tenths
+    rmk_only = parse_metar_line(
+        "METAR KLGA 011800Z 31008KT 10SM ///// A3010 RMK T01390133",
+        ingested_at_utc=ref,
+        reference_time_utc=ref,
+    )
+    assert rmk_only is not None
+    assert rmk_only.temp_c == pytest.approx(13.9)
+    assert rmk_only.whole_temp_c == 14
+    assert rmk_only.has_remark_tenths is True
+
+    # Missing both body TT/DD and RMK T-group must be disregarded
+    assert (
+        parse_metar_line(
+            "METAR KLGA 011800Z 31008KT 10SM ///// A3010 RMK AO2",
+            ingested_at_utc=ref,
+            reference_time_utc=ref,
+        )
+        is None
+    )
+
+    # SPECI COR rejected for settlement, accepted as cancel trigger
+    speci_cor = "SPECI COR MMMX 011815Z 12008KT 9999 FEW030 22/08 A3020 RMK T02240081"
+    assert parse_metar_line(speci_cor, ingested_at_utc=ref, reference_time_utc=ref) is None
+    alert = parse_speci_cancel_trigger(speci_cor, reference_time_utc=ref)
+    assert alert is not None
+    assert alert.station_icao == "MMMX"
+    assert alert.temp_c == pytest.approx(22.4)
 
 
 def test_station_catalog_and_gamma_rule_parser() -> None:
@@ -212,6 +336,51 @@ def test_station_catalog_and_gamma_rule_parser() -> None:
     quarantined = parse_gamma_event(hko_payload, discovered_at_utc=now)
     assert isinstance(quarantined, QuarantinedEvent)
     assert quarantined.reason_code == "NON_METAR_AUTHORITY"
+
+    # Uncataloged METAR station with aviationweather ids=XXXX must report UNKNOWN_ICAO_STATION (not MISSING)
+    unknown_ids_payload = {
+        "id": "evt-zbaa-2026-12-01",
+        "slug": "highest-temperature-in-beijing-on-december-1",
+        "title": "Highest temperature in Beijing on December 1?",
+        "description": (
+            "This market will resolve to the temperature range that contains the highest "
+            "temperature reported at Beijing Capital International Airport (ZBAA) on 1 Dec '26 "
+            "via routine hourly METAR reports."
+        ),
+        "resolutionSource": "https://aviationweather.gov/api/data/metar?ids=ZBAA&format=raw",
+        "markets": [{"id": "mkt-pek-1", "groupItemTitle": "8°C", "clobTokenIds": '["a","b"]'}],
+    }
+    q_unknown_ids = parse_gamma_event(unknown_ids_payload, discovered_at_utc=now)
+    assert isinstance(q_unknown_ids, QuarantinedEvent)
+    assert q_unknown_ids.reason_code == "UNKNOWN_ICAO_STATION"
+    assert "ZBAA" in q_unknown_ids.reason_detail
+
+    # Uncataloged METAR station specified only as (XXXX) in description must report UNKNOWN_ICAO_STATION
+    unknown_paren_payload = {
+        "id": "evt-fact-2026-12-01",
+        "slug": "highest-temperature-in-cape-town-on-december-1",
+        "title": "Highest temperature in Cape Town on December 1?",
+        "description": (
+            "Resolves using routine hourly METAR reports from Cape Town International Airport (FACT) on 1 Dec '26."
+        ),
+        "markets": [{"id": "mkt-cpt-1", "groupItemTitle": "22°C", "clobTokenIds": '["a","b"]'}],
+    }
+    q_unknown_paren = parse_gamma_event(unknown_paren_payload, discovered_at_utc=now)
+    assert isinstance(q_unknown_paren, QuarantinedEvent)
+    assert q_unknown_paren.reason_code == "UNKNOWN_ICAO_STATION"
+    assert "FACT" in q_unknown_paren.reason_detail
+
+    # Non-ICAO parenthetical acronyms like (NOAA) must still quarantine as MISSING_ICAO_STATION
+    missing_icao_payload = {
+        "id": "evt-no-icao-2026-12-01",
+        "slug": "highest-temperature-in-unknown-on-december-1",
+        "title": "Highest temperature in Mystery City on December 1?",
+        "description": "Resolves using METAR reports published by (NOAA) (ASOS) on 1 Dec '26.",
+        "markets": [{"id": "mkt-x-1", "groupItemTitle": "10°C", "clobTokenIds": '["a","b"]'}],
+    }
+    q_missing = parse_gamma_event(missing_icao_payload, discovered_at_utc=now)
+    assert isinstance(q_missing, QuarantinedEvent)
+    assert q_missing.reason_code == "MISSING_ICAO_STATION"
 
 
 class _FixtureWorldFeed:

@@ -401,10 +401,14 @@ async def run_batch_async(args: argparse.Namespace) -> Path:
         strat_rec = _build_variant_manifest(name, all_base_strategies[base_name], overrides)
         variants.append((name, strat_rec, overrides))
 
-    ds_end: datetime | None = None
-    ds_start: datetime | None = None
-    if lookback_hours is not None:
-        ds_end = datetime.now(timezone.utc)
+    ds_end: datetime | None = (
+        datetime.fromisoformat(args.end_utc) if getattr(args, "end_utc", None) else None
+    )
+    ds_start: datetime | None = (
+        datetime.fromisoformat(args.start_utc) if getattr(args, "start_utc", None) else None
+    )
+    if lookback_hours is not None and ds_start is None:
+        ds_end = ds_end or datetime.now(timezone.utc)
         ds_start = ds_end - timedelta(hours=lookback_hours)
 
     archive_store = ParquetArchiveStore(archive_dir)
@@ -560,6 +564,8 @@ def main() -> None:
     parser.add_argument("--config", default="replays/strategies.json", help="Path to JSON variants config.")
     parser.add_argument("--model", default=None, help="Override model_version from config.")
     parser.add_argument("--lookback-hours", default=None, help="Hours back from now, or 'all' for full archive.")
+    parser.add_argument("--start-utc", default=None, help="Explicit dataset start ISO timestamp (UTC).")
+    parser.add_argument("--end-utc", default=None, help="Explicit dataset end ISO timestamp (UTC).")
     parser.add_argument("--workers", type=int, default=3, help="Parallel worker processes (default: 3).")
     parser.add_argument("--chunk-ticks", type=int, default=None, help="Ticks per streamed orderbook chunk (default: 360).")
     parser.add_argument("--out-dir", default="replays/results", help="Directory to write .txt reports.")

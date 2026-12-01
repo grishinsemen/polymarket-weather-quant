@@ -901,6 +901,10 @@ class Database:
                 event.discovered_at_utc.isoformat(),
             ),
         )
+        await self.conn.execute(
+            "DELETE FROM quarantined_events WHERE event_id = ?",
+            (event.event_id,),
+        )
         await self.conn.commit()
 
     async def list_weather_events(self, active_only: bool = True) -> list[WeatherEvent]:
