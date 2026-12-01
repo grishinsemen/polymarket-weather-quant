@@ -15,6 +15,7 @@ from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy import special
@@ -42,6 +43,56 @@ DEFAULT_REGIONAL_DEBIASED_HET_VAR: dict[str, tuple[float, float]] = {
     "EU_LOWEST": (1.082, 0.195),
     "ASIA_OTHER_HIGHEST": (1.157, 0.138),
     "ASIA_OTHER_LOWEST": (1.258, 0.059),
+}
+
+AI_SHADOW_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
+HIGHRES_SHADOW_MODELS: tuple[str, ...] = (
+    "gfs_hrrr",
+    "ncep_nbm_conus",
+    "gem_hrdps_continental",
+    "ukmo_uk_deterministic_2km",
+    "icon_d2",
+    "icon_eu",
+    "meteofrance_arome_france",
+    "meteofrance_arpege_europe",
+    "knmi_harmonie_arome_europe",
+    "jma_msm",
+    "kma_gdps",
+    "jma_gsm",
+    "ukmo_global_deterministic_10km",
+    "meteofrance_arpege_world",
+    "gem_global",
+)
+
+# Learned strictly on 365-day walk-forward history <= 2026-11-24: (old3, highres, ai)
+DEFAULT_REGIONAL_FAMILY_WEIGHTS: dict[str, tuple[float, float, float]] = {
+    "US_HIGHEST": (0.426, 0.385, 0.189),
+    "US_LOWEST": (0.456, 0.155, 0.389),
+    "EU_HIGHEST": (0.377, 0.488, 0.135),
+    "EU_LOWEST": (0.690, 0.209, 0.101),
+    "ASIA_OTHER_HIGHEST": (0.700, 0.011, 0.289),
+    "ASIA_OTHER_LOWEST": (0.499, 0.292, 0.209),
+}
+
+# Inverse-MSE weights (1 / max(0.5, rmse^2)) on 365-day history <= 2026-11-24
+DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
+    "ukmo_uk_deterministic_2km": 0.7588,
+    "icon_d2": 0.7406,
+    "icon_eu": 0.6763,
+    "meteofrance_arome_france": 0.6161,
+    "knmi_harmonie_arome_europe": 0.4559,
+    "ncep_nbm_conus": 0.4006,
+    "meteofrance_arpege_europe": 0.3853,
+    "gem_hrdps_continental": 0.3796,
+    "ecmwf_aifs025_single": 0.3539,
+    "jma_msm": 0.3365,
+    "gem_global": 0.3093,
+    "ncep_aigfs025": 0.2983,
+    "gfs_hrrr": 0.2718,
+    "meteofrance_arpege_world": 0.2716,
+    "ukmo_global_deterministic_10km": 0.2665,
+    "kma_gdps": 0.1979,
+    "jma_gsm": 0.0913,
 }
 
 
@@ -125,6 +176,168 @@ def compute_weighted_nwp_mean_and_var(
         return w_mean, im_var, raw_mean
 
     return raw_mean, raw_var, raw_mean
+
+
+def _parse_shadow_ts(raw: str) -> datetime | None:
+    cleaned = raw.strip().replace(" ", "T")
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _extract_series_extremes(
+    timestamps: Any,
+    model_entries: Any,
+    series_key: str,
+    *,
+    local_date: date,
+    station_tz: timezone | ZoneInfo,
+    polarity: Polarity,
+    min_hours: int,
+    alias_map: Mapping[str, str] | None = None,
+) -> dict[str, float]:
+    if not isinstance(timestamps, list) or not isinstance(model_entries, dict):
+        return {}
+    day_indices: list[int] = []
+    for idx, raw_ts in enumerate(timestamps):
+        dt = _parse_shadow_ts(str(raw_ts))
+        if dt is not None and dt.astimezone(station_tz).date() == local_date:
+            day_indices.append(idx)
+    if len(day_indices) < min_hours:
+        return {}
+
+    extremes: dict[str, float] = {}
+    for m_name, entry in model_entries.items():
+        if not isinstance(entry, dict):
+            continue
+        series = entry.get(series_key)
+        if not isinstance(series, list):
+            continue
+        vals: list[float] = []
+        for idx in day_indices:
+            if idx < len(series) and series[idx] is not None:
+                try:
+                    v = float(series[idx])
+                    if math.isfinite(v):
+                        vals.append(v)
+                except (TypeError, ValueError):
+                    continue
+        if len(vals) >= min_hours:
+            target_name = alias_map.get(str(m_name), str(m_name)) if alias_map else str(m_name)
+            extremes[target_name] = max(vals) if polarity == Polarity.HIGHEST else min(vals)
+    return extremes
+
+
+def extract_shadow_model_extremes_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    polarity: Polarity,
+    *,
+    min_hours: int = 12,
+) -> dict[str, float]:
+    """Extract per-model local-date extremes from ``ensemble.metadata['shadow_models']``."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    shadow = meta.get("shadow_models")
+    if not isinstance(shadow, dict):
+        return {}
+    try:
+        station_tz: timezone | ZoneInfo = ZoneInfo(station_timezone)
+    except Exception:
+        station_tz = timezone.utc
+
+    out = _extract_series_extremes(
+        shadow.get("highres_timestamps_utc"),
+        shadow.get("highres"),
+        "hourly_c",
+        local_date=local_date,
+        station_tz=station_tz,
+        polarity=polarity,
+        min_hours=min_hours,
+    )
+    ens_extremes = _extract_series_extremes(
+        shadow.get("ensemble_timestamps_utc"),
+        shadow.get("ensembles"),
+        "hourly_mean_c",
+        local_date=local_date,
+        station_tz=station_tz,
+        polarity=polarity,
+        min_hours=min_hours,
+        alias_map={"ecmwf_aifs025": "ecmwf_aifs025_single", "ncep_aigefs025": "ncep_aigfs025"},
+    )
+    for k, v in ens_extremes.items():
+        out.setdefault(k, v)
+    return out
+
+
+def _weighted_shadow_family_mean(
+    extremes: Mapping[str, float],
+    models: Sequence[str],
+    weights_map: Mapping[str, float],
+) -> float | None:
+    num = 0.0
+    den = 0.0
+    for m_name in models:
+        val = extremes.get(m_name)
+        if val is None:
+            continue
+        w = max(0.05, float(weights_map.get(m_name, 0.30)))
+        num += w * val
+        den += w
+    return (num / den) if den > _EPS else None
+
+
+def compute_phys_ai_mean_and_var(
+    *,
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    day_indices: Sequence[int],
+    polarity: Polarity,
+    raw_extremes_c: Sequence[float],
+    nwp_weights: tuple[float, float, float],
+    family_weights: tuple[float, float, float],
+    model_weights: Mapping[str, float] | None = None,
+) -> tuple[float, float, float, bool]:
+    """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
+    mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
+        ensemble=ensemble,
+        day_indices=day_indices,
+        polarity=polarity,
+        raw_extremes_c=raw_extremes_c,
+        weights=nwp_weights,
+    )
+    shadow_extremes = extract_shadow_model_extremes_c(
+        ensemble=ensemble,
+        local_date=local_date,
+        station_timezone=station_timezone,
+        polarity=polarity,
+    )
+    if not shadow_extremes:
+        return mu_old3, im_var, raw_mean, False
+
+    w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
+    mu_hr = _weighted_shadow_family_mean(shadow_extremes, HIGHRES_SHADOW_MODELS, w_map)
+    mu_ai = _weighted_shadow_family_mean(shadow_extremes, AI_SHADOW_MODELS, w_map)
+    if mu_hr is None and mu_ai is None:
+        return mu_old3, im_var, raw_mean, False
+
+    w_old3, w_hr, w_ai = family_weights
+    terms: list[tuple[float, float]] = [(mu_old3, max(0.0, float(w_old3)))]
+    if mu_hr is not None:
+        terms.append((mu_hr, max(0.0, float(w_hr))))
+    if mu_ai is not None:
+        terms.append((mu_ai, max(0.0, float(w_ai))))
+
+    w_tot = sum(w for _, w in terms)
+    if w_tot <= _EPS:
+        return mu_old3, im_var, raw_mean, False
+    blended = sum(v * w for v, w in terms) / w_tot
+    return blended, im_var, raw_mean, True
 
 
 def _obs_forecast_extreme_c(

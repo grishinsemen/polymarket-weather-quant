@@ -206,6 +206,9 @@ def _eval_variant_observations(
                 decision_time_utc=tick_time,
                 use_regional_nwp_weights=engine.use_regional_nwp_weights,
                 regional_nwp_weights=engine.regional_nwp_weights,
+                use_shadow_phys_ai=engine.use_shadow_phys_ai,
+                regional_family_weights=engine.regional_family_weights,
+                shadow_model_weights=engine.shadow_model_weights,
             )
         bias_obs = rolling_bias_cache[cache_key]
 
@@ -236,6 +239,9 @@ def _eval_variant_observations(
                     decision_time_utc=tick_time,
                     use_regional_nwp_weights=engine.use_regional_nwp_weights,
                     regional_nwp_weights=engine.regional_nwp_weights,
+                    use_shadow_phys_ai=engine.use_shadow_phys_ai,
+                    regional_family_weights=engine.regional_family_weights,
+                    shadow_model_weights=engine.shadow_model_weights,
                 )
             for b_item in rolling_bias_cache[ok]:
                 gk = (other_icao, b_item.local_date)
@@ -495,7 +501,7 @@ async def run_contour1_ablation(
         )
 
     print("\n--- REGIONAL BREAKDOWN (US / EU / ASIA_OTHER) ---", flush=True)
-    key_labels = ("1_v2_no_anchors", "2_v2_fixed_030", "6_v2_dynamic_ettt", "8_v3_candidate")
+    key_labels = ("1_v2_no_anchors", "2_v2_fixed_030", "6_v2_dynamic_ettt", "8_v3_candidate", "9_v4_phys_ai")
     for reg in ("US", "EU", "ASIA_OTHER"):
         reg_icaos = {
             ev.station.icao.upper() for ev in settled_events if region_of_station(ev.station) == reg
@@ -545,6 +551,7 @@ async def main(*, start_utc_raw: str, strategy_version: str, contour1_only: bool
             raise RuntimeError("emos-student-t-v2 must be registered in weather_quant.db")
         v2_rec = models["emos-student-t-v2"]
         v3_rec = models.get("emos-student-t-v3")
+        v4_rec = models.get("emos-phys-ai-v4")
 
         strategies = {**_builtin_strategy_map(), **{s.strategy_version: s for s in await db.list_strategy_versions()}}
         strat_rec = strategies.get(strategy_version)
@@ -661,6 +668,8 @@ async def main(*, start_utc_raw: str, strategy_version: str, contour1_only: bool
     ]
     if v3_rec is not None:
         variants.append(("8_v3_candidate", v3_rec, all_ensembles))
+    if v4_rec is not None:
+        variants.append(("9_v4_phys_ai", v4_rec, all_ensembles))
 
     if contour1_only:
         await run_contour1_ablation(

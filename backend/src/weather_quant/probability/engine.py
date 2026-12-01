@@ -29,10 +29,13 @@ from weather_quant.domain.models import (
 from weather_quant.probability.censored_max import simulate_censored_extreme
 from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
+    DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
+    DEFAULT_SHADOW_MODEL_WEIGHTS,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
     compute_external_mos_posterior,
+    compute_phys_ai_mean_and_var,
     compute_weighted_nwp_mean_and_var,
     has_weighted_nwp_means,
     map_student_t_cdf_to_probabilities,
@@ -377,6 +380,9 @@ class EnsembleProbabilityEngine:
         use_robust_t_bias: bool = False,
         mos_sigma_shrink_strength: float = 0.0,
         align_warmstart_bias_basis: bool = False,
+        use_shadow_phys_ai: bool = False,
+        regional_family_weights: Mapping[str, Sequence[float]] | None = None,
+        shadow_model_weights: Mapping[str, float] | None = None,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -396,6 +402,7 @@ class EnsembleProbabilityEngine:
         self.use_robust_t_bias = bool(use_robust_t_bias)
         self.mos_sigma_shrink_strength = max(0.0, min(1.0, float(mos_sigma_shrink_strength)))
         self.align_warmstart_bias_basis = bool(align_warmstart_bias_basis)
+        self.use_shadow_phys_ai = bool(use_shadow_phys_ai)
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -404,6 +411,20 @@ class EnsembleProbabilityEngine:
             }
             if regional_nwp_weights is not None
             else dict(DEFAULT_REGIONAL_NWP_WEIGHTS)
+        )
+        self.regional_family_weights: dict[str, tuple[float, float, float]] = (
+            {
+                str(k): (float(v[0]), float(v[1]), float(v[2]))
+                for k, v in regional_family_weights.items()
+                if len(v) >= 3
+            }
+            if regional_family_weights is not None
+            else dict(DEFAULT_REGIONAL_FAMILY_WEIGHTS)
+        )
+        self.shadow_model_weights: dict[str, float] = (
+            {str(k): float(v) for k, v in shadow_model_weights.items()}
+            if shadow_model_weights is not None
+            else dict(DEFAULT_SHADOW_MODEL_WEIGHTS)
         )
         self.regional_het_var: dict[str, tuple[float, float]] = (
             {
@@ -448,6 +469,9 @@ class EnsembleProbabilityEngine:
             use_robust_t_bias=bool(cfg.get("use_robust_t_bias", False)),
             mos_sigma_shrink_strength=float(cfg.get("mos_sigma_shrink_strength", 0.0)),
             align_warmstart_bias_basis=bool(cfg.get("align_warmstart_bias_basis", False)),
+            use_shadow_phys_ai=bool(cfg.get("use_shadow_phys_ai", False)),
+            regional_family_weights=cfg.get("regional_family_weights"),
+            shadow_model_weights=cfg.get("shadow_model_weights"),
         )
 
     def _merge_warmstart_bias(
@@ -970,7 +994,21 @@ class EnsembleProbabilityEngine:
             weighted_active = self.use_regional_nwp_weights and has_weighted_nwp_means(
                 ensemble, day_indices, event.polarity
             )
-            if self.use_regional_nwp_weights:
+            shadow_active = False
+            if self.use_shadow_phys_ai:
+                fam_w = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
+                w_mean_c, im_var_c, raw_mean_c, shadow_active = compute_phys_ai_mean_and_var(
+                    ensemble=ensemble,
+                    local_date=event.local_date,
+                    station_timezone=station.timezone,
+                    day_indices=day_indices,
+                    polarity=event.polarity,
+                    raw_extremes_c=raw_extremes_c,
+                    nwp_weights=nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+                    family_weights=fam_w,
+                    model_weights=self.shadow_model_weights,
+                )
+            elif self.use_regional_nwp_weights:
                 w_mean_c, im_var_c, raw_mean_c = compute_weighted_nwp_mean_and_var(
                     ensemble=ensemble,
                     day_indices=day_indices,
@@ -982,10 +1020,16 @@ class EnsembleProbabilityEngine:
                 w_mean_c = raw_mean_c
                 im_var_c = raw_std_c * raw_std_c
 
+            if self.use_shadow_phys_ai:
+                basis_aligned = (not self.align_warmstart_bias_basis) or shadow_active
+            else:
+                basis_aligned = (
+                    (not self.align_warmstart_bias_basis)
+                    or (not self.use_regional_nwp_weights)
+                    or weighted_active
+                )
             obs_field: Literal["forecast_extreme_c", "raw_forecast_extreme_c"] = (
-                "raw_forecast_extreme_c"
-                if (self.align_warmstart_bias_basis and self.use_regional_nwp_weights and not weighted_active)
-                else "forecast_extreme_c"
+                "forecast_extreme_c" if basis_aligned else "raw_forecast_extreme_c"
             )
             c0, c1 = self.regional_het_var.get(rp_key, (1.0, 0.2))
             het_std_c = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var_c)))
@@ -1495,6 +1539,9 @@ def build_daily_bias_observations_from_history(
     decision_time_utc: datetime | None = None,
     use_regional_nwp_weights: bool = False,
     regional_nwp_weights: Mapping[str, Sequence[float]] | None = None,
+    use_shadow_phys_ai: bool = False,
+    regional_family_weights: Mapping[str, Sequence[float]] | None = None,
+    shadow_model_weights: Mapping[str, float] | None = None,
 ) -> list[DailyBiasObservation]:
     """Build leak-free historical DailyBiasObservation pairs strictly prior to *before_local_date*.
 
@@ -1589,7 +1636,41 @@ def build_daily_bias_observations_from_history(
         raw_mean = sum(extremes) / len(extremes)
         raw_std = math.sqrt(sum((x - raw_mean) ** 2 for x in extremes) / len(extremes))
         f_mean = raw_mean
-        if use_regional_nwp_weights:
+        raw_basis_c = raw_mean
+        if use_shadow_phys_ai:
+            rp_key = region_polarity_key(station, polarity)
+            w_seq = (regional_nwp_weights or {}).get(rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
+                rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+            )
+            weights_3 = (
+                (float(w_seq[0]), float(w_seq[1]), float(w_seq[2]))
+                if use_regional_nwp_weights
+                else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+            )
+            f_seq = (regional_family_weights or {}).get(rp_key) or DEFAULT_REGIONAL_FAMILY_WEIGHTS.get(
+                rp_key, (0.5, 0.25, 0.25)
+            )
+            fam_3 = (float(f_seq[0]), float(f_seq[1]), float(f_seq[2]))
+            m_weights = shadow_model_weights if shadow_model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
+            f_mean, _, _, _ = compute_phys_ai_mean_and_var(
+                ensemble=snap,
+                local_date=d,
+                station_timezone=station.timezone,
+                day_indices=day_indices,
+                polarity=polarity,
+                raw_extremes_c=extremes,
+                nwp_weights=weights_3,
+                family_weights=fam_3,
+                model_weights=m_weights,
+            )
+            raw_basis_c, _, _ = compute_weighted_nwp_mean_and_var(
+                ensemble=snap,
+                day_indices=day_indices,
+                polarity=polarity,
+                raw_extremes_c=extremes,
+                weights=weights_3,
+            )
+        elif use_regional_nwp_weights:
             rp_key = region_polarity_key(station, polarity)
             w_seq = (regional_nwp_weights or {}).get(rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
                 rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
@@ -1624,7 +1705,7 @@ def build_daily_bias_observations_from_history(
                 forecast_std_c=raw_std if raw_std > 1e-6 else None,
                 observed_at_utc=last_obs_utc,
                 is_routine=True,
-                raw_forecast_extreme_c=raw_mean,
+                raw_forecast_extreme_c=raw_basis_c,
             )
         )
     return out

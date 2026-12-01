@@ -588,6 +588,9 @@ class AutonomousRuntime:
                     decision_time_utc=now_utc,
                     use_regional_nwp_weights=prob_engine.use_regional_nwp_weights,
                     regional_nwp_weights=prob_engine.regional_nwp_weights,
+                    use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
+                    regional_family_weights=prob_engine.regional_family_weights,
+                    shadow_model_weights=prob_engine.shadow_model_weights,
                 )
                 station_bias_by_event[event.event_id] = s_bias
                 for b_obs in s_bias:
@@ -1001,6 +1004,9 @@ class AutonomousRuntime:
                             decision_time_utc=now_utc,
                             use_regional_nwp_weights=prob_engine.use_regional_nwp_weights,
                             regional_nwp_weights=prob_engine.regional_nwp_weights,
+                            use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
+                            regional_family_weights=prob_engine.regional_family_weights,
+                            shadow_model_weights=prob_engine.shadow_model_weights,
                         )
                         try:
                             if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):

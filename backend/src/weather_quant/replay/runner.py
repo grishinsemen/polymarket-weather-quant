@@ -849,6 +849,9 @@ async def _execute_replay_isolated(
                                     decision_time_utc=tick_time,
                                     use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
                                     regional_nwp_weights=base_prob_engine.regional_nwp_weights,
+                                    use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
+                                    regional_family_weights=base_prob_engine.regional_family_weights,
+                                    shadow_model_weights=base_prob_engine.shadow_model_weights,
                                 )
                             bias_obs = rolling_bias_cache[cache_key]
                             # Hierarchical cross-station pool strictly prior to tick_time
@@ -873,6 +876,9 @@ async def _execute_replay_isolated(
                                         decision_time_utc=tick_time,
                                         use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
                                         regional_nwp_weights=base_prob_engine.regional_nwp_weights,
+                                        use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
+                                        regional_family_weights=base_prob_engine.regional_family_weights,
+                                        shadow_model_weights=base_prob_engine.shadow_model_weights,
                                     )
                                 for b_item in rolling_bias_cache[ok]:
                                     gk = (other_icao, b_item.local_date)

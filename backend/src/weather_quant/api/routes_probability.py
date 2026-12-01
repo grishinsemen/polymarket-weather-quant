@@ -154,6 +154,9 @@ async def recompute_probabilities(
                 decision_time_utc=ensure_utc(clock.now()),
                 use_regional_nwp_weights=engine.use_regional_nwp_weights,
                 regional_nwp_weights=engine.regional_nwp_weights,
+                use_shadow_phys_ai=engine.use_shadow_phys_ai,
+                regional_family_weights=engine.regional_family_weights,
+                shadow_model_weights=engine.shadow_model_weights,
             )
         else:
             bias_obs = []
