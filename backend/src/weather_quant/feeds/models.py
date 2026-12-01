@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-MosFeedSource = Literal["dwd_mosmix", "noaa_nbm_nbs", "noaa_lamp_lav", "nws_point"]
+MosFeedSource = Literal["dwd_mosmix", "noaa_nbm_nbs", "noaa_nbm_nbp", "noaa_lamp_lav", "nws_point"]
 
 
 class ExternalMosForecast(BaseModel):

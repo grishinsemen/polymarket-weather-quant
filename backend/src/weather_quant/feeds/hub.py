@@ -10,6 +10,7 @@ import httpx
 
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import EnsembleSnapshot, Station
+from weather_quant.feeds.iem_mos import IemMosClient
 from weather_quant.feeds.models import ExternalMosForecast
 from weather_quant.feeds.mosmix import DwdMosmixClient
 from weather_quant.feeds.noaa_text import NoaaTextMosClient
@@ -21,7 +22,8 @@ logger = logging.getLogger(__name__)
 class ExternalMosFeedHub:
     """Fetches and caches $0 operational MOS anchors with graceful failure isolation.
 
-    - US stations: NWS Point Forecast (``api.weather.gov``) + NOAA NBM v5.0 (``NBS``).
+    - US stations: NWS Point Forecast (``api.weather.gov``), NOAA NBM (``NBS``/``NBE``
+      with ``TXN/XND`` via IEM MOS API + AWS S3 fallback), and hourly ``LAMP (LAV)``.
     - Non-US stations: DWD MOSMIX_L (``opendata.dwd.de``).
 
     Never raises on upstream network hiccups so the 24/7 trading hot path stays non-blocking.
@@ -40,6 +42,7 @@ class ExternalMosFeedHub:
         self.enabled = bool(enabled)
         self._mosmix = DwdMosmixClient(client=client, clock=self._clock, timeout_seconds=10.0)
         self._nws = NwsPointForecastClient(client=client, clock=self._clock, timeout_seconds=10.0)
+        self._iem = IemMosClient(client=client, clock=self._clock, timeout_seconds=15.0)
         self._noaa = NoaaTextMosClient(client=client, clock=self._clock, timeout_seconds=25.0)
         self._cache: dict[tuple[str, date], tuple[datetime, dict[str, float]]] = {}
 
@@ -64,10 +67,21 @@ class ExternalMosFeedHub:
                 prefix="nws_point",
                 coro=self._nws.fetch_forecast(station, local_date),
             )
-            await self._collect_source(
+            got_nbm = await self._collect_source(
                 anchors,
                 prefix="nbm",
-                coro=self._noaa.fetch_nbm_nbs(station, local_date),
+                coro=self._iem.fetch_nbm_nbs(station, local_date),
+            )
+            if not got_nbm:
+                await self._collect_source(
+                    anchors,
+                    prefix="nbm",
+                    coro=self._noaa.fetch_nbm_nbs(station, local_date),
+                )
+            await self._collect_source(
+                anchors,
+                prefix="lamp",
+                coro=self._iem.fetch_lamp_lav(station, local_date),
             )
         else:
             await self._collect_source(
@@ -85,21 +99,25 @@ class ExternalMosFeedHub:
         *,
         prefix: str,
         coro: Any,
-    ) -> None:
+    ) -> bool:
         try:
             res: ExternalMosForecast | None = await coro
         except Exception as exc:
             logger.debug("External MOS feed %s unavailable: %s", prefix, exc)
-            return
+            return False
         if res is None:
-            return
+            return False
+        added = False
         if res.predicted_high_c is not None:
             anchors[f"{prefix}_high_c"] = round(float(res.predicted_high_c), 3)
             anchors[f"{prefix}_extreme_c"] = round(float(res.predicted_high_c), 3)
+            added = True
         if res.predicted_low_c is not None:
             anchors[f"{prefix}_low_c"] = round(float(res.predicted_low_c), 3)
+            added = True
         if res.uncertainty_c is not None:
             anchors[f"{prefix}_uncertainty_c"] = round(float(res.uncertainty_c), 3)
+        return added
 
     async def enrich_ensemble(
         self,
@@ -165,7 +183,7 @@ def apply_date_mos_anchors(ensemble: EnsembleSnapshot, local_date: date) -> Ense
     merged = {
         k: v
         for k, v in meta.items()
-        if not k.startswith(("mosmix_", "nws_point_", "nbm_"))
+        if not k.startswith(("mosmix_", "nbm_", "nws_point_", "lamp_", "nbp_"))
     }
     merged.update(anchors)
     return ensemble.model_copy(update={"metadata": merged})

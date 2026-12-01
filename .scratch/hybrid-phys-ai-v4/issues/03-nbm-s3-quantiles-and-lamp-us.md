@@ -1,6 +1,6 @@
 # Issue 03: Парсинг `NBM NBS (TXN/XND/TSD)`, квантилей `NBP (P05..P95)` и `LAMP (LAV)` для США
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 02
 
 ## Цель
@@ -20,3 +20,4 @@ Blocked by: 02
 
 ## Comments
 - 2026-12-01: Проверен `HTTP 206` доступ к `blend_nbptx.t12z` на `noaa-nbm-grib2-pds.s3.amazonaws.com` и `TXN/XND/TSD` через IEM MOS JSON.
+- 2026-12-02: Реализовано в ветке `feat/iem-mos-nbm-lamp`: добавлен `feeds/iem_mos.py` (`IemMosClient` для `NBS`/`NBE`/`LAV` с `TXN/XND/TSD`, кэшем и исторической загрузкой `available_at_utc < decision_time`), в `feeds/noaa_text.py` добавлен AWS S3 primary + парсер `TXN/XND/TSD` и квантилей `blend_nbptx` (`TXNP1..9`), подключено в `ExternalMosFeedHub`, покрыто тестами `test_18_iem_mos_and_nbp.py`.

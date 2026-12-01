@@ -1,9 +1,14 @@
 """Lightweight $0 operational MOS feeds and honest init-time archive clients."""
 
 from weather_quant.feeds.hub import ExternalMosFeedHub
+from weather_quant.feeds.iem_mos import IemMosClient, parse_iem_mos_payload
 from weather_quant.feeds.models import ExternalMosForecast
 from weather_quant.feeds.mosmix import DwdMosmixClient, parse_mosmix_kml
-from weather_quant.feeds.noaa_text import NoaaTextMosClient, parse_noaa_text_bulletin
+from weather_quant.feeds.noaa_text import (
+    NoaaTextMosClient,
+    parse_nbm_nbp_bulletin,
+    parse_noaa_text_bulletin,
+)
 from weather_quant.feeds.nws_point import NwsPointForecastClient, parse_nws_forecast_periods
 from weather_quant.feeds.previous_runs import PreviousRunsArchiveFetcher
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
@@ -12,11 +17,14 @@ __all__ = [
     "DwdMosmixClient",
     "ExternalMosFeedHub",
     "ExternalMosForecast",
+    "IemMosClient",
     "NoaaTextMosClient",
     "NwsPointForecastClient",
     "PreviousRunsArchiveFetcher",
     "ShadowModelFeedHub",
+    "parse_iem_mos_payload",
     "parse_mosmix_kml",
+    "parse_nbm_nbp_bulletin",
     "parse_noaa_text_bulletin",
     "parse_nws_forecast_periods",
 ]
