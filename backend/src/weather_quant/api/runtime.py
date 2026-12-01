@@ -19,6 +19,7 @@ from weather_quant.clob.orderbook_ws import ClobOrderBookStream
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, OrderBookSnapshot, WeatherEvent
 from weather_quant.feeds.hub import ExternalMosFeedHub, apply_date_mos_anchors
+from weather_quant.feeds.shadow_models import ShadowModelFeedHub
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
 from weather_quant.probability.engine import (
     DailyBiasObservation,
@@ -154,6 +155,15 @@ class AutonomousRuntime:
             # Disable live external HTTP feeds in ephemeral :memory: test runs unless explicitly injected
             hub = ExternalMosFeedHub(clock=clock, enabled=(db.db_path != ":memory:"))
             self.app.state.mos_feed_hub = hub
+        return hub
+
+    def _get_shadow_feed_hub(self) -> ShadowModelFeedHub:
+        hub = getattr(self.app.state, "shadow_feed_hub", None)
+        if not isinstance(hub, ShadowModelFeedHub):
+            db: Database = self.app.state.db
+            clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+            hub = ShadowModelFeedHub(clock=clock, enabled=(db.db_path != ":memory:"))
+            self.app.state.shadow_feed_hub = hub
         return hub
 
     async def _get_strategy_engine(self) -> StrategyEngine:
@@ -308,6 +318,7 @@ class AutonomousRuntime:
         now_utc: Any,
         *,
         mos_hub: ExternalMosFeedHub | None = None,
+        shadow_hub: ShadowModelFeedHub | None = None,
         station_active_dates: list[Any] | None = None,
         allow_network_fetch: bool = True,
         inter_fetch_delay_seconds: float = 0.0,
@@ -320,6 +331,7 @@ class AutonomousRuntime:
             if age < self._station_refresh_interval(icao) and _ensemble_covers_event_date(
                 cached, event
             ):
+                had_shadow = isinstance((cached.metadata or {}).get("shadow_models"), dict)
                 event_snap = (
                     cached
                     if cached.event_id == event.event_id
@@ -333,8 +345,15 @@ class AutonomousRuntime:
                         primary_date=event.local_date,
                     )
                     self._ensemble_cache[icao] = event_snap
+                if shadow_hub is not None and not had_shadow:
+                    event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
+                    self._ensemble_cache[icao] = event_snap
+                newly_attached_shadow = (
+                    not had_shadow
+                    and isinstance((event_snap.metadata or {}).get("shadow_models"), dict)
+                )
                 arch_key = (icao, ensure_utc(event_snap.fetched_at_utc).isoformat())
-                if arch_key not in self._archived_ensemble_keys:
+                if arch_key not in self._archived_ensemble_keys or newly_attached_shadow:
                     self._archived_ensemble_keys.add(arch_key)
                     await archive.awrite_ensemble_snapshots([event_snap])
                 return apply_date_mos_anchors(event_snap, event.local_date)
@@ -375,6 +394,8 @@ class AutonomousRuntime:
                     target_dates,
                     primary_date=event.local_date,
                 )
+            if shadow_hub is not None:
+                snap = await shadow_hub.enrich_ensemble(snap, event.station)
             self._ensemble_cache[icao] = snap
             self._archived_ensemble_keys.add(
                 (icao, ensure_utc(snap.fetched_at_utc).isoformat())
@@ -542,6 +563,8 @@ class AutonomousRuntime:
                     self._hist_ensembles_cache = []
             hist_ensembles = self._hist_ensembles_cache
             mos_hub = self._get_mos_feed_hub()
+            shadow_hub = self._get_shadow_feed_hub()
+            shadow_hub.begin_cycle()
 
             # Build per-event station bias and cross-station hierarchical global bias pool
             event_metars_cache: dict[str, list[MetarObservation]] = {}
@@ -594,6 +617,7 @@ class AutonomousRuntime:
                     archive,
                     now_utc,
                     mos_hub=mos_hub,
+                    shadow_hub=shadow_hub,
                     station_active_dates=active_dates_by_icao.get(ev_icao),
                     allow_network_fetch=can_fetch_here,
                     inter_fetch_delay_seconds=delay_sec,

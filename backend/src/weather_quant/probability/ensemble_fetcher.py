@@ -19,6 +19,7 @@ DEFAULT_ENSEMBLE_MODELS: tuple[str, ...] = (
     "gfs_seamless",
     "icon_seamless",
 )
+DEFAULT_ENSEMBLE_HOURLY_VARS: tuple[str, ...] = ("temperature_2m",)
 
 
 class EnsembleFetcherPort(Protocol):
@@ -161,12 +162,14 @@ class OpenMeteoEnsembleFetcher:
         client: httpx.AsyncClient | None = None,
         clock: Clock | None = None,
         models: Sequence[str] = DEFAULT_ENSEMBLE_MODELS,
+        hourly_variables: Sequence[str] = DEFAULT_ENSEMBLE_HOURLY_VARS,
         timeout_seconds: float = 20.0,
         archive_dir: Path | str | None = None,
     ) -> None:
         self._external_client = client
         self._clock: Clock = clock or SystemClock()
         self._models = list(models)
+        self._hourly_variables = tuple(hourly_variables) or DEFAULT_ENSEMBLE_HOURLY_VARS
         self._timeout_seconds = timeout_seconds
         self._archive_dir = Path(archive_dir) if archive_dir is not None else None
 
@@ -186,7 +189,7 @@ class OpenMeteoEnsembleFetcher:
             "latitude": station.lat,
             "longitude": station.lon,
             "elevation": station.elevation_m,
-            "hourly": "temperature_2m,wind_speed_10m,wind_direction_10m,cloud_cover,relative_humidity_2m",
+            "hourly": ",".join(self._hourly_variables),
             "models": ",".join(self._models),
             "timezone": "UTC",
         }
@@ -196,7 +199,7 @@ class OpenMeteoEnsembleFetcher:
             params["end_date"] = (local_date + timedelta(days=1)).isoformat()
         else:
             params["past_days"] = 1
-            params["forecast_days"] = 4
+            params["forecast_days"] = 3
 
         client, owns_client = await self._get_client()
         try:

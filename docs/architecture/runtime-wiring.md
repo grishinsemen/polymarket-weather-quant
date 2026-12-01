@@ -9,6 +9,7 @@ Navigation reference showing where shared runtime singletons live and how the 24
 - `radar_service`: `StationRadarService` (Gamma discovery + `Routine METAR` polling + `/ws/stream` fan-out)
 - `clob_stream`: `ClobOrderBookStream` (`wss://ws-subscriptions-clob.polymarket.com/ws/market` + 10s `PING` + depth/stale tracking)
 - `ensemble_fetcher`: `EnsembleFetcherPort` (`OpenMeteoEnsembleFetcher` fetching temp/wind/cloud/humidity)
+- `mos_feed_hub` / `shadow_feed_hub`: `ExternalMosFeedHub` (`MOSMIX_L`/`NBM`/`NWS`) and `ShadowModelFeedHub` (silent AI/high-res shadow archiving in `ensemble.metadata["shadow_models"]`)
 - `probability_engine`: `EnsembleProbabilityEngine` (3-layer baseline `ensemble-3layer-v1`)
 - `mos_provider`: `MosProbabilityProvider` (persisted `LightGBM` quantile MOS loaded via `load_mos_provider_for_version`)
 - `strategy_store` / `paper_executor` / `strategy_engine`: `StrategyStore`, `PaperExecutor`, `StrategyEngine` (honors active DB `strategy_version`)

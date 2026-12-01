@@ -1,6 +1,6 @@
 # Issue 01: Тихий shadow-сбор AI-ансамблей (`AIFS` / `AIGEFS`) и региональных high-res моделей
 
-Status: ready-for-agent
+Status: resolved
 
 ## Цель
 Начать копить в Parquet-архиве (`ensemble.metadata`) почасовые прогнозы (и 15-мин `HRRR` для US) новых семейств моделей, **никак не меняя расчёты и торговые решения активной модели `emos-student-t-v2`** (чтобы не загрязнить текущую абляцию MOS 3–5 декабря).
@@ -25,3 +25,6 @@ Status: ready-for-agent
 
 ## Comments
 - 2026-12-01: Создан после аудита доступных моделей Open-Meteo и диагностики `n=129`.
+- 2026-12-01: Реализован в ветке `feat/shadow-highres-ai` (`feeds/shadow_models.py`, wiring в `api/runtime.py`, тест `tests/test_17_shadow_highres_ai_ingest.py` с проверкой побитовой инвариантности `emos-student-t-v2`).
+- 2026-12-01: Live-проверка выявила жёсткий дневной лимит `ensemble-api.open-meteo.com` (`10,000/day`, общий с боевым `OpenMeteoEnsembleFetcher`), тогда как `api.open-meteo.com/v1/forecast` имеет отдельный пул и весит `cost=1.0` на батч из 5–7 моделей. Поэтому дефолт Stage 1 (`enable_shadow_ensembles=False`) собирает `ecmwf_aifs025_single` + `ncep_aigfs025` + региональный `icon_d2`/`icon_eu` + локальные high-res (`gfs_hrrr` + `minutely_15`, `ukmo_uk_deterministic_2km` и др.) одним дешёвым запросом на `api.open-meteo.com/v1/forecast` с раздельными 429 cooldown по эндпоинтам, чтобы никогда не душить квоту `emos-student-t-v2`.
+- 2026-12-02: Оптимизация квот перед коммитом: в боевом `OpenMeteoEnsembleFetcher` оставлена только `temperature_2m` и окно `forecast_days=3` (~6x экономия `ensemble-api`), а в `ShadowModelFeedHub` добавлен региональный TTL (`60m` US под часовой `HRRR` / `180m` global).

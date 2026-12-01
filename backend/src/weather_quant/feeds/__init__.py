@@ -6,6 +6,7 @@ from weather_quant.feeds.mosmix import DwdMosmixClient, parse_mosmix_kml
 from weather_quant.feeds.noaa_text import NoaaTextMosClient, parse_noaa_text_bulletin
 from weather_quant.feeds.nws_point import NwsPointForecastClient, parse_nws_forecast_periods
 from weather_quant.feeds.previous_runs import PreviousRunsArchiveFetcher
+from weather_quant.feeds.shadow_models import ShadowModelFeedHub
 
 __all__ = [
     "DwdMosmixClient",
@@ -14,6 +15,7 @@ __all__ = [
     "NoaaTextMosClient",
     "NwsPointForecastClient",
     "PreviousRunsArchiveFetcher",
+    "ShadowModelFeedHub",
     "parse_mosmix_kml",
     "parse_noaa_text_bulletin",
     "parse_nws_forecast_periods",
