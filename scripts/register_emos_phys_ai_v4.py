@@ -233,8 +233,15 @@ async def main() -> None:
             created_at_utc=datetime.now(timezone.utc),
         )
         if "emos-phys-ai-v4" in existing:
-            print("ModelVersion 'emos-phys-ai-v4' already registered; reusing existing record.", flush=True)
-            v4_rec = existing["emos-phys-ai-v4"]
+            await db.conn.execute(
+                "UPDATE model_versions SET config_json = ?, description = ? WHERE model_version = ?",
+                (json.dumps(v4_cfg), v4_rec.description, "emos-phys-ai-v4"),
+            )
+            await db.conn.commit()
+            print("Updated ModelVersion 'emos-phys-ai-v4' config_json (is_active preserved).", flush=True)
+            v4_rec = existing["emos-phys-ai-v4"].model_copy(
+                update={"config_json": v4_cfg, "description": v4_rec.description}
+            )
         else:
             await register_model_version(db, v4_rec, activate=False)
             print("Registered ModelVersion 'emos-phys-ai-v4' (is_active=False).", flush=True)

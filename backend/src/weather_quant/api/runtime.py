@@ -162,7 +162,13 @@ class AutonomousRuntime:
         if not isinstance(hub, ShadowModelFeedHub):
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
-            hub = ShadowModelFeedHub(clock=clock, enabled=(db.db_path != ":memory:"))
+            is_live = db.db_path != ":memory:"
+            hub = ShadowModelFeedHub(
+                clock=clock,
+                enabled=is_live,
+                enable_shadow_ensembles=is_live,
+                ensemble_refresh_minutes=360,
+            )
             self.app.state.shadow_feed_hub = hub
         return hub
 

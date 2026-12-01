@@ -31,37 +31,37 @@ def test_select_shadow_models_covers_all_stations() -> None:
     assert us_m15 is True
 
     uk_ens, uk_hr, uk_m15 = select_shadow_models_for_station(get_station("EGLC"))
-    assert "icon_eu" in uk_ens and "ecmwf_aifs025" in uk_ens and "ncep_aigefs025" in uk_ens
+    assert uk_ens == ("ecmwf_aifs025", "ncep_aigefs025")
     assert "ukmo_uk_deterministic_2km" in uk_hr
     assert "icon_eu" in uk_hr
     assert "ecmwf_aifs025_single" in uk_hr and "ncep_aigfs025" in uk_hr
     assert uk_m15 is False
 
     de_ens, de_hr, _ = select_shadow_models_for_station(get_station("EDDM"))
-    assert "icon_d2" in de_ens
+    assert de_ens == ("ecmwf_aifs025", "ncep_aigefs025")
     assert "icon_d2" in de_hr and "meteofrance_arpege_europe" in de_hr
 
     ru_ens, ru_hr, _ = select_shadow_models_for_station(get_station("UUWW"))
-    assert "icon_eu" in ru_ens
+    assert ru_ens == ("ecmwf_aifs025", "ncep_aigefs025")
     assert "icon_eu" in ru_hr and len(ru_hr) >= 4
 
     jp_ens, jp_hr, _ = select_shadow_models_for_station(get_station("RJTT"))
-    assert "ukmo_global_ensemble_20km" in jp_ens
+    assert jp_ens == ("ecmwf_aifs025", "ncep_aigefs025")
     assert "jma_msm" in jp_hr and "ecmwf_aifs025_single" in jp_hr
 
     kr_ens, kr_hr, _ = select_shadow_models_for_station(get_station("RKSI"))
-    assert "kma_gdps" in kr_hr and "ukmo_global_ensemble_20km" in kr_ens
+    assert "kma_gdps" in kr_hr and kr_ens == ("ecmwf_aifs025", "ncep_aigefs025")
 
     ca_ens, ca_hr, _ = select_shadow_models_for_station(get_station("CYYZ"))
     assert "gem_hrdps_continental" in ca_hr
 
     nz_ens, nz_hr, _ = select_shadow_models_for_station(get_station("NZWN"))
-    assert "ukmo_global_ensemble_20km" in nz_ens
+    assert nz_ens == ("ecmwf_aifs025", "ncep_aigefs025")
     assert "ukmo_global_deterministic_10km" in nz_hr
 
     for st in list_stations():
         ens_m, hr_m, _ = select_shadow_models_for_station(st)
-        assert "ecmwf_aifs025" in ens_m and "ncep_aigefs025" in ens_m
+        assert ens_m == ("ecmwf_aifs025", "ncep_aigefs025")
         assert "ecmwf_aifs025_single" in hr_m and "ncep_aigfs025" in hr_m
         assert len(hr_m) >= 4
 
@@ -391,5 +391,82 @@ async def test_shadow_hub_regional_refresh_ttl() -> None:
     hub.begin_cycle()
     assert await hub.get_shadow_payload(eglc) is not None
     assert calls == ["EU"]
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shadow_hub_independent_ensemble_and_highres_ttls() -> None:
+    from weather_quant.discovery.stations import get_station
+
+    now = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
+    clock = VirtualClock(now)
+    klga = get_station("KLGA")
+    assert klga is not None
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "ensemble-api.open-meteo.com":
+            return httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-12-02T00:00", "2026-12-02T12:00"],
+                        "temperature_2m_ecmwf_aifs025_ensemble": [9.0, 12.0],
+                        "temperature_2m_member01_ecmwf_aifs025_ensemble": [10.0, 13.0],
+                        "temperature_2m_ncep_aigefs025": [9.5, 12.5],
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "hourly": {
+                    "time": ["2026-12-02T00:00", "2026-12-02T12:00"],
+                    "temperature_2m_gfs_hrrr": [9.2, 12.8],
+                    "temperature_2m_ecmwf_aifs025_single": [9.1, 12.4],
+                }
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    hub = ShadowModelFeedHub(
+        clock=clock,
+        client=client,
+        refresh_minutes_us=60,
+        refresh_minutes_global=180,
+        ensemble_refresh_minutes=360,
+        max_fetches_per_cycle=4,
+        inter_request_delay_seconds=0.0,
+        enable_shadow_ensembles=True,
+    )
+
+    # t=0: fetches BOTH ensemble-api (6h) and api.open-meteo.com (1h US)
+    hub.begin_cycle()
+    p0 = await hub.get_shadow_payload(klga)
+    assert p0 is not None
+    assert set(p0["ensembles"].keys()) == {"ecmwf_aifs025", "ncep_aigefs025"}
+    assert "gfs_hrrr" in p0["highres"]
+    assert calls == ["ensemble-api.open-meteo.com", "api.open-meteo.com"]
+
+    # t=+65m: highres (60m) refetches, ensemble (360m) stays cached & preserved in payload!
+    calls.clear()
+    clock.set(now + timedelta(minutes=65))
+    hub.begin_cycle()
+    p1 = await hub.get_shadow_payload(klga)
+    assert p1 is not None
+    assert set(p1["ensembles"].keys()) == {"ecmwf_aifs025", "ncep_aigefs025"}
+    assert "gfs_hrrr" in p1["highres"]
+    assert calls == ["api.open-meteo.com"]
+
+    # t=+365m: both highres and ensemble (360m) expire and refetch
+    calls.clear()
+    clock.set(now + timedelta(minutes=365))
+    hub.begin_cycle()
+    p2 = await hub.get_shadow_payload(klga)
+    assert p2 is not None
+    assert calls == ["ensemble-api.open-meteo.com", "api.open-meteo.com"]
 
     await client.aclose()

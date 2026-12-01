@@ -64,14 +64,14 @@ HIGHRES_SHADOW_MODELS: tuple[str, ...] = (
     "gem_global",
 )
 
-# Learned strictly on 365-day walk-forward history <= 2026-11-24: (old3, highres, ai)
+# Debiased simplex weights learned strictly on 365-day history <= 2026-11-24: (old3, highres, ai)
 DEFAULT_REGIONAL_FAMILY_WEIGHTS: dict[str, tuple[float, float, float]] = {
-    "US_HIGHEST": (0.426, 0.385, 0.189),
-    "US_LOWEST": (0.456, 0.155, 0.389),
-    "EU_HIGHEST": (0.377, 0.488, 0.135),
-    "EU_LOWEST": (0.690, 0.209, 0.101),
-    "ASIA_OTHER_HIGHEST": (0.700, 0.011, 0.289),
-    "ASIA_OTHER_LOWEST": (0.499, 0.292, 0.209),
+    "US_HIGHEST": (0.250, 0.443, 0.307),
+    "US_LOWEST": (0.474, 0.093, 0.433),
+    "EU_HIGHEST": (0.476, 0.221, 0.303),
+    "EU_LOWEST": (0.607, 0.251, 0.141),
+    "ASIA_OTHER_HIGHEST": (0.576, 0.057, 0.367),
+    "ASIA_OTHER_LOWEST": (0.467, 0.276, 0.257),
 }
 
 # Inverse-MSE weights (1 / max(0.5, rmse^2)) on 365-day history <= 2026-11-24

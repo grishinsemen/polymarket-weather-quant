@@ -65,7 +65,6 @@ def select_shadow_models_for_station(
 
     if region == "EU":
         reg_ens = "icon_d2" if icao in _CENTRAL_EU_ICAOS else "icon_eu"
-        ens_models = (*AI_ENSEMBLE_MODELS, reg_ens)
         if country in {"GB", "UK"} or icao in _UK_ICAOS:
             hr_models: tuple[str, ...] = (
                 "ukmo_uk_deterministic_2km",
@@ -83,9 +82,8 @@ def select_shadow_models_for_station(
                 "knmi_harmonie_arome_europe",
                 *AI_SINGLE_MODELS,
             )
-        return ens_models, hr_models, False
+        return AI_ENSEMBLE_MODELS, hr_models, False
 
-    ens_models = (*AI_ENSEMBLE_MODELS, "ukmo_global_ensemble_20km")
     if country == "JP" or icao.startswith("RJ"):
         hr_models = ("jma_msm", "jma_gsm", "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "KR" or icao.startswith("RK"):
@@ -99,7 +97,7 @@ def select_shadow_models_for_station(
             "gem_global",
             *AI_SINGLE_MODELS,
         )
-    return ens_models, hr_models, False
+    return AI_ENSEMBLE_MODELS, hr_models, False
 
 
 def _match_requested_model(
@@ -297,6 +295,7 @@ class ShadowModelFeedHub:
         refresh_minutes: int | None = None,
         refresh_minutes_us: int = 60,
         refresh_minutes_global: int = 180,
+        ensemble_refresh_minutes: int = 360,
         max_fetches_per_cycle: int = 4,
         inter_request_delay_seconds: float = 1.2,
         enabled: bool = True,
@@ -312,6 +311,7 @@ class ShadowModelFeedHub:
         else:
             self._refresh_us = timedelta(minutes=max(5, refresh_minutes_us))
             self._refresh_global = timedelta(minutes=max(5, refresh_minutes_global))
+        self._ens_refresh = timedelta(minutes=max(30, ensemble_refresh_minutes))
         self._max_fetches_per_cycle = max(1, max_fetches_per_cycle)
         self._inter_request_delay = max(0.0, inter_request_delay_seconds)
         self.enabled = bool(enabled)
@@ -319,6 +319,8 @@ class ShadowModelFeedHub:
         self._timeout_seconds = timeout_seconds
 
         self._cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
+        self._ens_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
+        self._hr_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
         self._ens_cooldown_until: datetime | None = None
         self._ens_consecutive_429s: int = 0
         self._hr_cooldown_until: datetime | None = None
@@ -394,16 +396,30 @@ class ShadowModelFeedHub:
         now_utc = ensure_utc(self._clock.now())
         icao = station.icao.strip().upper()
         cached = self._cache.get(icao)
-        if cached is not None and (now_utc - cached[0]) < self._station_refresh_interval(station):
+        hr_cached = self._hr_cache.get(icao)
+        ens_cached = self._ens_cache.get(icao)
+
+        hr_ttl = self._station_refresh_interval(station)
+        hr_fresh = hr_cached is not None and (now_utc - hr_cached[0]) < hr_ttl
+        ens_fresh = (
+            (not self._enable_shadow_ensembles)
+            or (ens_cached is not None and (now_utc - ens_cached[0]) < self._ens_refresh)
+        )
+        if cached is not None and hr_fresh and ens_fresh:
             return dict(cached[1])
 
         ens_models, hr_models, fetch_m15 = select_shadow_models_for_station(station)
         want_ens = (
             self._enable_shadow_ensembles
+            and not ens_fresh
             and bool(ens_models)
             and not self._in_cooldown("ensemble", now_utc)
         )
-        want_hr = bool(hr_models) and not self._in_cooldown("highres", now_utc)
+        want_hr = (
+            not hr_fresh
+            and bool(hr_models)
+            and not self._in_cooldown("highres", now_utc)
+        )
 
         if (not want_ens and not want_hr) or self._cycle_fetch_count >= self._max_fetches_per_cycle:
             return dict(cached[1]) if cached is not None else None
@@ -411,10 +427,11 @@ class ShadowModelFeedHub:
         self._cycle_fetch_count += 1
         owns_client = self._external_client is None
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
-        ens_times: list[str] = []
-        ens_agg: dict[str, dict[str, Any]] = {}
-        hr_times: list[str] = []
-        hr_agg: dict[str, dict[str, Any]] = {}
+        ens_times: list[str] = ens_cached[1] if ens_cached is not None else []
+        ens_agg: dict[str, dict[str, Any]] = ens_cached[2] if ens_cached is not None else {}
+        hr_times: list[str] = hr_cached[1] if hr_cached is not None else []
+        hr_agg: dict[str, dict[str, Any]] = hr_cached[2] if hr_cached is not None else {}
+        fetched_any = False
 
         base_params: dict[str, Any] = {
             "latitude": station.lat,
@@ -427,7 +444,7 @@ class ShadowModelFeedHub:
         }
 
         try:
-            # 1. Optional batched AI + regional ensembles (disabled by default to save daily quota)
+            # 1. AI ensembles (ecmwf_aifs025 + ncep_aigefs025) on 6h refresh budget
             if want_ens:
                 try:
                     raw = await self._fetch_endpoint_json(
@@ -437,7 +454,11 @@ class ShadowModelFeedHub:
                         {**base_params, "models": ",".join(ens_models)},
                     )
                     if raw is not None:
-                        ens_times, ens_agg = parse_shadow_ensemble_payload(raw, ens_models)
+                        parsed_t, parsed_e = parse_shadow_ensemble_payload(raw, ens_models)
+                        if parsed_e:
+                            ens_times, ens_agg = parsed_t, parsed_e
+                            self._ens_cache[icao] = (now_utc, ens_times, ens_agg)
+                            fetched_any = True
                 except Exception as exc:
                     logger.debug("Shadow ensemble fetch failed for %s: %s", icao, exc)
 
@@ -457,17 +478,23 @@ class ShadowModelFeedHub:
                         hr_params,
                     )
                     if raw is not None:
-                        hr_times, hr_agg = parse_shadow_highres_payload(
+                        parsed_ht, parsed_h = parse_shadow_highres_payload(
                             raw, hr_models, station.timezone
                         )
+                        if parsed_h:
+                            hr_times, hr_agg = parsed_ht, parsed_h
+                            self._hr_cache[icao] = (now_utc, hr_times, hr_agg)
+                            fetched_any = True
                 except Exception as exc:
                     logger.debug("Shadow highres fetch failed for %s: %s", icao, exc)
         finally:
             if owns_client:
                 await client.aclose()
 
-        if not ens_agg and not hr_agg:
+        if not fetched_any and (not ens_agg and not hr_agg):
             return dict(cached[1]) if cached is not None else None
+        if not fetched_any and cached is not None:
+            return dict(cached[1])
 
         payload: dict[str, Any] = {
             "fetched_at_utc": ensure_utc(self._clock.now()).isoformat(),
