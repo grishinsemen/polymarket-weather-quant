@@ -1,0 +1,33 @@
+{
+  "model_version": "emos-student-t-v2",
+  "lookback_hours": null,
+  "chunk_ticks": 360,
+  "variants": [
+    {
+      "name": "v6.1_live",
+      "base_strategy": "kelly-multi-strict-v6.1",
+      "overrides": {}
+    },
+    {
+      "name": "v6.1_min_edge_7c",
+      "base_strategy": "kelly-multi-strict-v6.1",
+      "overrides": {
+        "min_edge": 0.07
+      }
+    },
+    {
+      "name": "v6.1_passive_only",
+      "base_strategy": "kelly-multi-strict-v6.1",
+      "overrides": {
+        "enable_selective_taker": false
+      }
+    },
+    {
+      "name": "v6.1_no_cap_75",
+      "base_strategy": "kelly-multi-strict-v6.1",
+      "overrides": {
+        "max_buy_no_price": 0.75
+      }
+    }
+  ]
+}

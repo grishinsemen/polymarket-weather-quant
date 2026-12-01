@@ -25,7 +25,9 @@
 | 2026-11-28 | `exp-ba7fb1567b2f` | `emos-student-t-v2` | `kelly-multi-strict-v4` | `2026-11-25..28` (`1223t`) | — | — | `-4.77¢` (`-3.11¢`) | `39` (`66.0%`) | `19.21%` | `-$0.64` | Кандидат (`is_active=0`, `Sharpe +0.197`) |
 | 2026-11-28 | `exp-c1ddd31af184` | `emos-student-t-v2` | `kelly-multi-strict-v5` | `2026-11-25..28` (`1630t`) | `1.248` (`-0.178`) | `0.625` | `-2.76¢` (`-1.63¢`) | `45` (`78.4%`) | `15.07%` | `+$3.44` | Принят этапно (`TAKER_NO_ONLY`, `Sharpe +0.286`) |
 | 2026-11-28 | `--suite v6_roi` | `emos-student-t-v2` | `kelly-multi-strict-v6` | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | `+0.58¢` (`Maker +0.98¢`) | `31` (`64.6%`) | `10.57%` | `+$8.01` | `NO-Only` + `spread=0` (`Sharpe +0.443`, обе контур-метки CLV > 0) |
-| 2026-11-29 | `--suite v6_roi` | **`emos-student-t-v2`** | **`kelly-multi-strict-v6.1`** | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | **`+1.18¢`** (`Maker +0.97¢` / `TakerDrift +1.91¢`) | `30` (`63.8%`) | **`9.55%`** | **`+$9.82`** | **Promoted (LIVE: `NO-Only`, `spread=0`, `rank_by_roi`, `Sharpe +0.516`)** |
+| 2026-11-29 | `--suite v6_roi` | `emos-student-t-v2` | `kelly-multi-strict-v6.1` | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | `+1.18¢` (`Maker +0.97¢` / `TakerDrift +1.91¢`) | `30` (`63.8%`) | `9.55%` | `+$9.82` | Заменена на `v6.1.1` (см. ниже) |
+| 2026-12-01 | `exp-269c5d153c35` | `emos-student-t-v2` | `kelly-multi-strict-v6.1` | `2026-11-25..12-01` (`4.35M` books) | `1.491` (`-0.167`) | `0.690` | `-0.4¢` (`Maker +0.1¢` / `TakerDrift +1.0¢`) | `62` (`76.5%`) | `21.61%` | `+$0.30` | Baseline на 7-дн архиве (`Sharpe +0.92`) |
+| 2026-12-01 | `exp-51923b3a1f92` | **`emos-student-t-v2`** | **`kelly-multi-strict-v6.1.1`** | `2026-11-25..12-01` (`4.35M` books) | `1.491` (`-0.167`) | `0.690` | `-0.5¢` (`Maker +0.0¢` / `TakerDrift +0.7¢`) | `56` (`77.5%`) | `22.39%` | **`+$7.80`** | **Promoted (LIVE: `cancel_stale_exit_orders=True`, `Sharpe +3.73`, `Sortino +7.14`)** |
 | 2026-11-27 | `exp-77ecbe4c4400` | `emos-student-t-v3` | `kelly-multi-strict-v3` | `2026-11-25..27` (расш.) | `1.351` (`-0.235`) | `0.670` | `-5.20¢` (`0.0¢`) | `23` (`62%`) | `22.41%` | `-$15.13` | Кандидат (`is_active=False`, см. ниже) |
 
 ---
@@ -133,22 +135,29 @@
 | **`2_v6_roi_ranked` (`kelly-multi-strict-v6.1`)** | 30 | 63.8% | **+$9.82** | **9.55%** | +0.516 | +0.0937 | **+0.97¢** | **+1.91¢** | **+1.18¢** | -0.670 | 7 / 13 | **Зарегистрирован как `kelly-multi-strict-v6.1` (`is_active=False`): улучшает `v6` по PnL, DD, Sharpe и удваивает `WtdCLV`!** |
 | `3_v5_nospread_roi` (`YES+NO, spread=0, roi=T`) | 26 | 54.3% | **+$11.91** | 10.24% | **+0.636** | **+0.1125** | -0.16¢ | +1.67¢ | -0.24¢ | **+0.060** | 6 / 13 | Макс. PnL/Sharpe и `Entry dLL > 0`, но слабее по `CLV` |
 
-### Внедрено и осталось в бэклоге (`2026-11-28` — `2026-11-29`)
+### Внедрено и осталось в бэклоге (`2026-11-28` — `2026-12-01`)
 
 1. **[Сделано] `TAKER_NO_ONLY` (`kelly-multi-strict-v5`, [`engine.py`](../../backend/src/weather_quant/strategy/engine.py)):**
    - Селективный IOC Taker (`net_edge_taker >= 12¢`, вне blackout/SPECI) работает только для `BUY NO`; покупки `BUY YES` остаются строго `Post-Only` Maker (`0%` комиссии). Прогон `min_entry_shares = 5.0` отклонён из-за `ADVERSE_MARKOUT` (`CLV 30m = -3.34¢`).
-2. **[Сделано] `NO-Only` + `spread=0` + `ROI` (`kelly-multi-strict-v6` & `kelly-multi-strict-v6.1` — LIVE с `2026-11-29`):**
+2. **[Сделано] `NO-Only` + `spread=0` + `ROI` (`kelly-multi-strict-v6` & `kelly-multi-strict-v6.1`):**
    - Отключены убыточные хвосты `MAKER YES` (`enable_buy_yes=False`) и шаг внутрь спреда на пассивных лимитках (`spread_inside_edge_share=0.0`), что перевело `Maker CLV 30m` из `-2.49¢` в `+0.97¢`.
    - В `v6.1` добавлено ранжирование кандидатов по `ROI` (`rank_candidates_by_roi=True`), что дало `+$9.82`, `DD 9.55%`, `Sharpe +0.516` и удвоило `WtdCLV` (`+0.58¢ → +1.18¢`).
-3. **[Сделано] Раздельная диагностика `Maker CLV 30m` и `Taker Midpoint Drift 30m` ([metrics.py](../../backend/src/weather_quant/replay/metrics.py), [ExperimentLabPanel.tsx](../../frontend/src/components/ExperimentLabPanel.tsx)):**
+3. **[Сделано] Авто-отмена устаревших `SELL`-выходов (`kelly-multi-strict-v6.1.1` — LIVE с `2026-12-01`, [`engine.py`](../../backend/src/weather_quant/strategy/engine.py)):**
+   - Исправлен баг исполнения, при котором пассивные `SELL NO` (от `EARLY_EXIT_METAR_EROSION` или `PROFIT_TAKE_CONVERGENCE`) оставались висеть в стакане после восстановления `Fair` или обнуления `YES` (`ZEROED`) и заливались в минус/дисконт на отскоке.
+   - На полном 7-дневном архиве (`4.35 млн` стаканов, `2026-11-25..12-01`, `replays/run_batch.py`) **`v6.1.1` против `v6.1`**: `Net PnL` вырос с **`+$0.30` до `+$7.80`** (`+$7.50`), `Sharpe` с **`+0.92` до `+3.73`**, `Sortino` с **`+1.46` до `+7.14`**, `Log-Growth` с `+0.0030` до `+0.0751`, `Avg Actual Edge` с `+7.0¢` до `+7.8¢`.
+4. **[Сделано] Потоковый `Parquet` реплей, параллельный батч-раннер `replays/` и фикс `Calibration Audit` (`2026-12-01`):**
+   - В [`parquet_store.py`](../../backend/src/weather_quant/archive/parquet_store.py) и [`runner.py`](../../backend/src/weather_quant/replay/runner.py) добавлено потоковое чтение `orderbook` чанками по 360 тиков с кэшированием уровней стакана (устранено раздувание `pagefile.sys` на ~47 ГБ при `All Archive` с побитовой эквивалентностью результатов), оптимизирован `settle_expired_events`, исправлена обработка ранних ASOS METAR (`ingested_at_utc < observed_at_utc`).
+   - Создан параллельный CLI-раннер [`replays/run_batch.py`](../../replays/run_batch.py) с выгрузкой всех метрик Experiment Lab в `replays/results/*.txt`.
+   - В [`calibration.py`](../../backend/src/weather_quant/probability/calibration.py) исправлен выбор ансамбля для `Model Calibration Audit` (теперь берётся самый свежий премаркет-ансамбль до начала локальных суток, а не 3–4-дневный старый прогноз): честный премаркет `emos-student-t-v2` на 108 станция-днях — `Brier 0.721`, `Log-Loss 1.526`, `P10–P90 76.9%`, `Bias +0.15°C`, `MAE 0.87°C`.
+5. **[Сделано] Раздельная диагностика `Maker CLV 30m` и `Taker Midpoint Drift 30m` ([metrics.py](../../backend/src/weather_quant/replay/metrics.py), [ExperimentLabPanel.tsx](../../frontend/src/components/ExperimentLabPanel.tsx)):**
    - Фиксируется `entry_midpoint` (`mid0`) в `FillRecord`, гейт `ADVERSE_MARKOUT` проверяет `maker_clv_30m` и `taker_midpoint_drift_30m` раздельно.
-4. **[Сделано] Event-driven архитектура и стабильность 24/7 в [AutonomousRuntime](../../backend/src/weather_quant/api/runtime.py):**
+6. **[Сделано] Event-driven архитектура и стабильность 24/7 в [AutonomousRuntime](../../backend/src/weather_quant/api/runtime.py):**
    - Подписка `ClobOrderBookStream.add_snapshot_callback` ([orderbook_ws.py](../../backend/src/weather_quant/clob/orderbook_ws.py)) с коалесцированной очередью `_pending_ws_event_ids`, фильтром микродребезга внутри `<= 0.05` и приоритетом (`_priority_waiters`) для `run_cycle` и 20-секундного поллера `METAR/SPECI`;
    - индексы SQLite ([database.py](../../backend/src/weather_quant/storage/database.py), [`engine.py`](../../backend/src/weather_quant/strategy/engine.py)) + векторизованный `_build_ensemble_fan` и 5-секундный single-flight JSON-кэш `/api/terminal/snapshot` ([routes_replay.py](../../backend/src/weather_quant/api/routes_replay.py)).
-5. **Бэклог Контура 2 (после накопления статистики на `v6.1`):**
-   - Разобрать отрицательный `Entry dLL` (`-0.670` у `v6`/`v6.1` против `+0.060` у `3_v5_nospread_roi`) на большем объёме свежих дней.
+7. **Бэклог Контура 2 (после накопления статистики на `v6.1.1`):**
+   - Разобрать отрицательный `Entry dLL` (`-0.55..-0.67` у `v6.1`/`v6.1.1` против `+0.060` у `3_v5_nospread_roi`) на большем объёме свежих дней.
    - Проверить конфликт `max_anomaly_divergence = 0.18` × `market_shrinkage_us = 0.30` (который режет потолок `net_edge_taker` на US до `~8.5–9.5¢`) и тейкер-выход на `R_EARLY_EXIT` при порче эджа свежим METAR.
-6. **Контур 1 (`2026-11-29+`, см. `.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`):**
+8. **Контур 1 (`2026-12-03+`, см. `.scratch/mos-anchor-ablation/issues/01-ablate-mos-anchor-weights.md`):**
    - После накопления `5–7` дней закрытых событий с живыми `model_hourly_means_c` и `mos_anchors_by_date` сравнить `emos-student-t-v2`, чистый `dual-basis`, `mos_anchor_weight` (`0.0` vs `fixed 0.30` vs `dynamic E_TTT`) и `emos-student-t-v3`.
 
 ---

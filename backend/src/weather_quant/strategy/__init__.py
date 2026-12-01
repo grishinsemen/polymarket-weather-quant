@@ -31,6 +31,7 @@ from weather_quant.strategy.engine import (
     R_RESERVE,
     R_RESTING,
     R_SPECI_CANCEL,
+    R_STALE_EXIT_CANCEL,
     R_STALE_FEED,
     R_TTL_EXPIRED,
     AuditEntry,
@@ -46,6 +47,7 @@ from weather_quant.strategy.engine import (
     v3_1_multi_kelly_strict_manifest,
     v4_multi_kelly_strict_manifest,
     v5_multi_kelly_strict_manifest,
+    v6_1_1_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -84,6 +86,7 @@ __all__ = [
     "R_RESERVE",
     "R_RESTING",
     "R_SPECI_CANCEL",
+    "R_STALE_EXIT_CANCEL",
     "R_STALE_FEED",
     "R_TTL_EXPIRED",
     "SimulatedExecutor",
@@ -98,6 +101,7 @@ __all__ = [
     "v3_1_multi_kelly_strict_manifest",
     "v4_multi_kelly_strict_manifest",
     "v5_multi_kelly_strict_manifest",
+    "v6_1_1_multi_kelly_strict_manifest",
     "v6_1_multi_kelly_strict_manifest",
     "v6_multi_kelly_strict_manifest",
 ]

@@ -923,4 +923,212 @@ def test_is_ml_mos_model_and_badge_exclude_analytical_emos() -> None:
     assert _model_badge(residual_rec, "EDDM") == "3-Layer"
 
 
+@pytest.mark.asyncio
+async def test_streaming_chunked_orderbook_and_prob_cache_match_full_replay_bit_exact(
+    tmp_path: Path,
+) -> None:
+    """Chunked coalesced orderbook streaming and shared prob_cache must match full unchunked replay bit-for-bit."""
+    from weather_quant.replay.runner import execute_replay_isolated, load_replay_archive_inputs
+    from weather_quant.strategy.engine import v6_1_multi_kelly_strict_manifest
+
+    db = Database(str(tmp_path / "equiv.db"))
+    await db.initialize()
+    try:
+        event = _make_11_bucket_event(local_date=date(2026, 11, 26))
+        await db.upsert_weather_event(event)
+        archive = ParquetArchiveStore(tmp_path / "archive_equiv")
+
+        # Day 1 (premarket) + Day 2 (intraday ticks + settlement), including multiple intra-minute snapshots
+        t0 = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
+        t1_a = datetime(2026, 11, 25, 23, 55, 10, tzinfo=timezone.utc)
+        t1_b = datetime(2026, 11, 25, 23, 55, 40, tzinfo=timezone.utc)
+        t2_a = datetime(2026, 11, 26, 10, 0, 5, tzinfo=timezone.utc)
+        t2_b = datetime(2026, 11, 26, 10, 0, 35, tzinfo=timezone.utc)
+        t3 = datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc)
+        t_end = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+
+        archive.write_ensemble_snapshots([_make_ensemble(event, ingested_at=t0)])
+        archive.write_orderbook_snapshots(
+            [
+                *_make_books_for_event(event, ingested_at=t1_a, bid=0.52, ask=0.58),
+                *_make_books_for_event(event, ingested_at=t1_b, bid=0.50, ask=0.55),
+                *_make_books_for_event(event, ingested_at=t2_a, bid=0.60, ask=0.65),
+                *_make_books_for_event(event, ingested_at=t2_b, bid=0.68, ask=0.72),
+                *_make_books_for_event(event, ingested_at=t3, bid=0.74, ask=0.78),
+            ]
+        )
+        archive.write_metar_observations(
+            [
+                _make_metar(
+                    event.station.icao,
+                    observed_at=datetime(2026, 11, 26, 9, 30, tzinfo=timezone.utc),
+                    ingested_at=datetime(2026, 11, 26, 9, 32, tzinfo=timezone.utc),
+                    temp_c=11.7,
+                ),
+                _make_metar(
+                    event.station.icao,
+                    observed_at=datetime(2026, 11, 26, 13, 30, tzinfo=timezone.utc),
+                    ingested_at=datetime(2026, 11, 26, 13, 32, tzinfo=timezone.utc),
+                    temp_c=12.1,
+                ),
+            ]
+        )
+
+        models = {m.model_version: m for m in await db.list_model_versions()}
+        model_rec = models["ensemble-3layer-v1"]
+        strategies = {s.strategy_version: s for s in await db.list_strategy_versions()}
+        strat1 = strategies["conservative-kelly-100-v1"]
+        strat2 = v6_1_multi_kelly_strict_manifest()
+
+        all_books = archive.read_orderbook_snapshots(start_utc=t0, end_utc=t_end)
+        book_scan, ensembles, metars, prior_ens, prior_met, start_utc, end_utc = load_replay_archive_inputs(
+            archive_store=archive,
+            events=[event],
+            model_rec=model_rec,
+            dataset_start_utc=t0,
+            dataset_end_utc=t_end,
+            load_prior_history=True,
+        )
+
+        # 1) Unchunked reference run (full books in memory, fresh prob_cache)
+        ref_res = await execute_replay_isolated(
+            events=[event],
+            model_rec=model_rec,
+            strategy_rec=strat1,
+            books=all_books,
+            ensembles=ensembles,
+            metars=metars,
+            dataset_start_utc=start_utc,
+            dataset_end_utc=end_utc,
+            decision_times=None,
+            strict_temporal=True,
+            mos_model=None,
+            recent_bias_by_station=None,
+            prior_ensembles=prior_ens,
+            prior_metars=prior_met,
+        )
+
+        # 2) Chunked streaming run with tiny max_ticks_per_chunk=2 crossing multiple files/dates
+        shared_prob_cache: dict[tuple[object, ...], object] = {}
+        stream_res = await execute_replay_isolated(
+            events=[event],
+            model_rec=model_rec,
+            strategy_rec=strat1,
+            ensembles=ensembles,
+            metars=metars,
+            dataset_start_utc=start_utc,
+            dataset_end_utc=end_utc,
+            decision_times=None,
+            strict_temporal=True,
+            mos_model=None,
+            recent_bias_by_station=None,
+            prior_ensembles=prior_ens,
+            prior_metars=prior_met,
+            prob_cache=shared_prob_cache,  # type: ignore[arg-type]
+            book_scan=book_scan,
+            book_chunk_iter_fn=lambda t: archive.iter_orderbook_tick_chunks(
+                ticks=t,
+                file_ranges=book_scan.file_ranges,
+                start_utc=t0,
+                end_utc=t_end,
+                event_ids={event.event_id},
+                max_ticks_per_chunk=2,
+            ),
+        )
+
+        assert stream_res.summary.model_dump(mode="json") == ref_res.summary.model_dump(mode="json")
+        assert [x.model_dump(mode="json") for x in stream_res.trade_log] == [
+            x.model_dump(mode="json") for x in ref_res.trade_log
+        ]
+        assert [x.model_dump(mode="json") for x in stream_res.equity_curve] == [
+            x.model_dump(mode="json") for x in ref_res.equity_curve
+        ]
+
+        # 3) Second strategy reusing warmed prob_cache vs uncached full replay
+        ref_strat2 = await execute_replay_isolated(
+            events=[event],
+            model_rec=model_rec,
+            strategy_rec=strat2,
+            books=all_books,
+            ensembles=ensembles,
+            metars=metars,
+            dataset_start_utc=start_utc,
+            dataset_end_utc=end_utc,
+            decision_times=None,
+            strict_temporal=True,
+            mos_model=None,
+            recent_bias_by_station=None,
+            prior_ensembles=prior_ens,
+            prior_metars=prior_met,
+        )
+        cached_strat2 = await execute_replay_isolated(
+            events=[event],
+            model_rec=model_rec,
+            strategy_rec=strat2,
+            ensembles=ensembles,
+            metars=metars,
+            dataset_start_utc=start_utc,
+            dataset_end_utc=end_utc,
+            decision_times=None,
+            strict_temporal=True,
+            mos_model=None,
+            recent_bias_by_station=None,
+            prior_ensembles=prior_ens,
+            prior_metars=prior_met,
+            prob_cache=shared_prob_cache,  # type: ignore[arg-type]
+            book_scan=book_scan,
+            book_chunk_iter_fn=lambda t: archive.iter_orderbook_tick_chunks(
+                ticks=t,
+                file_ranges=book_scan.file_ranges,
+                start_utc=t0,
+                end_utc=t_end,
+                event_ids={event.event_id},
+                max_ticks_per_chunk=2,
+            ),
+        )
+        assert cached_strat2.summary.model_dump(mode="json") == ref_strat2.summary.model_dump(mode="json")
+        assert [x.model_dump(mode="json") for x in cached_strat2.trade_log] == [
+            x.model_dump(mode="json") for x in ref_strat2.trade_log
+        ]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_defers_early_ingested_nominal_metar_without_temporal_violation(
+    tmp_path: Path,
+) -> None:
+    """ASOS METARs published ~1m before their nominal :53Z timestamp must defer cleanly until > observed_at_utc."""
+    db = Database(str(tmp_path / "asos_early.db"))
+    await db.initialize()
+    try:
+        event = _make_11_bucket_event(local_date=date(2026, 11, 26))
+        await db.upsert_weather_event(event)
+        archive = ParquetArchiveStore(tmp_path / "archive_asos_early")
+
+        t0 = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
+        t_ing = datetime(2026, 11, 26, 7, 52, 6, tzinfo=timezone.utc)
+        t_obs = datetime(2026, 11, 26, 7, 53, 0, tzinfo=timezone.utc)
+
+        archive.write_ensemble_snapshots([_make_ensemble(event, ingested_at=t0)])
+        archive.write_orderbook_snapshots(_make_books_for_event(event, ingested_at=t_ing, bid=0.50, ask=0.55))
+        archive.write_metar_observations(
+            [_make_metar(event.station.icao, observed_at=t_obs, ingested_at=t_ing, temp_c=12.0)]
+        )
+
+        res = await run_experiment_replay(
+            db=db,
+            archive_store=archive,
+            model_version="ensemble-3layer-v1",
+            strategy_version="conservative-kelly-100-v1",
+            strict_temporal=True,
+            persist=False,
+        )
+        assert res.summary.run_id.startswith("exp-")
+    finally:
+        await db.close()
+
+
+
+
 

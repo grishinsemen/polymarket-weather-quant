@@ -9,10 +9,12 @@ import os
 import shutil
 import tempfile
 import time
+from bisect import bisect_right
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Literal, Sequence, TypeVar
 from uuid import uuid4
 
 import pyarrow as pa
@@ -142,6 +144,79 @@ class ArchiveCompactionReport(BaseModel):
     total_bytes_before: int = 0
     total_bytes_after: int = 0
     bytes_saved: int = 0
+
+
+@dataclass(frozen=True)
+class OrderBookMetadataScan:
+    """Lightweight scan of archived OrderBookSnapshot timestamps and SHA-256 digest."""
+
+    row_count: int
+    min_ingested_at_utc: datetime | None
+    max_ingested_at_utc: datetime | None
+    unique_timestamps: set[datetime]
+    book_stamps_sha256: str
+    file_ranges: list[tuple[Path, datetime, datetime]]
+    has_cross_partition_overlap: bool = False
+
+
+_LEVEL_CACHE_LIMIT = 30_000
+
+
+def _parse_levels_cached(raw_json: str, cache: dict[str, list[OrderLevel]]) -> list[OrderLevel]:
+    cached = cache.get(raw_json)
+    if cached is not None:
+        return cached
+    parsed = json.loads(raw_json)
+    levels = [
+        OrderLevel.model_construct(price=float(item["price"]), size=float(item["size"]))
+        for item in parsed
+    ]
+    if len(cache) >= _LEVEL_CACHE_LIMIT:
+        cache.clear()
+    cache[raw_json] = levels
+    return levels
+
+
+def _update_stamps_hasher(
+    hasher: Any,
+    stamps: Sequence[tuple[str, str, str, float | None, float | None]],
+    has_written: bool,
+) -> bool:
+    if not stamps:
+        return has_written
+    chunk_size = 50_000
+    for start in range(0, len(stamps), chunk_size):
+        batch = stamps[start : start + chunk_size]
+        encoded = json.dumps(batch, separators=(",", ":"))[1:-1]
+        if has_written:
+            hasher.update(b",")
+        hasher.update(encoded.encode("utf-8"))
+        has_written = True
+    return has_written
+
+
+def compute_book_stamps_sha256(books: Sequence[OrderBookSnapshot]) -> str:
+    """Compute the exact SHA-256 of sorted book metadata tuples without large JSON buffers."""
+    hasher = hashlib.sha256(b"[")
+    batch: list[tuple[str, str, str, float | None, float | None]] = []
+    has_written = False
+    for b in books:
+        batch.append(
+            (
+                b.event_id,
+                b.bucket_id,
+                _ensure_utc(b.ingested_at_utc).isoformat(),
+                b.best_bid,
+                b.best_ask,
+            )
+        )
+        if len(batch) >= 50_000:
+            has_written = _update_stamps_hasher(hasher, batch, has_written)
+            batch.clear()
+    if batch:
+        _update_stamps_hasher(hasher, batch, has_written)
+    hasher.update(b"]")
+    return hasher.hexdigest()
 
 
 def _table_content_digest(table: pa.Table) -> str:
@@ -314,6 +389,74 @@ class ParquetArchiveStore:
     ) -> list[Path]:
         return await asyncio.to_thread(self.write_ensemble_snapshots, list(snapshots))
 
+    def _iter_orderbook_files(
+        self,
+        *,
+        decision_utc: datetime | None,
+        start_norm: datetime | None,
+        end_norm: datetime | None,
+    ) -> list[Path]:
+        kind_dir = self.base_dir / "orderbook"
+        if not kind_dir.exists():
+            return []
+        max_date = decision_utc.date().isoformat() if decision_utc is not None else None
+        if end_norm is not None:
+            end_date = end_norm.date().isoformat()
+            max_date = end_date if max_date is None or end_date < max_date else max_date
+        min_date = start_norm.date().isoformat() if start_norm is not None else None
+
+        paths: list[Path] = []
+        for part_dir in sorted(kind_dir.glob("dt=*")):
+            dt_str = part_dir.name.removeprefix("dt=")
+            if min_date is not None and dt_str < min_date:
+                continue
+            if max_date is not None and dt_str > max_date:
+                continue
+            paths.extend(sorted(part_dir.glob("*.parquet")))
+        return paths
+
+    def _build_orderbooks_from_table(
+        self,
+        table: pa.Table,
+        bids_cache: dict[str, list[OrderLevel]],
+        asks_cache: dict[str, list[OrderLevel]],
+    ) -> list[OrderBookSnapshot]:
+        if table.num_rows == 0:
+            return []
+        col_names = set(table.column_names)
+        ev_c = table.column("event_id").to_pylist()
+        bk_c = table.column("bucket_id").to_pylist()
+        tk_c = table.column("token_id").to_pylist()
+        bd_c = table.column("bids_json").to_pylist()
+        ak_c = table.column("asks_json").to_pylist()
+        bb_c = table.column("best_bid").to_pylist()
+        ba_c = table.column("best_ask").to_pylist()
+        mp_c = table.column("midpoint").to_pylist()
+        sp_c = table.column("spread").to_pylist()
+        ts_c = table.column("tick_size").to_pylist() if "tick_size" in col_names else None
+        in_c = table.column("ingested_at_utc").to_pylist()
+        st_c = table.column("is_stale").to_pylist()
+
+        out: list[OrderBookSnapshot] = []
+        for idx in range(table.num_rows):
+            out.append(
+                OrderBookSnapshot.model_construct(
+                    event_id=ev_c[idx],
+                    bucket_id=bk_c[idx],
+                    token_id=tk_c[idx],
+                    bids=_parse_levels_cached(bd_c[idx], bids_cache),
+                    asks=_parse_levels_cached(ak_c[idx], asks_cache),
+                    best_bid=bb_c[idx],
+                    best_ask=ba_c[idx],
+                    midpoint=mp_c[idx],
+                    spread=sp_c[idx],
+                    tick_size=ts_c[idx] if ts_c is not None else None,
+                    ingested_at_utc=_ensure_utc(in_c[idx]),
+                    is_stale=bool(st_c[idx]),
+                )
+            )
+        return out
+
     def read_orderbook_snapshots(
         self,
         *,
@@ -322,19 +465,284 @@ class ParquetArchiveStore:
         end_utc: datetime | None = None,
         event_id: str | None = None,
         token_id: str | None = None,
+        event_ids: set[str] | None = None,
     ) -> list[OrderBookSnapshot]:
-        rows = self._read_rows(
-            "orderbook",
-            decision_time=decision_time,
-            start_utc=start_utc,
-            end_utc=end_utc,
+        decision_utc = _ensure_utc(decision_time) if decision_time is not None else None
+        start_norm = _ensure_utc(start_utc) if start_utc is not None else None
+        end_norm = _ensure_utc(end_utc) if end_utc is not None else None
+        files = self._iter_orderbook_files(
+            decision_utc=decision_utc,
+            start_norm=start_norm,
+            end_norm=end_norm,
         )
-        items = [_row_to_orderbook(r) for r in rows]
-        if event_id is not None:
-            items = [i for i in items if i.event_id == event_id]
-        if token_id is not None:
-            items = [i for i in items if i.token_id == token_id]
+        if not files:
+            return []
+
+        items: list[OrderBookSnapshot] = []
+        bids_cache: dict[str, list[OrderLevel]] = {}
+        asks_cache: dict[str, list[OrderLevel]] = {}
+
+        for file_path in files:
+            meta = pq.read_table(file_path, columns=["event_id", "token_id", "ingested_at_utc"])
+            if meta.num_rows == 0:
+                continue
+            ev_col = meta.column("event_id").to_pylist()
+            tk_col = meta.column("token_id").to_pylist()
+            in_col = meta.column("ingested_at_utc").to_pylist()
+            matched_indices: list[int] = []
+            for idx in range(meta.num_rows):
+                ev_val = ev_col[idx]
+                if event_id is not None and ev_val != event_id:
+                    continue
+                if event_ids is not None and ev_val not in event_ids:
+                    continue
+                if token_id is not None and tk_col[idx] != token_id:
+                    continue
+                ingested = _ensure_utc(in_col[idx])
+                if decision_utc is not None and ingested >= decision_utc:
+                    continue
+                if start_norm is not None and ingested < start_norm:
+                    continue
+                if end_norm is not None and ingested > end_norm:
+                    continue
+                matched_indices.append(idx)
+            if not matched_indices:
+                continue
+            table = pq.read_table(file_path)
+            if len(matched_indices) < table.num_rows:
+                table = table.take(matched_indices)
+            items.extend(self._build_orderbooks_from_table(table, bids_cache, asks_cache))
+
+        items.sort(key=lambda b: _ensure_utc(b.ingested_at_utc))
         return items
+
+    def scan_orderbook_metadata(
+        self,
+        *,
+        decision_time: datetime | None = None,
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+        event_ids: set[str] | None = None,
+    ) -> OrderBookMetadataScan:
+        """Scan lightweight orderbook metadata columns to compute replay ticks and deterministic run_id."""
+        decision_utc = _ensure_utc(decision_time) if decision_time is not None else None
+        start_norm = _ensure_utc(start_utc) if start_utc is not None else None
+        end_norm = _ensure_utc(end_utc) if end_utc is not None else None
+        kind_dir = self.base_dir / "orderbook"
+        if not kind_dir.exists():
+            return OrderBookMetadataScan(
+                row_count=0,
+                min_ingested_at_utc=None,
+                max_ingested_at_utc=None,
+                unique_timestamps=set(),
+                book_stamps_sha256=hashlib.sha256(b"[]").hexdigest(),
+                file_ranges=[],
+            )
+
+        max_date = decision_utc.date().isoformat() if decision_utc is not None else None
+        if end_norm is not None:
+            end_date = end_norm.date().isoformat()
+            max_date = end_date if max_date is None or end_date < max_date else max_date
+        min_date = start_norm.date().isoformat() if start_norm is not None else None
+
+        unique_timestamps: set[datetime] = set()
+        file_ranges: list[tuple[Path, datetime, datetime]] = []
+        min_ts: datetime | None = None
+        max_ts: datetime | None = None
+        total_rows = 0
+
+        prev_part_max: datetime | None = None
+        has_overlap = False
+        partition_records: list[list[tuple[datetime, str, str, str, float | None, float | None]]] = []
+
+        for part_dir in sorted(kind_dir.glob("dt=*")):
+            dt_str = part_dir.name.removeprefix("dt=")
+            if min_date is not None and dt_str < min_date:
+                continue
+            if max_date is not None and dt_str > max_date:
+                continue
+            part_rows: list[tuple[datetime, str, str, str, float | None, float | None]] = []
+            part_min: datetime | None = None
+            part_max: datetime | None = None
+
+            for file_path in sorted(part_dir.glob("*.parquet")):
+                meta = pq.read_table(
+                    file_path,
+                    columns=["event_id", "bucket_id", "token_id", "ingested_at_utc", "best_bid", "best_ask"],
+                )
+                if meta.num_rows == 0:
+                    continue
+                ev_c = meta.column("event_id").to_pylist()
+                bk_c = meta.column("bucket_id").to_pylist()
+                tk_c = meta.column("token_id").to_pylist()
+                in_c = meta.column("ingested_at_utc").to_pylist()
+                bb_c = meta.column("best_bid").to_pylist()
+                ba_c = meta.column("best_ask").to_pylist()
+
+                f_min: datetime | None = None
+                f_max: datetime | None = None
+                for idx in range(meta.num_rows):
+                    ev_val = ev_c[idx]
+                    if event_ids is not None and ev_val not in event_ids:
+                        continue
+                    ingested = _ensure_utc(in_c[idx])
+                    if decision_utc is not None and ingested >= decision_utc:
+                        continue
+                    if start_norm is not None and ingested < start_norm:
+                        continue
+                    if end_norm is not None and ingested > end_norm:
+                        continue
+                    part_rows.append(
+                        (ingested, ev_val, bk_c[idx], tk_c[idx], bb_c[idx], ba_c[idx])
+                    )
+                    unique_timestamps.add(ingested)
+                    if f_min is None or ingested < f_min:
+                        f_min = ingested
+                    if f_max is None or ingested > f_max:
+                        f_max = ingested
+
+                if f_min is not None and f_max is not None:
+                    file_ranges.append((file_path, f_min, f_max))
+                    if part_min is None or f_min < part_min:
+                        part_min = f_min
+                    if part_max is None or f_max > part_max:
+                        part_max = f_max
+
+            if part_rows and part_min is not None and part_max is not None:
+                if prev_part_max is not None and part_min <= prev_part_max:
+                    has_overlap = True
+                prev_part_max = part_max if prev_part_max is None or part_max > prev_part_max else prev_part_max
+                if min_ts is None or part_min < min_ts:
+                    min_ts = part_min
+                if max_ts is None or part_max > max_ts:
+                    max_ts = part_max
+                total_rows += len(part_rows)
+                part_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+                partition_records.append(part_rows)
+
+        hasher = hashlib.sha256(b"[")
+        has_written = False
+        if not has_overlap:
+            for part_rows in partition_records:
+                stamps = [(ev, bk, ts.isoformat(), bb, ba) for ts, ev, bk, _tk, bb, ba in part_rows]
+                has_written = _update_stamps_hasher(hasher, stamps, has_written)
+                part_rows.clear()
+        else:
+            merged: list[tuple[datetime, str, str, str, float | None, float | None]] = []
+            for part_rows in partition_records:
+                merged.extend(part_rows)
+                part_rows.clear()
+            merged.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+            stamps = [(ev, bk, ts.isoformat(), bb, ba) for ts, ev, bk, _tk, bb, ba in merged]
+            _update_stamps_hasher(hasher, stamps, has_written)
+        hasher.update(b"]")
+
+        return OrderBookMetadataScan(
+            row_count=total_rows,
+            min_ingested_at_utc=min_ts,
+            max_ingested_at_utc=max_ts,
+            unique_timestamps=unique_timestamps,
+            book_stamps_sha256=hasher.hexdigest(),
+            file_ranges=file_ranges,
+            has_cross_partition_overlap=has_overlap,
+        )
+
+    def iter_orderbook_tick_chunks(
+        self,
+        *,
+        ticks: Sequence[datetime],
+        file_ranges: Sequence[tuple[Path, datetime, datetime]],
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+        event_ids: set[str] | None = None,
+        max_ticks_per_chunk: int = 360,
+    ) -> Iterator[tuple[int, int, list[OrderBookSnapshot]]]:
+        """Yield coalesced OrderBookSnapshot chunks aligned to replay tick windows.
+
+        For each tick slice ``ticks[i0:i1]``, only the final snapshot per ``(tick_slot, event_id, bucket_id)``
+        in chronological sort order is materialized as a Pydantic object, preserving exact
+        simulation state while bounding memory to one chunk window.
+        """
+        if not ticks:
+            return
+        start_norm = _ensure_utc(start_utc) if start_utc is not None else None
+        end_norm = _ensure_utc(end_utc) if end_utc is not None else None
+        step = max(1, int(max_ticks_per_chunk))
+
+        bids_cache: dict[str, list[OrderLevel]] = {}
+        asks_cache: dict[str, list[OrderLevel]] = {}
+
+        for i0 in range(0, len(ticks), step):
+            i1 = min(len(ticks), i0 + step)
+            chunk_ticks = [_ensure_utc(t) for t in ticks[i0:i1]]
+            win_start = _ensure_utc(ticks[i0 - 1]) if i0 > 0 else None
+            win_end = chunk_ticks[-1]
+
+            overlapping_files = [
+                fp
+                for fp, f_min, f_max in file_ranges
+                if f_max >= (win_start if win_start is not None else f_max) and f_min < win_end
+            ]
+            if not overlapping_files:
+                yield i0, i1, []
+                continue
+
+            raw_rows: list[tuple[datetime, str, str, str, Path, int]] = []
+            for file_path in overlapping_files:
+                meta = pq.read_table(
+                    file_path,
+                    columns=["event_id", "bucket_id", "token_id", "ingested_at_utc"],
+                )
+                if meta.num_rows == 0:
+                    continue
+                ev_c = meta.column("event_id").to_pylist()
+                bk_c = meta.column("bucket_id").to_pylist()
+                tk_c = meta.column("token_id").to_pylist()
+                in_c = meta.column("ingested_at_utc").to_pylist()
+                for idx in range(meta.num_rows):
+                    ev_val = ev_c[idx]
+                    if event_ids is not None and ev_val not in event_ids:
+                        continue
+                    ingested = _ensure_utc(in_c[idx])
+                    if win_start is not None and ingested < win_start:
+                        continue
+                    if ingested >= win_end:
+                        continue
+                    if start_norm is not None and ingested < start_norm:
+                        continue
+                    if end_norm is not None and ingested > end_norm:
+                        continue
+                    raw_rows.append((ingested, ev_val, bk_c[idx], tk_c[idx], file_path, idx))
+
+            if not raw_rows:
+                yield i0, i1, []
+                continue
+
+            raw_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+
+            # Keep only the final snapshot per (tick_slot, event_id, bucket_id) before win_end
+            latest_slot_idx: dict[tuple[int, str, str], int] = {}
+            for pos, (ingested, ev_val, bk_val, _tk, _fp, _ridx) in enumerate(raw_rows):
+                slot = bisect_right(chunk_ticks, ingested)
+                latest_slot_idx[(slot, ev_val, bk_val)] = pos
+
+            surviving_positions = sorted(latest_slot_idx.values())
+            wanted_by_file: dict[Path, list[tuple[int, int]]] = defaultdict(list)
+            for out_pos, raw_pos in enumerate(surviving_positions):
+                _ts, _ev, _bk, _tk, fp, ridx = raw_rows[raw_pos]
+                wanted_by_file[fp].append((ridx, out_pos))
+
+            chunk_books: list[OrderBookSnapshot | None] = [None] * len(surviving_positions)
+            for fp, pairs in wanted_by_file.items():
+                tbl = pq.read_table(fp)
+                take_indices = [ridx for ridx, _ in pairs]
+                sub = tbl.take(take_indices)
+                built = self._build_orderbooks_from_table(sub, bids_cache, asks_cache)
+                for (_, out_pos), book in zip(pairs, built):
+                    chunk_books[out_pos] = book
+                del tbl, sub, built
+
+            yield i0, i1, [b for b in chunk_books if b is not None]
 
     def read_metar_observations(
         self,

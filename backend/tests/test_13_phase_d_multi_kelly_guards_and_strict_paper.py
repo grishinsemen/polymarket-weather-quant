@@ -1374,3 +1374,186 @@ async def test_no_only_flag_side_specific_spread_inside_and_roi_ranking() -> Non
         assert registered_v61.config_json["spread_inside_edge_share"] == 0.0
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v6_1_1_cancels_stale_sell_no_on_edge_recovery_and_zeroed_yes() -> None:
+    """V6.1.1 must cancel stale resting SELL NO orders before fills when Fair recovers or YES is ZEROED."""
+    from weather_quant.domain.models import MakerOrder, PositionRecord
+    from weather_quant.strategy.engine import (
+        PHASE_INTRADAY,
+        R_STALE_EXIT_CANCEL,
+        v6_1_1_multi_kelly_strict_manifest,
+    )
+
+    db = Database(":memory:")
+    await db.initialize()
+    try:
+        t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        clock = VirtualClock(t0)
+        store = StrategyStore(db)
+        manifest = v6_1_1_multi_kelly_strict_manifest(t0)
+        assert manifest.strategy_version == "kelly-multi-strict-v6.1.1"
+        assert manifest.config_json["cancel_stale_exit_orders"] is True
+        await store.register_strategy_version(manifest)
+
+        executor = PaperExecutor(db=db, clock=clock, store=store, strict_maker_fills=True)
+        engine = StrategyEngine(db=db, executor=executor, clock=clock, manifest=manifest, store=store)
+        await engine.initialize()
+
+        klga = get_station("KLGA")
+        assert klga is not None
+        buckets = [
+            Bucket(bucket_id="b-low", market_id="m-1", token_id="t-1", label="42-43°F", lower_bound=42.0, upper_bound=43.0, unit="F", outcome_index=0),
+            Bucket(bucket_id="b-mid", market_id="m-2", token_id="t-2", label="44-45°F", lower_bound=44.0, upper_bound=45.0, unit="F", outcome_index=1),
+        ]
+        ev = WeatherEvent(
+            event_id="evt-klga-v611",
+            slug="klga-v611",
+            title="Lowest temperature in NYC on December 1?",
+            url="https://polymarket.com/event/klga-v611",
+            station=klga,
+            local_date=date(2026, 12, 1),
+            polarity=Polarity.LOWEST,
+            unit="F",
+            buckets=buckets,
+            fees_enabled=True,
+            fee_type="weather_fees",
+            taker_base_fee_bps=1000,
+            discovered_at_utc=t0 - timedelta(hours=12),
+        )
+        await db.upsert_weather_event(ev)
+
+        pos = PositionRecord(
+            position_id="pos-klga-no",
+            event_id=ev.event_id,
+            station_icao="KLGA",
+            bucket_id="b-mid",
+            bucket_label="44-45°F",
+            outcome_side="NO",
+            shares=6.32,
+            avg_entry_price=0.79,
+            cost_basis_usd=4.9928,
+            mark_price=0.63,
+            unrealized_pnl_usd=-1.0112,
+            realized_pnl_usd=0.0,
+            status="OPEN",
+            expected_edge=0.0745,
+            model_version="ensemble-3layer-v1",
+            strategy_version=manifest.strategy_version,
+            updated_at_utc=t0 - timedelta(minutes=30),
+        )
+        await store.upsert_position(pos)
+
+        # Case 1: Resting SELL NO @ 0.74 left over from earlier erosion; Fair NO recovers to 0.85
+        # while NO best_bid spikes to 0.78 (YES best_ask=0.22). Must cancel BEFORE fill!
+        stale_sell_1 = MakerOrder(
+            order_id="ord-stale-sell-74",
+            event_id=ev.event_id,
+            station_icao="KLGA",
+            bucket_id="b-mid",
+            token_id="t-2:NO",
+            side="SELL",
+            outcome_side="NO",
+            limit_price=0.74,
+            size_shares=6.32,
+            size_usd=4.6768,
+            post_only=True,
+            phase=PHASE_INTRADAY,
+            status="OPEN",
+            model_version="ensemble-3layer-v1",
+            strategy_version=manifest.strategy_version,
+            created_at_utc=t0 - timedelta(minutes=15),
+            updated_at_utc=t0 - timedelta(minutes=15),
+        )
+        await store.insert_order(stale_sell_1)
+
+        probs_recovered = EventProbabilitySnapshot(
+            event_id=ev.event_id,
+            station_icao="KLGA",
+            model_version="ensemble-3layer-v1",
+            computed_at_utc=t0,
+            buckets=[
+                BucketFairProbability(event_id=ev.event_id, bucket_id="b-low", label="42-43°F", fair_probability=0.85, model_version="ensemble-3layer-v1"),
+                BucketFairProbability(event_id=ev.event_id, bucket_id="b-mid", label="44-45°F", fair_probability=0.15, model_version="ensemble-3layer-v1"),
+            ],
+            probability_sum=1.0,
+        )
+        # YES best_ask = 0.22 -> NO best_bid = 0.78 (would cross resting SELL NO @ 0.74 if not cancelled first!)
+        books_recover = {
+            "b-low": OrderBookSnapshot(
+                event_id=ev.event_id, bucket_id="b-low", token_id="t-1",
+                bids=[OrderLevel(price=0.80, size=100.0)], asks=[OrderLevel(price=0.84, size=100.0)],
+                best_bid=0.80, best_ask=0.84, midpoint=0.82, spread=0.04, ingested_at_utc=t0, is_stale=False,
+            ),
+            "b-mid": OrderBookSnapshot(
+                event_id=ev.event_id, bucket_id="b-mid", token_id="t-2",
+                bids=[OrderLevel(price=0.18, size=100.0)], asks=[OrderLevel(price=0.22, size=100.0)],
+                best_bid=0.18, best_ask=0.22, midpoint=0.20, spread=0.04, ingested_at_utc=t0, is_stale=False,
+            ),
+        }
+        res1 = await engine.tick_event(ev, probs_recovered, books_recover)
+        assert "ord-stale-sell-74" in res1.cancelled
+        assert res1.fills == []
+
+        # Case 2: Resting SELL NO @ 0.82 when YES bucket becomes ZEROED (NO guaranteed $1.00)
+        # and NO best_bid jumps to 0.98 (YES best_ask = 0.02). Must cancel BEFORE fill and NOT re-place!
+        t1 = t0 + timedelta(minutes=10)
+        clock.set(t1)
+        stale_sell_2 = MakerOrder(
+            order_id="ord-stale-sell-82",
+            event_id=ev.event_id,
+            station_icao="KLGA",
+            bucket_id="b-mid",
+            token_id="t-2:NO",
+            side="SELL",
+            outcome_side="NO",
+            limit_price=0.82,
+            size_shares=6.32,
+            size_usd=5.1824,
+            post_only=True,
+            phase=PHASE_INTRADAY,
+            status="OPEN",
+            model_version="ensemble-3layer-v1",
+            strategy_version=manifest.strategy_version,
+            created_at_utc=t0,
+            updated_at_utc=t0,
+        )
+        await store.insert_order(stale_sell_2)
+
+        probs_zeroed = EventProbabilitySnapshot(
+            event_id=ev.event_id,
+            station_icao="KLGA",
+            model_version="ensemble-3layer-v1",
+            computed_at_utc=t1,
+            buckets=[
+                BucketFairProbability(event_id=ev.event_id, bucket_id="b-low", label="42-43°F", fair_probability=1.0, model_version="ensemble-3layer-v1"),
+                BucketFairProbability(event_id=ev.event_id, bucket_id="b-mid", label="44-45°F", fair_probability=0.0, is_impossible=True, model_version="ensemble-3layer-v1"),
+            ],
+            probability_sum=1.0,
+        )
+        books_zeroed = {
+            "b-low": OrderBookSnapshot(
+                event_id=ev.event_id, bucket_id="b-low", token_id="t-1",
+                bids=[OrderLevel(price=0.96, size=100.0)], asks=[OrderLevel(price=0.99, size=100.0)],
+                best_bid=0.96, best_ask=0.99, midpoint=0.975, spread=0.03, ingested_at_utc=t1, is_stale=False,
+            ),
+            "b-mid": OrderBookSnapshot(
+                event_id=ev.event_id, bucket_id="b-mid", token_id="t-2",
+                bids=[OrderLevel(price=0.01, size=100.0)], asks=[OrderLevel(price=0.02, size=100.0)],
+                best_bid=0.01, best_ask=0.02, midpoint=0.015, spread=0.01, ingested_at_utc=t1, is_stale=False,
+            ),
+        }
+        res2 = await engine.tick_event(ev, probs_zeroed, books_zeroed)
+        assert "ord-stale-sell-82" in res2.cancelled
+        assert res2.fills == []
+        remaining_sells = [
+            o for o in await store.list_resting_orders(ev.event_id) if o.side == "SELL" and o.bucket_id == "b-mid"
+        ]
+        assert remaining_sells == []
+
+        audits = await store.list_audit(limit=50)
+        assert any(R_STALE_EXIT_CANCEL in a.reason_codes for a in audits)
+    finally:
+        await db.close()
+

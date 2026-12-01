@@ -817,6 +817,83 @@ def test_daily_bias_excludes_incomplete_current_local_day_for_tomorrow_event() -
     assert bias_obs[0].observed_extreme_c == pytest.approx(30.0)
 
 
+@pytest.mark.asyncio
+async def test_load_local_calibration_samples_picks_freshest_premarket_snapshot_without_future_leak(
+    tmp_path: Path,
+) -> None:
+    """Calibration audit must select the freshest premarket ensemble per day and never leak future snapshots."""
+    from weather_quant.archive.parquet_store import ParquetArchiveStore
+    from weather_quant.probability.calibration import load_local_calibration_samples
+    from weather_quant.storage.database import Database
+
+    db = Database(str(tmp_path / "cal_samples.db"))
+    await db.initialize()
+    store = ParquetArchiveStore(tmp_path / "cal_archive")
+    try:
+        # Use recent completed dates strictly before today
+        today_utc = datetime.now(timezone.utc).date()
+        d_prev = today_utc - timedelta(days=5)
+        d_target = today_utc - timedelta(days=2)
+
+        # Write 6 METARs on d_prev (before any ensemble existed) and 6 METARs on d_target
+        for target_d in (d_prev, d_target):
+            for h in range(8, 14):
+                obs = _make_metar(
+                    "LFPB",
+                    datetime(target_d.year, target_d.month, target_d.day, h, 0, tzinfo=timezone.utc),
+                    12.0 + 0.1 * (h - 8),
+                    12,
+                    is_routine=True,
+                )
+                await db.insert_metar_observation(obs)
+
+        # 3-day-old stale forecast (ingested d_target - 3d) and fresh premarket forecast (ingested d_target - 1d 22:00Z)
+        d_stale = d_target - timedelta(days=3)
+        d_fresh = d_target - timedelta(days=1)
+        horizon_ts = [
+            datetime(d_stale.year, d_stale.month, d_stale.day, 0, 0, tzinfo=timezone.utc) + timedelta(hours=h)
+            for h in range(24 * 6)
+        ]
+        stale_ens = EnsembleSnapshot(
+            event_id="ev-stale",
+            station_icao="LFPB",
+            fetched_at_utc=datetime(d_stale.year, d_stale.month, d_stale.day, 12, 0, tzinfo=timezone.utc),
+            ingested_at_utc=datetime(d_stale.year, d_stale.month, d_stale.day, 12, 0, tzinfo=timezone.utc),
+            models=["ecmwf_ifs025"],
+            member_count=2,
+            hourly_timestamps_utc=horizon_ts,
+            member_temps_c=[[5.0] * len(horizon_ts), [5.5] * len(horizon_ts)],
+        )
+        fresh_ens = EnsembleSnapshot(
+            event_id="ev-fresh",
+            station_icao="LFPB",
+            fetched_at_utc=datetime(d_fresh.year, d_fresh.month, d_fresh.day, 22, 0, tzinfo=timezone.utc),
+            ingested_at_utc=datetime(d_fresh.year, d_fresh.month, d_fresh.day, 22, 0, tzinfo=timezone.utc),
+            models=["ecmwf_ifs025"],
+            member_count=2,
+            hourly_timestamps_utc=horizon_ts,
+            member_temps_c=[[12.0] * len(horizon_ts), [12.5] * len(horizon_ts)],
+            metadata={
+                "mos_anchors_by_date": {
+                    d_target.isoformat(): {"mosmix_high_c": 12.4, "mosmix_extreme_c": 12.4}
+                }
+            },
+        )
+        store.write_ensemble_snapshots([stale_ens, fresh_ens])
+
+        samples = await load_local_calibration_samples(
+            db, store, lookback_days=30, stations_filter={"LFPB"}, min_metars_per_day=6
+        )
+        # d_prev must be excluded (no prior ensemble existed before d_prev 02:00 local)
+        assert [s.local_date for s in samples] == [d_target]
+        # d_target must pick the fresh premarket ensemble, NOT the 3-day-old stale one
+        assert samples[0].ensemble.event_id == "ev-fresh"
+        assert samples[0].ensemble.metadata.get("mosmix_high_c") == pytest.approx(12.4)
+    finally:
+        await db.close()
+
+
+
 
 
 

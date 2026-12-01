@@ -608,13 +608,14 @@ async def load_local_calibration_samples(
 ) -> list[CalibrationDaySample]:
     """Load verified station-day samples from local SQLite Routine METARs and Parquet ensembles."""
     from weather_quant.discovery.stations import get_station
+    from weather_quant.feeds.hub import apply_date_mos_anchors
     from weather_quant.probability.engine import list_station_routine_metars
 
     now_utc = datetime.now(timezone.utc)
     ensembles = await archive_store.aread_latest_ensemble_snapshots(
         start_utc=now_utc - timedelta(days=lookback_days),
         dedupe_by="station_day",
-        keep="earliest",
+        keep="latest",
     )
     by_icao: dict[str, list[EnsembleSnapshot]] = {}
     for snap in ensembles:
@@ -657,20 +658,29 @@ async def load_local_calibration_samples(
                 continue
             if len(day_obs) < min_metars_per_day:
                 continue
-            matched_snap = next(
-                (
-                    s
-                    for s in snaps_sorted
-                    if any(
-                        (
-                            ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-                        ).astimezone(tz).date()
-                        == d
-                        for ts in s.hourly_timestamps_utc
-                    )
-                ),
-                None,
-            )
+            local_day_start_utc = datetime(
+                d.year, d.month, d.day, 0, 0, tzinfo=tz
+            ).astimezone(timezone.utc)
+            # Pick the freshest premarket ensemble covering local date d (strictly <= local 02:00)
+            premarket_cutoff_utc = local_day_start_utc + timedelta(hours=2)
+            matched_snap: EnsembleSnapshot | None = None
+            for s in reversed(snaps_sorted):
+                s_ingested = (
+                    s.ingested_at_utc
+                    if s.ingested_at_utc.tzinfo
+                    else s.ingested_at_utc.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                if s_ingested > premarket_cutoff_utc:
+                    continue
+                if any(
+                    (
+                        ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+                    ).astimezone(tz).date()
+                    == d
+                    for ts in s.hourly_timestamps_utc
+                ):
+                    matched_snap = apply_date_mos_anchors(s, d)
+                    break
             if matched_snap is None:
                 continue
             temps = [EnsembleProbabilityEngine.obs_settlement_temp_c(m, True) for m in day_obs]

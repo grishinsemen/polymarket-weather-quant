@@ -226,6 +226,7 @@ R_TTL_EXPIRED = "TTL_EXPIRED_CANCEL_RESTING_ENTRY"
 R_REPRICE_SPREAD = "REPRICE_SPREAD_INSIDE"
 R_TAKER_EDGE = "SELECTIVE_TAKER_NET_EDGE_OK"
 R_TAKER_UNFILLED = "TAKER_UNFILLED_IOC"
+R_STALE_EXIT_CANCEL = "STALE_EXIT_CANCEL_EDGE_RECOVERED"
 
 
 # --------------------------------------------------------------------------------------------
@@ -301,6 +302,8 @@ class StrategyParams(BaseModel):
     taker_min_net_edge: float = 0.12
     taker_max_spread: float = 0.10
     cancel_resting_on_blackout: bool = True
+    # V6.1.1 exit hygiene: cancel stale resting SELL orders when edge recovers or NO is guaranteed win
+    cancel_stale_exit_orders: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -504,6 +507,33 @@ def v6_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> 
         config_json={
             **v6_cfg,
             "rank_candidates_by_roi": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_1_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.1.1 ``kelly-multi-strict-v6.1.1``: V6.1 + stale SELL exit cancellation guard."""
+    v6_1_cfg = dict(v6_1_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.1.1",
+        description=(
+            "V6.1.1 Patch: V6.1 NO-Only + ROI ranking + cancels stale resting SELL exit orders "
+            "when Fair recovers above limit or YES bucket is ZEROED (NO guaranteed $1.00)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_1_cfg,
+            "cancel_stale_exit_orders": True,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -1886,15 +1916,36 @@ class StrategyEngine:
 
             if order.side != "BUY":
                 side_zeroed = is_zeroed and order.outcome_side == "YES"
+                no_guaranteed_win = (
+                    self.params.cancel_stale_exit_orders
+                    and is_zeroed
+                    and order.outcome_side == "NO"
+                )
+                exit_underpriced = False
+                eff_fair_exit: float | None = None
+                if self.params.cancel_stale_exit_orders and prob is not None:
+                    eff_fair_exit = (
+                        (1.0 if is_zeroed else (1.0 - prob.fair_probability))
+                        if order.outcome_side == "NO"
+                        else (0.0 if is_zeroed else prob.fair_probability)
+                    )
+                    exit_underpriced = (
+                        eff_fair_exit > order.limit_price + self.params.convergence_edge + _EPS
+                    )
                 no_valid_bid = book is not None and (
                     book.best_bid is None or book.best_bid < tick - _EPS
                 )
-                if price_invalid or side_zeroed or no_valid_bid:
+                if price_invalid or side_zeroed or no_valid_bid or no_guaranteed_win or exit_underpriced:
                     await executor.cancel_order(order.order_id)
                     result.cancelled.append(order.order_id)
+                    cancel_reason = (
+                        R_STALE_EXIT_CANCEL
+                        if (no_guaranteed_win or exit_underpriced) and not (price_invalid or side_zeroed or no_valid_bid)
+                        else R_SKIP_EXIT_NO_BID
+                    )
                     await self._audit(
                         "CANCEL_EXIT",
-                        [R_SKIP_EXIT_NO_BID],
+                        [cancel_reason],
                         order.model_version,
                         event_id=event.event_id,
                         bucket_id=order.bucket_id,
@@ -1903,6 +1954,8 @@ class StrategyEngine:
                             "outcome_side": order.outcome_side,
                             "limit_price": order.limit_price,
                             "is_impossible": side_zeroed,
+                            "no_guaranteed_win": no_guaranteed_win,
+                            "eff_fair": round(eff_fair_exit, 6) if eff_fair_exit is not None else None,
                             "best_bid": book.best_bid if book is not None else None,
                             "tick_size": tick,
                         },
@@ -2558,7 +2611,58 @@ class StrategyEngine:
             reasons = [R_PROFIT_TAKE]
             exit_limit = passive_sell
 
+        if self.params.cancel_stale_exit_orders and is_zeroed and pos.outcome_side == "NO":
+            existing_no_sells = [
+                o
+                for o in await self.store.list_resting_orders(pos.event_id)
+                if o.bucket_id == pos.bucket_id
+                and o.side == "SELL"
+                and o.outcome_side == pos.outcome_side
+            ]
+            for o in existing_no_sells:
+                await self.executor.cancel_order(o.order_id)
+                result.cancelled.append(o.order_id)
+                await self._audit(
+                    "CANCEL_EXIT",
+                    [R_STALE_EXIT_CANCEL],
+                    (prob.model_version if prob is not None else None) or default_mv,
+                    event_id=event.event_id,
+                    bucket_id=pos.bucket_id,
+                    detail={
+                        "order_id": o.order_id,
+                        "outcome_side": pos.outcome_side,
+                        "limit_price": o.limit_price,
+                        "no_guaranteed_win": True,
+                    },
+                )
+            return
+
         if not reasons or exit_limit is None:
+            if self.params.cancel_stale_exit_orders:
+                stale_sells = [
+                    o
+                    for o in await self.store.list_resting_orders(pos.event_id)
+                    if o.bucket_id == pos.bucket_id
+                    and o.side == "SELL"
+                    and o.outcome_side == pos.outcome_side
+                ]
+                for o in stale_sells:
+                    await self.executor.cancel_order(o.order_id)
+                    result.cancelled.append(o.order_id)
+                    await self._audit(
+                        "CANCEL_EXIT",
+                        [R_STALE_EXIT_CANCEL],
+                        prob.model_version or default_mv,
+                        event_id=event.event_id,
+                        bucket_id=pos.bucket_id,
+                        detail={
+                            "order_id": o.order_id,
+                            "outcome_side": pos.outcome_side,
+                            "limit_price": o.limit_price,
+                            "fair_probability": round(fair, 6),
+                            "passive_sell": passive_sell,
+                        },
+                    )
             return
 
         existing = [

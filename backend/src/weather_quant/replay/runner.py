@@ -8,12 +8,16 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
-from weather_quant.archive.parquet_store import ParquetArchiveStore
+from weather_quant.archive.parquet_store import (
+    OrderBookMetadataScan,
+    ParquetArchiveStore,
+    compute_book_stamps_sha256,
+)
 from weather_quant.domain.clock import (
     TemporalIntegrityError,
     VirtualClock,
@@ -71,6 +75,7 @@ from weather_quant.strategy.engine import (
     v3_1_multi_kelly_strict_manifest,
     v4_multi_kelly_strict_manifest,
     v5_multi_kelly_strict_manifest,
+    v6_1_1_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -252,6 +257,13 @@ def _ensure_utc(ts: datetime) -> datetime:
     return ensure_utc(ts)
 
 
+def _metar_available_at_utc(m: MetarObservation) -> datetime:
+    """Earliest strict-temporal UTC timestamp where both ingested and nominal observed times have passed."""
+    ing = _ensure_utc(m.ingested_at_utc)
+    obs = _ensure_utc(m.observed_at_utc)
+    return ing if ing >= obs else obs
+
+
 def _deterministic_run_id(
     *,
     model_version: str,
@@ -262,6 +274,8 @@ def _deterministic_run_id(
     books: Sequence[OrderBookSnapshot],
     ensembles: Sequence[EnsembleSnapshot],
     metars: Sequence[MetarObservation],
+    book_count: int | None = None,
+    book_stamps_sha256: str | None = None,
 ) -> str:
     payload = {
         "model_version": model_version,
@@ -269,11 +283,12 @@ def _deterministic_run_id(
         "start": _ensure_utc(dataset_start_utc).isoformat(),
         "end": _ensure_utc(dataset_end_utc).isoformat(),
         "events": sorted(e.event_id for e in events),
-        "books": len(books),
-        "book_stamps": [
-            (b.event_id, b.bucket_id, _ensure_utc(b.ingested_at_utc).isoformat(), b.best_bid, b.best_ask)
-            for b in books
-        ],
+        "books": book_count if book_count is not None else len(books),
+        "book_stamps_sha256": (
+            book_stamps_sha256
+            if book_stamps_sha256 is not None
+            else compute_book_stamps_sha256(books)
+        ),
         "ensembles": [
             (e.event_id, _ensure_utc(e.ingested_at_utc).isoformat(), e.member_count)
             for e in ensembles
@@ -392,23 +407,45 @@ async def settle_expired_events(
 ) -> int:
     """Settle open positions and cancel leftover resting orders for closed events with METARs."""
     now_utc = _ensure_utc(now)
+    all_resting = await store.list_resting_orders()
+    all_open = await store.list_positions(status="OPEN")
+    if not all_resting and not all_open:
+        return 0
+
+    resting_by_ev: dict[str, list[MakerOrder]] = {}
+    for ro in all_resting:
+        resting_by_ev.setdefault(ro.event_id, []).append(ro)
+    open_by_ev: dict[str, list[PositionRecord]] = {}
+    for pos in all_open:
+        if pos.shares > _EPS:
+            open_by_ev.setdefault(pos.event_id, []).append(pos)
+
+    active_event_ids = set(resting_by_ev) | set(open_by_ev)
+    if not active_event_ids:
+        return 0
+
+    metars_by_icao: dict[str, list[MetarObservation]] = {}
+    for m in metars:
+        metars_by_icao.setdefault(m.station_icao.upper(), []).append(m)
+
     settled_count = 0
     for event in events:
+        if event.event_id not in active_event_ids:
+            continue
         close_utc = settlement_close_utc(event)
         if now_utc < close_utc:
             continue
-        true_idx = _resolve_winning_bucket_index(event, metars, now_utc)
+        station_metars = metars_by_icao.get(event.station.icao.upper(), ())
+        true_idx = _resolve_winning_bucket_index(event, station_metars, now_utc)
         if true_idx is None:
             continue
         winning_bucket_id = event.buckets[true_idx].bucket_id
         # Cancel any stale resting orders left open on the expired event
-        resting_orders = await store.list_resting_orders(event.event_id)
+        resting_orders = resting_by_ev.get(event.event_id, ())
         for ro in resting_orders:
             await store.set_order_status(ro.order_id, "EXPIRED", now_utc)
-        open_positions = await store.list_positions(status="OPEN", event_id=event.event_id)
+        open_positions = open_by_ev.get(event.event_id, ())
         for pos in open_positions:
-            if pos.shares <= _EPS:
-                continue
             if pos.outcome_side == "NO":
                 payout = 0.0 if pos.bucket_id == winning_bucket_id else 1.0
             else:
@@ -492,7 +529,7 @@ async def _execute_replay_isolated(
     events: list[WeatherEvent],
     model_rec: ModelVersionRecord,
     strategy_rec: StrategyVersionRecord,
-    books: list[OrderBookSnapshot],
+    books: Sequence[OrderBookSnapshot] = (),
     ensembles: list[EnsembleSnapshot],
     metars: list[MetarObservation],
     dataset_start_utc: datetime,
@@ -505,15 +542,22 @@ async def _execute_replay_isolated(
     prior_metars: Sequence[MetarObservation] = (),
     progress_cb: ReplayProgressCallback | None = None,
     prob_cache: dict[tuple[Any, ...], EventProbabilitySnapshot] | None = None,
+    book_scan: OrderBookMetadataScan | None = None,
+    book_chunk_iter_fn: Callable[[Sequence[datetime]], Iterator[tuple[int, int, list[OrderBookSnapshot]]]] | None = None,
 ) -> ExperimentReplayResult:
     start_utc = _ensure_utc(dataset_start_utc)
     end_utc = _ensure_utc(dataset_end_utc)
 
     # Sort all streams deterministically
     events_sorted = sorted(events, key=lambda e: e.event_id)
-    books_sorted = sorted(
-        books,
-        key=lambda b: (_ensure_utc(b.ingested_at_utc), b.event_id, b.bucket_id, b.token_id),
+    use_streaming_books = book_scan is not None and book_chunk_iter_fn is not None
+    books_sorted: list[OrderBookSnapshot] = (
+        []
+        if use_streaming_books
+        else sorted(
+            books,
+            key=lambda b: (_ensure_utc(b.ingested_at_utc), b.event_id, b.bucket_id, b.token_id),
+        )
     )
     ensembles_sorted = sorted(
         ensembles,
@@ -521,15 +565,26 @@ async def _execute_replay_isolated(
     )
     metars_sorted = sorted(
         metars,
-        key=lambda m: (_ensure_utc(m.ingested_at_utc), _ensure_utc(m.observed_at_utc), m.station_icao, m.raw_report),
+        key=lambda m: (
+            _metar_available_at_utc(m),
+            _ensure_utc(m.ingested_at_utc),
+            _ensure_utc(m.observed_at_utc),
+            m.station_icao,
+            m.raw_report,
+        ),
     )
 
     if decision_times is not None:
         ticks = sorted(_ensure_utc(t) for t in decision_times)
         if strict_temporal and ticks:
             max_tick = ticks[-1]
-            for b in books_sorted:
-                assert_before_decision(b.ingested_at_utc, max_tick, label="orderbook")
+            if use_streaming_books:
+                assert book_scan is not None
+                if book_scan.max_ingested_at_utc is not None:
+                    assert_before_decision(book_scan.max_ingested_at_utc, max_tick, label="orderbook")
+            else:
+                for b in books_sorted:
+                    assert_before_decision(b.ingested_at_utc, max_tick, label="orderbook")
             for e in ensembles_sorted:
                 assert_before_decision(e.ingested_at_utc, max_tick, label="ensemble")
             for m in metars_sorted:
@@ -537,12 +592,17 @@ async def _execute_replay_isolated(
                 assert_before_decision(m.observed_at_utc, max_tick, label="metar_observed")
     else:
         raw_stamps: set[datetime] = set()
-        for b in books_sorted:
-            raw_stamps.add(_ensure_utc(b.ingested_at_utc) + timedelta(milliseconds=1))
+        if use_streaming_books:
+            assert book_scan is not None
+            for ts in book_scan.unique_timestamps:
+                raw_stamps.add(_ensure_utc(ts) + timedelta(milliseconds=1))
+        else:
+            for b in books_sorted:
+                raw_stamps.add(_ensure_utc(b.ingested_at_utc) + timedelta(milliseconds=1))
         for e in ensembles_sorted:
             raw_stamps.add(_ensure_utc(e.ingested_at_utc) + timedelta(milliseconds=1))
         for m in metars_sorted:
-            raw_stamps.add(_ensure_utc(m.ingested_at_utc) + timedelta(milliseconds=1))
+            raw_stamps.add(_metar_available_at_utc(m) + timedelta(milliseconds=1))
         ticks = _coalesce_replay_ticks(raw_stamps)
 
     run_id = _deterministic_run_id(
@@ -554,6 +614,10 @@ async def _execute_replay_isolated(
         books=books_sorted,
         ensembles=ensembles_sorted,
         metars=metars_sorted,
+        book_count=book_scan.row_count if use_streaming_books and book_scan is not None else None,
+        book_stamps_sha256=(
+            book_scan.book_stamps_sha256 if use_streaming_books and book_scan is not None else None
+        ),
     )
 
     iso_db = Database(":memory:")
@@ -676,13 +740,26 @@ async def _execute_replay_isolated(
                 }
             )
 
+        chunk_iter = (
+            iter(book_chunk_iter_fn(ticks))
+            if use_streaming_books and book_chunk_iter_fn is not None
+            else iter(((0, len(ticks), books_sorted),))
+        )
+        chunk_i1 = 0
+        chunk_books: Sequence[OrderBookSnapshot] = ()
+        book_idx = 0
+
         for tick_idx, tick_time in enumerate(ticks, start=1):
+            tick_pos = tick_idx - 1
+            while tick_pos >= chunk_i1:
+                _ci0, chunk_i1, chunk_books = next(chunk_iter)
+                book_idx = 0
             clock.set(tick_time)
             dirty_events: set[str] = set()
             metar_arrived = False
 
-            while book_idx < len(books_sorted) and _ensure_utc(books_sorted[book_idx].ingested_at_utc) < tick_time:
-                b = books_sorted[book_idx]
+            while book_idx < len(chunk_books) and _ensure_utc(chunk_books[book_idx].ingested_at_utc) < tick_time:
+                b = chunk_books[book_idx]
                 assert_before_decision(b.ingested_at_utc, tick_time, label="orderbook")
                 latest_books.setdefault(b.event_id, {})[b.bucket_id] = b
                 dirty_events.add(b.event_id)
@@ -700,7 +777,7 @@ async def _execute_replay_isolated(
                     dirty_events.add(ev_id)
                 ens_idx += 1
 
-            while metar_idx < len(metars_sorted) and _ensure_utc(metars_sorted[metar_idx].ingested_at_utc) < tick_time:
+            while metar_idx < len(metars_sorted) and _metar_available_at_utc(metars_sorted[metar_idx]) < tick_time:
                 m = metars_sorted[metar_idx]
                 assert_before_decision(m.ingested_at_utc, tick_time, label="metar_ingested")
                 if strict_temporal:
@@ -1211,6 +1288,96 @@ async def _execute_replay_isolated(
         await iso_db.close()
 
 
+execute_replay_isolated = _execute_replay_isolated
+
+
+def load_replay_archive_inputs(
+    *,
+    archive_store: ParquetArchiveStore,
+    events: Sequence[WeatherEvent],
+    model_rec: ModelVersionRecord,
+    dataset_start_utc: datetime | None = None,
+    dataset_end_utc: datetime | None = None,
+    load_prior_history: bool = True,
+) -> tuple[
+    OrderBookMetadataScan,
+    list[EnsembleSnapshot],
+    list[MetarObservation],
+    list[EnsembleSnapshot],
+    list[MetarObservation],
+    datetime,
+    datetime,
+]:
+    """Load non-orderbook streams plus a lightweight metadata scan of archived orderbooks."""
+    event_ids = {e.event_id for e in events}
+    icaos = {e.station.icao.upper() for e in events} if event_ids else set()
+
+    book_scan = archive_store.scan_orderbook_metadata(
+        start_utc=dataset_start_utc,
+        end_utc=dataset_end_utc,
+        event_ids=event_ids or None,
+    )
+    all_ensembles = archive_store.read_ensemble_snapshots(
+        start_utc=dataset_start_utc,
+        end_utc=dataset_end_utc,
+        dedupe_by_station_fetch=True,
+    )
+    all_metars = archive_store.read_metar_observations(
+        start_utc=dataset_start_utc,
+        end_utc=dataset_end_utc,
+    )
+    if event_ids:
+        all_ensembles = [
+            e for e in all_ensembles if e.event_id in event_ids or e.station_icao.upper() in icaos
+        ]
+        all_metars = [m for m in all_metars if m.station_icao.upper() in icaos]
+
+    all_stamps: list[datetime] = []
+    if book_scan.min_ingested_at_utc is not None:
+        all_stamps.append(book_scan.min_ingested_at_utc)
+    if book_scan.max_ingested_at_utc is not None:
+        all_stamps.append(book_scan.max_ingested_at_utc)
+    all_stamps.extend(_ensure_utc(e.ingested_at_utc) for e in all_ensembles)
+    all_stamps.extend(_metar_available_at_utc(m) for m in all_metars)
+
+    resolved_start = (
+        _ensure_utc(dataset_start_utc)
+        if dataset_start_utc is not None
+        else (min(all_stamps) if all_stamps else datetime.now(timezone.utc))
+    )
+    resolved_end = (
+        _ensure_utc(dataset_end_utc)
+        if dataset_end_utc is not None
+        else (max(all_stamps) + timedelta(seconds=1) if all_stamps else resolved_start)
+    )
+
+    prior_ens: list[EnsembleSnapshot] = []
+    prior_met: list[MetarObservation] = []
+    if load_prior_history:
+        bias_days = int(
+            (model_rec.config_json or {}).get(
+                "bias_window_days", (model_rec.config_json or {}).get("bias_days", 45)
+            )
+        )
+        prior_start = resolved_start - timedelta(days=max(1, bias_days) + 2)
+        prior_end = resolved_start - timedelta(microseconds=1)
+        prior_ens = archive_store.read_latest_ensemble_snapshots(
+            start_utc=prior_start,
+            end_utc=prior_end,
+            dedupe_by="station_day",
+            keep="earliest",
+        )
+        prior_met = archive_store.read_metar_observations(
+            start_utc=prior_start,
+            end_utc=prior_end,
+        )
+        if icaos:
+            prior_ens = [e for e in prior_ens if e.station_icao.upper() in icaos]
+            prior_met = [m for m in prior_met if m.station_icao.upper() in icaos]
+
+    return book_scan, all_ensembles, all_metars, prior_ens, prior_met, resolved_start, resolved_end
+
+
 def _run_replay_sync(kwargs: dict[str, Any]) -> ExperimentReplayResult:
     return asyncio.run(_execute_replay_isolated(**kwargs))
 
@@ -1441,6 +1608,7 @@ async def run_experiment_replay(
                 v5_multi_kelly_strict_manifest(),
                 v6_multi_kelly_strict_manifest(),
                 v6_1_multi_kelly_strict_manifest(),
+                v6_1_1_multi_kelly_strict_manifest(),
             )
         }
         strategy_rec = builtin_strategies.get(strategy_version)
@@ -1450,87 +1618,26 @@ async def run_experiment_replay(
     event_list = list(events) if events is not None else await db.list_weather_events(active_only=False)
     event_ids = {e.event_id for e in event_list}
 
-    def _load_archive() -> tuple[
-        list[OrderBookSnapshot],
-        list[EnsembleSnapshot],
-        list[MetarObservation],
-        list[EnsembleSnapshot],
-        list[MetarObservation],
-        datetime,
-        datetime,
-    ]:
-        all_books = archive_store.read_orderbook_snapshots(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-        )
-        all_ensembles = archive_store.read_ensemble_snapshots(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-            dedupe_by_station_fetch=True,
-        )
-        all_metars = archive_store.read_metar_observations(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-        )
-        icaos = {e.station.icao.upper() for e in event_list} if event_ids else set()
-        if event_ids:
-            all_books = [b for b in all_books if b.event_id in event_ids]
-            all_ensembles = [
-                e for e in all_ensembles if e.event_id in event_ids or e.station_icao.upper() in icaos
-            ]
-            all_metars = [m for m in all_metars if m.station_icao.upper() in icaos]
-
-        all_stamps = [
-            *[_ensure_utc(b.ingested_at_utc) for b in all_books],
-            *[_ensure_utc(e.ingested_at_utc) for e in all_ensembles],
-            *[_ensure_utc(m.ingested_at_utc) for m in all_metars],
-        ]
-        resolved_start = (
-            _ensure_utc(dataset_start_utc)
-            if dataset_start_utc is not None
-            else (min(all_stamps) if all_stamps else datetime.now(timezone.utc))
-        )
-        resolved_end = (
-            _ensure_utc(dataset_end_utc)
-            if dataset_end_utc is not None
-            else (max(all_stamps) + timedelta(seconds=1) if all_stamps else resolved_start)
-        )
-
-        # Load strictly prior (< resolved_start) archive history for walk-forward EMOS Station Bias
-        prior_ens: list[EnsembleSnapshot] = []
-        prior_met: list[MetarObservation] = []
-        if recent_bias_by_station is None:
-            bias_days = int((model_rec.config_json or {}).get("bias_window_days", (model_rec.config_json or {}).get("bias_days", 45)))
-            prior_start = resolved_start - timedelta(days=max(1, bias_days) + 2)
-            prior_end = resolved_start - timedelta(microseconds=1)
-            prior_ens = archive_store.read_latest_ensemble_snapshots(
-                start_utc=prior_start,
-                end_utc=prior_end,
-                dedupe_by="station_day",
-                keep="earliest",
-            )
-            prior_met = archive_store.read_metar_observations(
-                start_utc=prior_start,
-                end_utc=prior_end,
-            )
-            if icaos:
-                prior_ens = [e for e in prior_ens if e.station_icao.upper() in icaos]
-                prior_met = [m for m in prior_met if m.station_icao.upper() in icaos]
-
-        return all_books, all_ensembles, all_metars, prior_ens, prior_met, resolved_start, resolved_end
-
     if progress_cb is not None:
         progress_cb(
             {
                 "stage": "loading_archive",
-                "label": "Reading Parquet archive...",
+                "label": "Scanning Parquet archive...",
                 "current": 0,
                 "total": 0,
                 "pct": 5,
             }
         )
 
-    books, ensembles, metars, prior_ensembles, prior_metars, start_utc, end_utc = await asyncio.to_thread(_load_archive)
+    book_scan, ensembles, metars, prior_ensembles, prior_metars, start_utc, end_utc = await asyncio.to_thread(
+        load_replay_archive_inputs,
+        archive_store=archive_store,
+        events=event_list,
+        model_rec=model_rec,
+        dataset_start_utc=dataset_start_utc,
+        dataset_end_utc=dataset_end_utc,
+        load_prior_history=recent_bias_by_station is None,
+    )
 
     result = await asyncio.to_thread(
         _run_replay_sync,
@@ -1538,7 +1645,6 @@ async def run_experiment_replay(
             "events": event_list,
             "model_rec": model_rec,
             "strategy_rec": strategy_rec,
-            "books": books,
             "ensembles": ensembles,
             "metars": metars,
             "dataset_start_utc": start_utc,
@@ -1550,6 +1656,14 @@ async def run_experiment_replay(
             "prior_ensembles": prior_ensembles,
             "prior_metars": prior_metars,
             "progress_cb": progress_cb,
+            "book_scan": book_scan,
+            "book_chunk_iter_fn": lambda t: archive_store.iter_orderbook_tick_chunks(
+                ticks=t,
+                file_ranges=book_scan.file_ranges,
+                start_utc=dataset_start_utc,
+                end_utc=dataset_end_utc,
+                event_ids=event_ids or None,
+            ),
         },
     )
 
@@ -1598,74 +1712,15 @@ async def compare_exit_modes(
     event_list = list(events) if events is not None else await db.list_weather_events(active_only=False)
     event_ids = {e.event_id for e in event_list}
 
-    def _load_archive() -> tuple[
-        list[OrderBookSnapshot],
-        list[EnsembleSnapshot],
-        list[MetarObservation],
-        list[EnsembleSnapshot],
-        list[MetarObservation],
-        datetime,
-        datetime,
-    ]:
-        all_books = archive_store.read_orderbook_snapshots(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-        )
-        all_ensembles = archive_store.read_ensemble_snapshots(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-            dedupe_by_station_fetch=True,
-        )
-        all_metars = archive_store.read_metar_observations(
-            start_utc=dataset_start_utc,
-            end_utc=dataset_end_utc,
-        )
-        icaos = {e.station.icao.upper() for e in event_list} if event_ids else set()
-        if event_ids:
-            all_books = [b for b in all_books if b.event_id in event_ids]
-            all_ensembles = [
-                e for e in all_ensembles if e.event_id in event_ids or e.station_icao.upper() in icaos
-            ]
-            all_metars = [m for m in all_metars if m.station_icao.upper() in icaos]
-
-        all_stamps = [
-            *[_ensure_utc(b.ingested_at_utc) for b in all_books],
-            *[_ensure_utc(e.ingested_at_utc) for e in all_ensembles],
-            *[_ensure_utc(m.ingested_at_utc) for m in all_metars],
-        ]
-        resolved_start = (
-            _ensure_utc(dataset_start_utc)
-            if dataset_start_utc is not None
-            else (min(all_stamps) if all_stamps else datetime.now(timezone.utc))
-        )
-        resolved_end = (
-            _ensure_utc(dataset_end_utc)
-            if dataset_end_utc is not None
-            else (max(all_stamps) + timedelta(seconds=1) if all_stamps else resolved_start)
-        )
-        prior_ens: list[EnsembleSnapshot] = []
-        prior_met: list[MetarObservation] = []
-        if recent_bias_by_station is None:
-            bias_days = int((model_rec.config_json or {}).get("bias_window_days", (model_rec.config_json or {}).get("bias_days", 45)))
-            prior_start = resolved_start - timedelta(days=max(1, bias_days) + 2)
-            prior_end = resolved_start - timedelta(microseconds=1)
-            prior_ens = archive_store.read_latest_ensemble_snapshots(
-                start_utc=prior_start,
-                end_utc=prior_end,
-                dedupe_by="station_day",
-                keep="earliest",
-            )
-            prior_met = archive_store.read_metar_observations(
-                start_utc=prior_start,
-                end_utc=prior_end,
-            )
-            if icaos:
-                prior_ens = [e for e in prior_ens if e.station_icao.upper() in icaos]
-                prior_met = [m for m in prior_met if m.station_icao.upper() in icaos]
-
-        return all_books, all_ensembles, all_metars, prior_ens, prior_met, resolved_start, resolved_end
-
-    books, ensembles, metars, prior_ensembles, prior_metars, start_utc, end_utc = await asyncio.to_thread(_load_archive)
+    book_scan, ensembles, metars, prior_ensembles, prior_metars, start_utc, end_utc = await asyncio.to_thread(
+        load_replay_archive_inputs,
+        archive_store=archive_store,
+        events=event_list,
+        model_rec=model_rec,
+        dataset_start_utc=dataset_start_utc,
+        dataset_end_utc=dataset_end_utc,
+        load_prior_history=recent_bias_by_station is None,
+    )
 
     base_cfg = dict(base_strategy.config_json or {})
     hold_cfg = {
@@ -1696,10 +1751,10 @@ async def compare_exit_modes(
         }
     )
 
+    shared_prob_cache: dict[tuple[Any, ...], EventProbabilitySnapshot] = {}
     common_kwargs: dict[str, Any] = {
         "events": event_list,
         "model_rec": model_rec,
-        "books": books,
         "ensembles": ensembles,
         "metars": metars,
         "dataset_start_utc": start_utc,
@@ -1711,6 +1766,15 @@ async def compare_exit_modes(
         "prior_ensembles": prior_ensembles,
         "prior_metars": prior_metars,
         "progress_cb": None,
+        "prob_cache": shared_prob_cache,
+        "book_scan": book_scan,
+        "book_chunk_iter_fn": lambda t: archive_store.iter_orderbook_tick_chunks(
+            ticks=t,
+            file_ranges=book_scan.file_ranges,
+            start_utc=dataset_start_utc,
+            end_utc=dataset_end_utc,
+            event_ids=event_ids or None,
+        ),
     }
 
     hold_res = await asyncio.to_thread(

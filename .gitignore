@@ -29,6 +29,8 @@ data/models/
 data/ml/*.json
 data/ml/raw_365d/
 logs/
+replays/results/*.txt
+replays/results/.batch_ctx_*
 
 # OS / IDE
 .DS_Store
