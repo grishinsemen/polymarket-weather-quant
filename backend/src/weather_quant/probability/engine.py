@@ -27,6 +27,13 @@ from weather_quant.domain.models import (
     WeatherEvent,
 )
 from weather_quant.probability.censored_max import simulate_censored_extreme
+from weather_quant.probability.intraday_nowcast import (
+    adjust_future_prior_curves,
+    blend_prior_and_nowcast_probs,
+    build_intraday_prior_curve,
+    compute_kalman_nowcast_weight,
+    extract_intraday_metar_features,
+)
 from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
@@ -383,6 +390,7 @@ class EnsembleProbabilityEngine:
         use_shadow_phys_ai: bool = False,
         regional_family_weights: Mapping[str, Sequence[float]] | None = None,
         shadow_model_weights: Mapping[str, float] | None = None,
+        use_intraday_nowcast: bool = False,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -403,6 +411,7 @@ class EnsembleProbabilityEngine:
         self.mos_sigma_shrink_strength = max(0.0, min(1.0, float(mos_sigma_shrink_strength)))
         self.align_warmstart_bias_basis = bool(align_warmstart_bias_basis)
         self.use_shadow_phys_ai = bool(use_shadow_phys_ai)
+        self.use_intraday_nowcast = bool(use_intraday_nowcast)
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -472,6 +481,7 @@ class EnsembleProbabilityEngine:
             use_shadow_phys_ai=bool(cfg.get("use_shadow_phys_ai", False)),
             regional_family_weights=cfg.get("regional_family_weights"),
             shadow_model_weights=cfg.get("shadow_model_weights"),
+            use_intraday_nowcast=bool(cfg.get("use_intraday_nowcast", False)),
         )
 
     def _merge_warmstart_bias(
@@ -857,6 +867,9 @@ class EnsembleProbabilityEngine:
         station_tz: ZoneInfo,
         decision_time: datetime,
         strict_temporal: bool,
+        *,
+        ensemble: EnsembleSnapshot | None = None,
+        layer2: PremarketLayer2State | None = None,
     ) -> tuple[list[float], list[bool]]:
         valid_obs = self._filter_valid_intraday_metars(
             intraday_metars=intraday_metars,
@@ -897,6 +910,85 @@ class EnsembleProbabilityEngine:
             if latest_obs.observed_at_utc.tzinfo
             else latest_obs.observed_at_utc.replace(tzinfo=timezone.utc)
         ).astimezone(timezone.utc)
+
+        if self.use_intraday_nowcast and day_timestamps and bias_trajectories and ensemble is not None:
+            rp_key = region_polarity_key(station, event.polarity)
+            fam_w = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
+            curve_bias = (layer2.mu_c - layer2.raw_mean_c) if layer2 is not None else 0.0
+            prior_curve = build_intraday_prior_curve(
+                station=station,
+                polarity=event.polarity,
+                local_date_iso=event.local_date.isoformat(),
+                day_timestamps=day_timestamps,
+                bias_trajectories=bias_trajectories,
+                ensemble=ensemble,
+                decision_time=decision_time,
+                bias_c=curve_bias,
+                family_weights=fam_w,
+                model_weights=self.shadow_model_weights,
+            )
+            nowcast_feats = extract_intraday_metar_features(
+                valid_obs=valid_obs,
+                obs_temps_c=obs_temps_c,
+                day_timestamps=day_timestamps,
+                prior_mean_curve_c=prior_curve.mean_curve_c,
+                station_tz=station_tz,
+                polarity=event.polarity,
+                ensemble=ensemble,
+            )
+            adj_mean, adj_std = adjust_future_prior_curves(
+                day_timestamps=day_timestamps,
+                prior_mean_curve_c=prior_curve.mean_curve_c,
+                prior_std_curve_c=prior_curve.std_curve_c,
+                latest_obs_utc=latest_obs_utc,
+                features=nowcast_feats,
+            )
+            obs_points = [
+                (
+                    (
+                        obs.observed_at_utc
+                        if obs.observed_at_utc.tzinfo
+                        else obs.observed_at_utc.replace(tzinfo=timezone.utc)
+                    ).astimezone(timezone.utc),
+                    temp_c,
+                )
+                for obs, temp_c in zip(valid_obs, obs_temps_c)
+            ]
+            cm_res = simulate_censored_extreme(
+                day_timestamps=day_timestamps,
+                prior_mean_curve_c=adj_mean,
+                prior_std_curve_c=adj_std,
+                obs_points=obs_points,
+                polarity=event.polarity,
+                seed_key=f"{event.event_id}:{latest_obs_utc.isoformat()}",
+                obs_noise_c=min(self.obs_noise_c, 0.35),
+            )
+            nowcast_probs = map_extremes_c_to_probabilities(
+                cm_res.simulated_extremes_c,
+                event.buckets,
+                impossible_mask,
+                remark_tenths_enabled=event.remark_tenths_enabled,
+                smoothing_alpha=self.smoothing_alpha,
+            )
+            if self.distribution_mode == "student_t_cdf" and layer2 is not None:
+                w_nowcast = compute_kalman_nowcast_weight(
+                    prior_std_curve_c=adj_std,
+                    simulated_extremes_c=cm_res.simulated_extremes_c,
+                    lock_probability=cm_res.lock_probability,
+                    obs_count=len(valid_obs),
+                    day_timestamps=day_timestamps,
+                    prior_mean_curve_c=adj_mean,
+                    latest_obs_utc=latest_obs_utc,
+                    polarity=event.polarity,
+                )
+                blended_probs = blend_prior_and_nowcast_probs(
+                    prior_probs=layer2.bias_probs,
+                    nowcast_probs=nowcast_probs,
+                    impossible_mask=impossible_mask,
+                    nowcast_weight=w_nowcast,
+                )
+                return blended_probs, impossible_mask
+            return nowcast_probs, impossible_mask
 
         if self.use_censored_max and day_timestamps and bias_trajectories:
             n_members = len(bias_trajectories)
@@ -1272,6 +1364,8 @@ class EnsembleProbabilityEngine:
                     station_tz=station_tz,
                     decision_time=decision_time,
                     strict_temporal=strict_temporal,
+                    ensemble=ensemble,
+                    layer2=layer2,
                 )
         else:
             intraday_probs, impossible_mask = self._apply_intraday_layer(
@@ -1284,6 +1378,8 @@ class EnsembleProbabilityEngine:
                 station_tz=station_tz,
                 decision_time=decision_time,
                 strict_temporal=strict_temporal,
+                ensemble=ensemble,
+                layer2=layer2,
             )
 
         bucket_records = [

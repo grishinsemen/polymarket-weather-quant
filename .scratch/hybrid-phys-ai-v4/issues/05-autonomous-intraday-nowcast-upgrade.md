@@ -1,6 +1,6 @@
 # Issue 05: Апгрейд автономного `Intraday Nowcast` (`dT/dt` + облачность/ветер METAR + `HRRR 15m`)
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 04
 
 ## Цель

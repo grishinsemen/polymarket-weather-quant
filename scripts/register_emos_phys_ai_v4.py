@@ -209,6 +209,7 @@ async def main() -> None:
             "use_shadow_phys_ai": True,
             "align_warmstart_bias_basis": True,
             "use_censored_max": True,
+            "use_intraday_nowcast": True,
             "mos_anchor_weight": 0.30,
             "regional_nwp_weights": {k: list(v) for k, v in DEFAULT_REGIONAL_NWP_WEIGHTS.items()},
             "regional_family_weights": {k: list(v) for k, v in DEFAULT_REGIONAL_FAMILY_WEIGHTS.items()},
@@ -220,8 +221,8 @@ async def main() -> None:
             model_version="emos-phys-ai-v4",
             model_type="emos_student_t",
             description=(
-                "Two-family Hybrid Phys+HighRes+AI Student-t(df=6) EMOS combining Old3 + Regional High-Res "
-                "(HRRR/NBM/UKMO-2km/ICON-D2/EU/AROME/JMA) + AI (AIFS/AIGFS), 365d <=2026-11-24 warm-start"
+                "Two-family Hybrid Phys+HighRes+AI Student-t(df=6) EMOS + Autonomous Intraday Nowcast "
+                "(dT/dt, cloud/wind, HRRR 15m/LAMP, Kalman transition), 365d <=2026-11-24 warm-start"
             ),
             feature_schema_hash="emos-phys-ai-v4",
             train_start_utc=datetime(2025, 11, 26, 0, 0, tzinfo=timezone.utc),

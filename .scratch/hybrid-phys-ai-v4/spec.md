@@ -15,5 +15,5 @@
 2. [`02-mos-anchor-ablation-dec-3-5.md`](./issues/02-mos-anchor-ablation-dec-3-5.md) (`ready-for-human`) — плановая абляция MOS-якорей `03–05.12` с очищенными ID.
 3. [`03-nbm-s3-quantiles-and-lamp-us.md`](./issues/03-nbm-s3-quantiles-and-lamp-us.md) (`resolved`) — парсинг `TXN/XND/TSD` + `NBP (P10..P90)` + `LAMP (LAV)` с IEM MOS API / AWS S3.
 4. [`04-emos-phys-ai-v4-benchmark-and-tail-calibration.md`](./issues/04-emos-phys-ai-v4-benchmark-and-tail-calibration.md) (`ready-for-human`) — честный 365d бэктест и код `emos-phys-ai-v4` готовы; ждёт живой OOS Replay (`02–05.12`) перед переключением.
-5. [`05-autonomous-intraday-nowcast-upgrade.md`](./issues/05-autonomous-intraday-nowcast-upgrade.md) (`ready-for-agent`, blocked by `04`) — апгрейд intraday-режима (`dT/dt`, облачность/ветер METAR, `HRRR 15m`) с плавным Kalman-переходом.
+5. [`05-autonomous-intraday-nowcast-upgrade.md`](./issues/05-autonomous-intraday-nowcast-upgrade.md) (`resolved`) — апгрейд intraday-режима (`dT/dt`, облачность/ветер METAR, `HRRR 15m` / `LAMP`) с плавным Kalman-переходом.
 6. [`06-two-motor-execution-and-inventory-skew.md`](./issues/06-two-motor-execution-and-inventory-skew.md) (`ready-for-human`, blocked by `04, 05`) — включение `BUY YES` Taker-снайпера, inventory skew и (опционально) прямого S3 `.idx` HRRR-фетчера.
