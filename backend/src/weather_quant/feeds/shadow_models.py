@@ -126,12 +126,78 @@ def _match_requested_model(
     return None
 
 
+def _linear_percentile(sorted_vals: Sequence[float], q: float) -> float:
+    """Compute linear-interpolated percentile in ``[0, 1]`` from pre-sorted values."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, q)) * (len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _compute_daily_extreme_stats(
+    member_lists: Sequence[Sequence[float | None]],
+    day_indices_by_date: Mapping[str, Sequence[int]],
+    *,
+    min_daily_hours: int,
+) -> dict[str, dict[str, float]]:
+    """Compute per-local-date extreme dispersion (std, p10, p90) across ensemble members."""
+    max_std: dict[str, float] = {}
+    max_p10: dict[str, float] = {}
+    max_p90: dict[str, float] = {}
+    min_std: dict[str, float] = {}
+    min_p10: dict[str, float] = {}
+    min_p90: dict[str, float] = {}
+
+    for day_iso, idxs in day_indices_by_date.items():
+        if len(idxs) < min_daily_hours:
+            continue
+        day_highs: list[float] = []
+        day_lows: list[float] = []
+        for member in member_lists:
+            vals = [member[i] for i in idxs if i < len(member) and member[i] is not None]
+            if len(vals) >= min_daily_hours:
+                day_highs.append(max(vals))
+                day_lows.append(min(vals))
+        if not day_highs:
+            continue
+        day_highs.sort()
+        day_lows.sort()
+        max_std[day_iso] = round(pstdev(day_highs), 3) if len(day_highs) > 1 else 0.0
+        max_p10[day_iso] = round(_linear_percentile(day_highs, 0.10), 3)
+        max_p90[day_iso] = round(_linear_percentile(day_highs, 0.90), 3)
+        min_std[day_iso] = round(pstdev(day_lows), 3) if len(day_lows) > 1 else 0.0
+        min_p10[day_iso] = round(_linear_percentile(day_lows, 0.10), 3)
+        min_p90[day_iso] = round(_linear_percentile(day_lows, 0.90), 3)
+
+    stats: dict[str, dict[str, float]] = {}
+    if max_std:
+        stats["daily_max_std_c"] = max_std
+        stats["daily_max_p10_c"] = max_p10
+        stats["daily_max_p90_c"] = max_p90
+        stats["daily_min_std_c"] = min_std
+        stats["daily_min_p10_c"] = min_p10
+        stats["daily_min_p90_c"] = min_p90
+    return stats
+
+
 def parse_shadow_ensemble_payload(
     payload: dict[str, Any] | list[dict[str, Any]],
     requested_models: Sequence[str],
+    station_timezone: str = "UTC",
+    *,
+    min_daily_hours: int = 12,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
-    """Extract compact hourly mean/std summaries per AI or regional ensemble model."""
+    """Extract hourly mean/std and per-local-date extreme std/p10/p90 per ensemble model."""
     blocks = payload if isinstance(payload, list) else [payload]
+    try:
+        station_tz: timezone | ZoneInfo = ZoneInfo(station_timezone)
+    except Exception:
+        station_tz = timezone.utc
     ref_times_iso: list[str] = []
     ref_times_dt: list[datetime] = []
     series_by_model: dict[str, list[list[float | None]]] = {}
@@ -180,6 +246,11 @@ def parse_shadow_ensemble_payload(
 
     aggregates: dict[str, dict[str, Any]] = {}
     n_hours = len(ref_times_dt)
+    day_indices_by_date: dict[str, list[int]] = {}
+    for h_idx, rts in enumerate(ref_times_dt):
+        day_iso = rts.astimezone(station_tz).date().isoformat()
+        day_indices_by_date.setdefault(day_iso, []).append(h_idx)
+
     for model_name, member_lists in series_by_model.items():
         hourly_mean: list[float | None] = []
         hourly_std: list[float | None] = []
@@ -192,11 +263,19 @@ def parse_shadow_ensemble_payload(
                 hourly_mean.append(round(mean(col), 3))
                 hourly_std.append(round(pstdev(col), 3) if len(col) > 1 else 0.0)
         if any(v is not None for v in hourly_mean):
-            aggregates[model_name] = {
+            entry: dict[str, Any] = {
                 "member_count": len(member_lists),
                 "hourly_mean_c": hourly_mean,
                 "hourly_std_c": hourly_std,
             }
+            entry.update(
+                _compute_daily_extreme_stats(
+                    member_lists,
+                    day_indices_by_date,
+                    min_daily_hours=min_daily_hours,
+                )
+            )
+            aggregates[model_name] = entry
     return ref_times_iso, aggregates
 
 
@@ -454,7 +533,9 @@ class ShadowModelFeedHub:
                         {**base_params, "models": ",".join(ens_models)},
                     )
                     if raw is not None:
-                        parsed_t, parsed_e = parse_shadow_ensemble_payload(raw, ens_models)
+                        parsed_t, parsed_e = parse_shadow_ensemble_payload(
+                            raw, ens_models, station_timezone=station.timezone
+                        )
                         if parsed_e:
                             ens_times, ens_agg = parsed_t, parsed_e
                             self._ens_cache[icao] = (now_utc, ens_times, ens_agg)

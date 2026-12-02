@@ -36,14 +36,17 @@ from weather_quant.probability.intraday_nowcast import (
 )
 from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
+    DEFAULT_REGIONAL_FAMILY_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
+    compute_debiased_family_var,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
     compute_external_mos_posterior,
     compute_phys_ai_mean_and_var,
     compute_weighted_nwp_mean_and_var,
+    extract_phys_ai_family_means,
     has_weighted_nwp_means,
     map_student_t_cdf_to_probabilities,
     region_polarity_key,
@@ -103,6 +106,9 @@ class DailyBiasObservation(BaseModel):
     observed_at_utc: datetime | None = None
     is_routine: bool = True
     raw_forecast_extreme_c: float | None = None
+    old3_extreme_c: float | None = None
+    highres_extreme_c: float | None = None
+    ai_extreme_c: float | None = None
 
 
 def to_event_unit(temp_c: float, unit: Literal["C", "F"]) -> float:
@@ -391,6 +397,8 @@ class EnsembleProbabilityEngine:
         regional_family_weights: Mapping[str, Sequence[float]] | None = None,
         shadow_model_weights: Mapping[str, float] | None = None,
         use_intraday_nowcast: bool = False,
+        use_family_variance: bool = False,
+        regional_family_het_var: Mapping[str, Sequence[float]] | None = None,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -412,6 +420,7 @@ class EnsembleProbabilityEngine:
         self.align_warmstart_bias_basis = bool(align_warmstart_bias_basis)
         self.use_shadow_phys_ai = bool(use_shadow_phys_ai)
         self.use_intraday_nowcast = bool(use_intraday_nowcast)
+        self.use_family_variance = bool(use_family_variance)
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -443,6 +452,15 @@ class EnsembleProbabilityEngine:
             }
             if regional_het_var is not None
             else dict(DEFAULT_REGIONAL_DEBIASED_HET_VAR)
+        )
+        self.regional_family_het_var: dict[str, tuple[float, float, float]] = (
+            {
+                str(k): (float(v[0]), float(v[1]), float(v[2]))
+                for k, v in regional_family_het_var.items()
+                if len(v) >= 3
+            }
+            if regional_family_het_var is not None
+            else dict(DEFAULT_REGIONAL_FAMILY_HET_VAR)
         )
         self.warmstart_bias_path = str(warmstart_bias_path) if warmstart_bias_path else None
 
@@ -482,6 +500,8 @@ class EnsembleProbabilityEngine:
             regional_family_weights=cfg.get("regional_family_weights"),
             shadow_model_weights=cfg.get("shadow_model_weights"),
             use_intraday_nowcast=bool(cfg.get("use_intraday_nowcast", False)),
+            use_family_variance=bool(cfg.get("use_family_variance", False)),
+            regional_family_het_var=cfg.get("regional_family_het_var"),
         )
 
     def _merge_warmstart_bias(
@@ -1123,11 +1143,44 @@ class EnsembleProbabilityEngine:
             obs_field: Literal["forecast_extreme_c", "raw_forecast_extreme_c"] = (
                 "forecast_extreme_c" if basis_aligned else "raw_forecast_extreme_c"
             )
-            c0, c1 = self.regional_het_var.get(rp_key, (1.0, 0.2))
-            het_std_c = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var_c)))
-
             bias_hl = self.bias_half_life_days if self.bias_half_life_days is not None else 14.0
             scale_hl = self.scale_half_life_days if self.scale_half_life_days is not None else 21.0
+            fam_var: float | None = None
+            if self.use_shadow_phys_ai and self.use_family_variance and shadow_active:
+                eff_nwp_w = nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                mu_old3_f, mu_hr_f, mu_ai_f, _, _ = extract_phys_ai_family_means(
+                    ensemble=ensemble,
+                    local_date=event.local_date,
+                    station_timezone=station.timezone,
+                    day_indices=day_indices,
+                    polarity=event.polarity,
+                    raw_extremes_c=raw_extremes_c,
+                    nwp_weights=eff_nwp_w,
+                    model_weights=self.shadow_model_weights,
+                )
+                fam_var = compute_debiased_family_var(
+                    mu_old3=mu_old3_f,
+                    mu_hr=mu_hr_f,
+                    mu_ai=mu_ai_f,
+                    recent_bias_obs=eff_recent_bias,
+                    global_bias_obs=eff_global_bias,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    window_days=self.bias_window_days,
+                    half_life_days=bias_hl,
+                    shrinkage_days=self.bias_shrinkage_days,
+                    strict_temporal=strict_temporal,
+                )
+
+            if fam_var is not None:
+                c0_f, c1_f, c2_f = self.regional_family_het_var.get(
+                    rp_key, DEFAULT_REGIONAL_FAMILY_HET_VAR.get(rp_key, (0.85, 0.20, 1.25))
+                )
+                het_std_c = max(0.35, math.sqrt(max(0.05, c0_f + c1_f * im_var_c + c2_f * fam_var)))
+            else:
+                c0, c1 = self.regional_het_var.get(rp_key, (1.0, 0.2))
+                het_std_c = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var_c)))
+
             bias_c = compute_ewma_station_bias(
                 recent_bias_obs=eff_recent_bias,
                 global_bias_obs=eff_global_bias,
@@ -1733,6 +1786,9 @@ def build_daily_bias_observations_from_history(
         raw_std = math.sqrt(sum((x - raw_mean) ** 2 for x in extremes) / len(extremes))
         f_mean = raw_mean
         raw_basis_c = raw_mean
+        obs_old3_c: float | None = None
+        obs_hr_c: float | None = None
+        obs_ai_c: float | None = None
         if use_shadow_phys_ai:
             rp_key = region_polarity_key(station, polarity)
             w_seq = (regional_nwp_weights or {}).get(rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
@@ -1759,13 +1815,17 @@ def build_daily_bias_observations_from_history(
                 family_weights=fam_3,
                 model_weights=m_weights,
             )
-            raw_basis_c, _, _ = compute_weighted_nwp_mean_and_var(
+            obs_old3_c, obs_hr_c, obs_ai_c, _, _ = extract_phys_ai_family_means(
                 ensemble=snap,
+                local_date=d,
+                station_timezone=station.timezone,
                 day_indices=day_indices,
                 polarity=polarity,
                 raw_extremes_c=extremes,
-                weights=weights_3,
+                nwp_weights=weights_3,
+                model_weights=m_weights,
             )
+            raw_basis_c = obs_old3_c
         elif use_regional_nwp_weights:
             rp_key = region_polarity_key(station, polarity)
             w_seq = (regional_nwp_weights or {}).get(rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
@@ -1802,6 +1862,9 @@ def build_daily_bias_observations_from_history(
                 observed_at_utc=last_obs_utc,
                 is_routine=True,
                 raw_forecast_extreme_c=raw_basis_c,
+                old3_extreme_c=obs_old3_c,
+                highres_extreme_c=obs_hr_c,
+                ai_extreme_c=obs_ai_c,
             )
         )
     return out

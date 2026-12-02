@@ -30,6 +30,7 @@ from weather_quant.probability.engine import EnsembleProbabilityEngine, round_ha
 from weather_quant.probability.student_t_emos import (
     AI_SHADOW_MODELS,
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
+    DEFAULT_REGIONAL_FAMILY_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
@@ -61,6 +62,28 @@ def _weighted_shadow_mean(
     return (num / den) if den > 1e-9 else None
 
 
+def _causal_ewma_bias(
+    hist: list[dict[str, Any]],
+    field_name: str,
+    target_date: date,
+    *,
+    half_life_days: float = 14.0,
+    shrinkage_days: float = 7.0,
+) -> float:
+    num = 0.0
+    den = 0.0
+    for h in hist[-60:]:
+        v = h.get(field_name)
+        if v is None:
+            continue
+        age = (target_date - h["_date"]).days
+        if 0 < age <= 60:
+            w = 0.5 ** ((age - 1) / half_life_days)
+            num += w * (h["observed_extreme_c"] - float(v))
+            den += w
+    return (num / (den + shrinkage_days)) if den > 1e-9 else 0.0
+
+
 def build_v4_warmstart_file(
     dataset_path: Path = DATASET_365D_PATH,
     shadow_path: Path = SHADOW_365D_PATH,
@@ -68,10 +91,10 @@ def build_v4_warmstart_file(
     max_date: date = MAX_WARMSTART_DATE,
     keep_last_days: int = 60,
 ) -> dict[str, int]:
-    """Export strictly pre-OOS (<= max_date) Phys+AI and Old3 basis DailyBiasObservation pairs."""
+    """Export strictly pre-OOS (<= max_date) Phys+AI, per-family, and Old3 DailyBiasObservation pairs."""
     raw = json.loads(dataset_path.read_text(encoding="utf-8"))
     shadow_daily: dict[str, dict[str, float]] = json.loads(shadow_path.read_text(encoding="utf-8"))["daily"]
-    by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    grouped_samples: dict[str, list[tuple[MosDatasetSample, Station]]] = defaultdict(list)
 
     for item in raw:
         s = MosDatasetSample.model_validate(item)
@@ -80,55 +103,77 @@ def build_v4_warmstart_file(
         st = get_station(s.station_icao)
         if st is None:
             continue
-        rp_key = region_polarity_key(st, s.polarity)
-        w_e, w_g, w_i = DEFAULT_REGIONAL_NWP_WEIGHTS[rp_key]
-        c0, c1 = DEFAULT_REGIONAL_DEBIASED_HET_VAR[rp_key]
-
-        e_t = float(s.features["ecmwf_extreme_c"])
-        g_t = float(s.features["gfs_extreme_c"])
-        i_t = float(s.features["icon_extreme_c"])
-        old3_mean = w_e * e_t + w_g * g_t + w_i * i_t
-        eq_m = (e_t + g_t + i_t) / 3.0
-        im_var = ((e_t - eq_m) ** 2 + (g_t - eq_m) ** 2 + (i_t - eq_m) ** 2) / 3.0
-        het_std = max(0.35, math.sqrt(c0 + c1 * im_var))
-
-        sh = shadow_daily.get(f"{s.station_icao.upper()}|{s.local_date.isoformat()}|{s.polarity.value}", {})
-        mu_hr = _weighted_shadow_mean(sh, HIGHRES_SHADOW_MODELS, DEFAULT_SHADOW_MODEL_WEIGHTS)
-        mu_ai = _weighted_shadow_mean(sh, AI_SHADOW_MODELS, DEFAULT_SHADOW_MODEL_WEIGHTS)
-
-        if mu_hr is None and mu_ai is None:
-            phys_ai_mean = old3_mean
-        else:
-            w_old3, w_hr, w_ai = DEFAULT_REGIONAL_FAMILY_WEIGHTS[rp_key]
-            terms = [(old3_mean, w_old3)]
-            if mu_hr is not None:
-                terms.append((mu_hr, w_hr))
-            if mu_ai is not None:
-                terms.append((mu_ai, w_ai))
-            w_tot = sum(w for _, w in terms)
-            phys_ai_mean = sum(v * w for v, w in terms) / w_tot if w_tot > 1e-9 else old3_mean
-
-        obs_utc = s.target_observed_at_utc or datetime(
-            s.local_date.year, s.local_date.month, s.local_date.day, 23, 0, tzinfo=timezone.utc
-        )
         key = f"{s.station_icao.upper()}_{s.polarity.value}"
-        by_key[key].append(
-            {
-                "local_date": s.local_date.isoformat(),
-                "forecast_extreme_c": round(phys_ai_mean, 4),
-                "raw_forecast_extreme_c": round(old3_mean, 4),
-                "observed_extreme_c": round(float(s.target_temp_c), 4),
-                "forecast_std_c": round(het_std, 4),
-                "observed_at_utc": obs_utc.isoformat(),
-                "is_routine": True,
-            }
-        )
+        grouped_samples[key].append((s, st))
 
     trimmed: dict[str, list[dict[str, Any]]] = {}
     total_rows = 0
-    for key, rows in sorted(by_key.items()):
-        rows.sort(key=lambda r: r["local_date"])
-        kept = rows[-keep_last_days:]
+    for key, pairs in sorted(grouped_samples.items()):
+        pairs.sort(key=lambda pair: pair[0].local_date)
+        hist: list[dict[str, Any]] = []
+        for s, st in pairs:
+            rp_key = region_polarity_key(st, s.polarity)
+            w_e, w_g, w_i = DEFAULT_REGIONAL_NWP_WEIGHTS[rp_key]
+            c0, c1 = DEFAULT_REGIONAL_DEBIASED_HET_VAR[rp_key]
+            c0_f, c1_f, c2_f = DEFAULT_REGIONAL_FAMILY_HET_VAR[rp_key]
+
+            e_t = float(s.features["ecmwf_extreme_c"])
+            g_t = float(s.features["gfs_extreme_c"])
+            i_t = float(s.features["icon_extreme_c"])
+            old3_mean = w_e * e_t + w_g * g_t + w_i * i_t
+            eq_m = (e_t + g_t + i_t) / 3.0
+            im_var = ((e_t - eq_m) ** 2 + (g_t - eq_m) ** 2 + (i_t - eq_m) ** 2) / 3.0
+
+            sh = shadow_daily.get(f"{s.station_icao.upper()}|{s.local_date.isoformat()}|{s.polarity.value}", {})
+            mu_hr = _weighted_shadow_mean(sh, HIGHRES_SHADOW_MODELS, DEFAULT_SHADOW_MODEL_WEIGHTS)
+            mu_ai = _weighted_shadow_mean(sh, AI_SHADOW_MODELS, DEFAULT_SHADOW_MODEL_WEIGHTS)
+
+            if mu_hr is None and mu_ai is None:
+                phys_ai_mean = old3_mean
+                het_std = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var)))
+            else:
+                w_old3, w_hr, w_ai = DEFAULT_REGIONAL_FAMILY_WEIGHTS[rp_key]
+                terms = [(old3_mean, w_old3)]
+                if mu_hr is not None:
+                    terms.append((mu_hr, w_hr))
+                if mu_ai is not None:
+                    terms.append((mu_ai, w_ai))
+                w_tot = sum(w for _, w in terms)
+                phys_ai_mean = sum(v * w for v, w in terms) / w_tot if w_tot > 1e-9 else old3_mean
+
+                b_old3 = _causal_ewma_bias(hist, "old3_extreme_c", s.local_date)
+                fam_vals = [old3_mean + b_old3]
+                if mu_hr is not None:
+                    fam_vals.append(mu_hr + _causal_ewma_bias(hist, "highres_extreme_c", s.local_date))
+                if mu_ai is not None:
+                    fam_vals.append(mu_ai + _causal_ewma_bias(hist, "ai_extreme_c", s.local_date))
+                if len(fam_vals) >= 2:
+                    mean_f = sum(fam_vals) / len(fam_vals)
+                    fam_var = min(16.0, sum((v - mean_f) ** 2 for v in fam_vals) / len(fam_vals))
+                    het_std = max(0.35, math.sqrt(max(0.05, c0_f + c1_f * im_var + c2_f * fam_var)))
+                else:
+                    het_std = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var)))
+
+            obs_utc = s.target_observed_at_utc or datetime(
+                s.local_date.year, s.local_date.month, s.local_date.day, 23, 0, tzinfo=timezone.utc
+            )
+            hist.append(
+                {
+                    "_date": s.local_date,
+                    "local_date": s.local_date.isoformat(),
+                    "forecast_extreme_c": round(phys_ai_mean, 4),
+                    "raw_forecast_extreme_c": round(old3_mean, 4),
+                    "old3_extreme_c": round(old3_mean, 4),
+                    "highres_extreme_c": round(mu_hr, 4) if mu_hr is not None else None,
+                    "ai_extreme_c": round(mu_ai, 4) if mu_ai is not None else None,
+                    "observed_extreme_c": round(float(s.target_temp_c), 4),
+                    "forecast_std_c": round(het_std, 4),
+                    "observed_at_utc": obs_utc.isoformat(),
+                    "is_routine": True,
+                }
+            )
+
+        kept = [{k: v for k, v in row.items() if k != "_date"} for row in hist[-keep_last_days:]]
         trimmed[key] = kept
         total_rows += len(kept)
 
@@ -207,6 +252,7 @@ async def main() -> None:
             "scale_half_life_days": 21.0,
             "use_regional_nwp_weights": True,
             "use_shadow_phys_ai": True,
+            "use_family_variance": True,
             "align_warmstart_bias_basis": True,
             "use_censored_max": True,
             "use_intraday_nowcast": True,
@@ -215,6 +261,7 @@ async def main() -> None:
             "regional_family_weights": {k: list(v) for k, v in DEFAULT_REGIONAL_FAMILY_WEIGHTS.items()},
             "shadow_model_weights": dict(DEFAULT_SHADOW_MODEL_WEIGHTS),
             "regional_het_var": {k: list(v) for k, v in DEFAULT_REGIONAL_DEBIASED_HET_VAR.items()},
+            "regional_family_het_var": {k: list(v) for k, v in DEFAULT_REGIONAL_FAMILY_HET_VAR.items()},
             "warmstart_bias_path": "data/models/emos_phys_ai_v4_warmstart_2026-11-24.json",
         }
         v4_rec = ModelVersionRecord(

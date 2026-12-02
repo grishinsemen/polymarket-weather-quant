@@ -470,3 +470,40 @@ async def test_shadow_hub_independent_ensemble_and_highres_ttls() -> None:
     assert calls == ["ensemble-api.open-meteo.com", "api.open-meteo.com"]
 
     await client.aclose()
+
+
+def test_parse_shadow_ensemble_daily_extreme_dispersion_and_quantiles() -> None:
+    # 2026-12-02 05:00Z..2026-12-03 04:00Z = full 24h local day 2026-12-02 in America/New_York (UTC-5),
+    # plus 2 trailing hours on 2026-12-03 (< 12h) which must be excluded from daily stats.
+    start_utc = datetime(2026, 12, 2, 5, 0, tzinfo=timezone.utc)
+    times = [(start_utc + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(26)]
+
+    # 3 members with staggered peaks on local 2026-12-02:
+    # m0: min=2.0, max=10.0; m1: min=4.0, max=14.0; m2: min=5.0, max=18.0
+    m0 = [2.0 if h == 2 else (10.0 if h == 13 else 6.0) for h in range(26)]
+    m1 = [4.0 if h == 3 else (14.0 if h == 14 else 6.0) for h in range(26)]
+    m2 = [5.0 if h == 4 else (18.0 if h == 15 else 6.0) for h in range(26)]
+
+    payload = {
+        "hourly": {
+            "time": times,
+            "temperature_2m_ecmwf_aifs025_ensemble": m0,
+            "temperature_2m_member01_ecmwf_aifs025_ensemble": m1,
+            "temperature_2m_member02_ecmwf_aifs025_ensemble": m2,
+        }
+    }
+    _, agg = parse_shadow_ensemble_payload(
+        payload,
+        ("ecmwf_aifs025",),
+        station_timezone="America/New_York",
+        min_daily_hours=12,
+    )
+    aifs = agg["ecmwf_aifs025"]
+    assert aifs["member_count"] == 3
+    assert set(aifs["daily_max_std_c"].keys()) == {"2026-12-02"}
+    assert aifs["daily_max_std_c"]["2026-12-02"] == pytest.approx(3.266, abs=1e-3)
+    assert aifs["daily_max_p10_c"]["2026-12-02"] == pytest.approx(10.8, abs=1e-3)
+    assert aifs["daily_max_p90_c"]["2026-12-02"] == pytest.approx(17.2, abs=1e-3)
+    assert aifs["daily_min_std_c"]["2026-12-02"] == pytest.approx(1.247, abs=1e-3)
+    assert aifs["daily_min_p10_c"]["2026-12-02"] == pytest.approx(2.4, abs=1e-3)
+    assert aifs["daily_min_p90_c"]["2026-12-02"] == pytest.approx(4.8, abs=1e-3)

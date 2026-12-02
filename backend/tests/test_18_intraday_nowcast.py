@@ -17,12 +17,13 @@ from weather_quant.domain.models import (
     WeatherEvent,
 )
 from weather_quant.probability.calibration import build_synthetic_degree_buckets
-from weather_quant.probability.engine import EnsembleProbabilityEngine
+from weather_quant.probability.engine import DailyBiasObservation, EnsembleProbabilityEngine
 from weather_quant.probability.intraday_nowcast import (
     build_intraday_prior_curve,
     compute_kalman_nowcast_weight,
     extract_intraday_metar_features,
 )
+from weather_quant.probability.student_t_emos import compute_debiased_family_var
 
 
 def _make_hourly_ensemble(
@@ -319,5 +320,150 @@ def test_kalman_transition_smooth_morning_vs_peak_and_strict_temporal() -> None:
             ensemble=ens,
             intraday_metars=future_obs,
             clock=VirtualClock(t0 + timedelta(hours=4)),
+            strict_temporal=True,
+        )
+
+
+def test_debiased_family_variance_removes_constant_bias_expands_on_disagreement_and_falls_back() -> None:
+    """Steady +1C AI warm bias yields tiny fam_var; real 2.5C frontal split widens sigma; missing shadow falls back."""
+    t0 = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc)
+    curve = [8.0 + 7.0 * max(0.0, 1.0 - abs(h - 14) / 7.0) for h in range(24)]
+    event = _make_event("EGLC", t0, center_c=15)
+    station = event.station
+
+    # History where AI is consistently +1.0C warmer than truth while Old3 and HighRes have 0.0C bias
+    bias_hist = [
+        DailyBiasObservation(
+            local_date=(t0 - timedelta(days=d)).date(),
+            forecast_extreme_c=15.0,
+            observed_extreme_c=15.0,
+            forecast_std_c=1.0,
+            observed_at_utc=t0 - timedelta(days=d) + timedelta(hours=20),
+            is_routine=True,
+            raw_forecast_extreme_c=15.0,
+            old3_extreme_c=15.0,
+            highres_extreme_c=15.0,
+            ai_extreme_c=16.0,
+        )
+        for d in range(1, 21)
+    ]
+
+    # Case 1: Calm agreement day once constant +1C AI bias is removed (Old3=15, HR=15, AI_raw=16 -> AI_deb=15)
+    fv_calm = compute_debiased_family_var(
+        mu_old3=15.0,
+        mu_hr=15.0,
+        mu_ai=16.0,
+        recent_bias_obs=bias_hist,
+        global_bias_obs=(),
+        event_local_date=event.local_date,
+        decision_time=t0 - timedelta(hours=2),
+        strict_temporal=True,
+    )
+    assert fv_calm is not None and fv_calm < 0.05
+
+    # Case 2: Real frontal disagreement (AI_raw=18.5 -> AI_deb=17.5 vs Old3/HR=15.0 -> 2.5C spread)
+    fv_split = compute_debiased_family_var(
+        mu_old3=15.0,
+        mu_hr=15.0,
+        mu_ai=18.5,
+        recent_bias_obs=bias_hist,
+        global_bias_obs=(),
+        event_local_date=event.local_date,
+        decision_time=t0 - timedelta(hours=2),
+        strict_temporal=True,
+    )
+    assert fv_split is not None and fv_split > 1.0
+
+    # End-to-end Engine sigma expansion on frontal disagreement vs calm agreement
+    shadow_calm = {
+        "shadow_models": {
+            "fetched_at_utc": (t0 - timedelta(hours=2)).isoformat(),
+            "highres_timestamps_utc": [(t0 + timedelta(hours=h)).isoformat() for h in range(24)],
+            "highres": {
+                "icon_eu": {"hourly_c": curve},
+                "ecmwf_aifs025_single": {"hourly_c": [v + 1.0 for v in curve]},
+            },
+        }
+    }
+    shadow_split = {
+        "shadow_models": {
+            "fetched_at_utc": (t0 - timedelta(hours=2)).isoformat(),
+            "highres_timestamps_utc": [(t0 + timedelta(hours=h)).isoformat() for h in range(24)],
+            "highres": {
+                "icon_eu": {"hourly_c": curve},
+                "ecmwf_aifs025_single": {"hourly_c": [v + 3.5 for v in curve]},
+            },
+        }
+    }
+    ens_calm = _make_hourly_ensemble(station_icao="EGLC", t0=t0, base_curve=curve, metadata=shadow_calm)
+    ens_split = _make_hourly_ensemble(station_icao="EGLC", t0=t0, base_curve=curve, metadata=shadow_split)
+    ens_noshadow = _make_hourly_ensemble(station_icao="EGLC", t0=t0, base_curve=curve, metadata={})
+
+    eng_fam = EnsembleProbabilityEngine(
+        distribution_mode="student_t_cdf",
+        student_t_df=6.0,
+        use_regional_nwp_weights=True,
+        use_shadow_phys_ai=True,
+        use_family_variance=True,
+        align_warmstart_bias_basis=True,
+    )
+    eng_nofam = EnsembleProbabilityEngine(
+        distribution_mode="student_t_cdf",
+        student_t_df=6.0,
+        use_regional_nwp_weights=True,
+        use_shadow_phys_ai=True,
+        use_family_variance=False,
+        align_warmstart_bias_basis=True,
+    )
+
+    day_idx = list(range(24))
+    day_trajs = [[float(traj[i]) for i in day_idx] for traj in ens_calm.member_temps_c]
+    raw_ext = [max(tr) for tr in day_trajs]
+
+    l2_calm = eng_fam.evaluate_premarket_layer2(
+        station=station, event=event, ensemble=ens_calm,
+        day_indices=day_idx, day_trajectories=day_trajs, raw_extremes_c=raw_ext,
+        decision_time=t0 - timedelta(hours=1), recent_bias_obs=bias_hist, strict_temporal=True,
+    )
+    l2_split = eng_fam.evaluate_premarket_layer2(
+        station=station, event=event, ensemble=ens_split,
+        day_indices=day_idx, day_trajectories=day_trajs, raw_extremes_c=raw_ext,
+        decision_time=t0 - timedelta(hours=1), recent_bias_obs=bias_hist, strict_temporal=True,
+    )
+    assert l2_split.sigma_c > l2_calm.sigma_c * 1.25
+
+    # Missing shadow fallback guard: sigma matches use_family_variance=False exactly (never under-disperses)
+    l2_fb_fam = eng_fam.evaluate_premarket_layer2(
+        station=station, event=event, ensemble=ens_noshadow,
+        day_indices=day_idx, day_trajectories=day_trajs, raw_extremes_c=raw_ext,
+        decision_time=t0 - timedelta(hours=1), recent_bias_obs=bias_hist, strict_temporal=True,
+    )
+    l2_fb_nofam = eng_nofam.evaluate_premarket_layer2(
+        station=station, event=event, ensemble=ens_noshadow,
+        day_indices=day_idx, day_trajectories=day_trajs, raw_extremes_c=raw_ext,
+        decision_time=t0 - timedelta(hours=1), recent_bias_obs=bias_hist, strict_temporal=True,
+    )
+    assert l2_fb_fam.sigma_c == pytest.approx(l2_fb_nofam.sigma_c, abs=1e-9)
+    assert l2_fb_fam.bias_probs == pytest.approx(l2_fb_nofam.bias_probs, abs=1e-9)
+
+    # Strict temporal check rejects future family bias observation
+    future_bias_obs = [
+        DailyBiasObservation(
+            local_date=(t0 - timedelta(days=1)).date(),
+            forecast_extreme_c=15.0,
+            observed_extreme_c=15.0,
+            observed_at_utc=t0 + timedelta(hours=5),
+            is_routine=True,
+            old3_extreme_c=15.0,
+            highres_extreme_c=15.0,
+            ai_extreme_c=16.0,
+        )
+    ]
+    with pytest.raises(TemporalIntegrityError):
+        compute_debiased_family_var(
+            mu_old3=15.0, mu_hr=15.0, mu_ai=16.0,
+            recent_bias_obs=future_bias_obs, global_bias_obs=(),
+            event_local_date=event.local_date,
+            decision_time=t0 - timedelta(hours=1),
             strict_temporal=True,
         )

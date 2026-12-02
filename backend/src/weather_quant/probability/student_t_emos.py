@@ -45,6 +45,16 @@ DEFAULT_REGIONAL_DEBIASED_HET_VAR: dict[str, tuple[float, float]] = {
     "ASIA_OTHER_LOWEST": (1.258, 0.059),
 }
 
+# Student-t(df=6) NLL heteroscedastic variance (c0, c1_old3_var, c2_debiased_fam_var) on <= 2026-11-24
+DEFAULT_REGIONAL_FAMILY_HET_VAR: dict[str, tuple[float, float, float]] = {
+    "US_HIGHEST": (0.805, 0.211, 1.393),
+    "US_LOWEST": (1.100, 0.067, 1.318),
+    "EU_HIGHEST": (0.592, 0.295, 1.205),
+    "EU_LOWEST": (0.992, 0.348, 1.271),
+    "ASIA_OTHER_HIGHEST": (0.732, 0.174, 1.347),
+    "ASIA_OTHER_LOWEST": (0.970, 0.071, 1.180),
+}
+
 AI_SHADOW_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
 HIGHRES_SHADOW_MODELS: tuple[str, ...] = (
     "gfs_hrrr",
@@ -291,7 +301,7 @@ def _weighted_shadow_family_mean(
     return (num / den) if den > _EPS else None
 
 
-def compute_phys_ai_mean_and_var(
+def extract_phys_ai_family_means(
     *,
     ensemble: EnsembleSnapshot,
     local_date: date,
@@ -300,10 +310,9 @@ def compute_phys_ai_mean_and_var(
     polarity: Polarity,
     raw_extremes_c: Sequence[float],
     nwp_weights: tuple[float, float, float],
-    family_weights: tuple[float, float, float],
     model_weights: Mapping[str, float] | None = None,
-) -> tuple[float, float, float, bool]:
-    """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
+) -> tuple[float, float | None, float | None, float, float]:
+    """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
         ensemble=ensemble,
         day_indices=day_indices,
@@ -318,11 +327,37 @@ def compute_phys_ai_mean_and_var(
         polarity=polarity,
     )
     if not shadow_extremes:
-        return mu_old3, im_var, raw_mean, False
+        return mu_old3, None, None, im_var, raw_mean
 
     w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
     mu_hr = _weighted_shadow_family_mean(shadow_extremes, HIGHRES_SHADOW_MODELS, w_map)
     mu_ai = _weighted_shadow_family_mean(shadow_extremes, AI_SHADOW_MODELS, w_map)
+    return mu_old3, mu_hr, mu_ai, im_var, raw_mean
+
+
+def compute_phys_ai_mean_and_var(
+    *,
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    day_indices: Sequence[int],
+    polarity: Polarity,
+    raw_extremes_c: Sequence[float],
+    nwp_weights: tuple[float, float, float],
+    family_weights: tuple[float, float, float],
+    model_weights: Mapping[str, float] | None = None,
+) -> tuple[float, float, float, bool]:
+    """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
+    mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
+        ensemble=ensemble,
+        local_date=local_date,
+        station_timezone=station_timezone,
+        day_indices=day_indices,
+        polarity=polarity,
+        raw_extremes_c=raw_extremes_c,
+        nwp_weights=nwp_weights,
+        model_weights=model_weights,
+    )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
 
@@ -338,6 +373,104 @@ def compute_phys_ai_mean_and_var(
         return mu_old3, im_var, raw_mean, False
     blended = sum(v * w for v, w in terms) / w_tot
     return blended, im_var, raw_mean, True
+
+
+def _ewma_family_bias(
+    valid_station_obs: Sequence[Any],
+    valid_global_obs: Sequence[Any],
+    *,
+    field_name: str,
+    event_local_date: date,
+    half_life_days: float,
+    shrinkage_days: float,
+) -> float:
+    hl = max(1.0, float(half_life_days))
+    g_errs = [
+        float(o.observed_extreme_c) - float(getattr(o, field_name))
+        for o in valid_global_obs
+        if getattr(o, field_name, None) is not None
+    ]
+    prior_b = float(np.median(g_errs)) if len(g_errs) >= 5 else 0.0
+
+    num = 0.0
+    den = 0.0
+    for o in valid_station_obs:
+        val = getattr(o, field_name, None)
+        if val is None:
+            continue
+        age = (event_local_date - o.local_date).days
+        if age <= 0:
+            continue
+        w = 0.5 ** ((age - 1) / hl)
+        num += w * (float(o.observed_extreme_c) - float(val))
+        den += w
+    if den <= _EPS:
+        return prior_b
+    shrk = max(0.5, float(shrinkage_days))
+    return (num + shrk * prior_b) / (den + shrk)
+
+
+def compute_debiased_family_var(
+    *,
+    mu_old3: float,
+    mu_hr: float | None,
+    mu_ai: float | None,
+    recent_bias_obs: Sequence[Any],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    half_life_days: float = 14.0,
+    shrinkage_days: float = 7.0,
+    strict_temporal: bool = False,
+) -> float | None:
+    """Compute leak-free variance across debiased (Old3, HighRes, AI) family means.
+
+    Returns ``None`` when fewer than 2 families are available so callers cleanly fall back
+    to the 2-parameter Old3 heteroscedastic variance without under-dispersing.
+    """
+    if mu_hr is None and mu_ai is None:
+        return None
+    s_valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="family_bias_observation",
+    )
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="global_family_bias_observation",
+    )
+
+    b_old3 = _ewma_family_bias(
+        s_valid, g_valid, field_name="old3_extreme_c",
+        event_local_date=event_local_date, half_life_days=half_life_days, shrinkage_days=shrinkage_days,
+    )
+    vals: list[float] = [float(mu_old3) + b_old3]
+    if mu_hr is not None:
+        b_hr = _ewma_family_bias(
+            s_valid, g_valid, field_name="highres_extreme_c",
+            event_local_date=event_local_date, half_life_days=half_life_days, shrinkage_days=shrinkage_days,
+        )
+        vals.append(float(mu_hr) + b_hr)
+    if mu_ai is not None:
+        b_ai = _ewma_family_bias(
+            s_valid, g_valid, field_name="ai_extreme_c",
+            event_local_date=event_local_date, half_life_days=half_life_days, shrinkage_days=shrinkage_days,
+        )
+        vals.append(float(mu_ai) + b_ai)
+
+    if len(vals) < 2:
+        return None
+    mean_v = sum(vals) / len(vals)
+    var_v = sum((v - mean_v) ** 2 for v in vals) / len(vals)
+    return max(0.0, min(16.0, float(var_v)))
 
 
 def _obs_forecast_extreme_c(
