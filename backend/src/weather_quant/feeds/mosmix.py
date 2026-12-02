@@ -131,13 +131,33 @@ def parse_mosmix_kml(
     station_tz = ZoneInfo(station.timezone)
     day_temps_c: list[float] = []
     day_errs_c: list[float] = []
+    day_tx_c: list[float] = []
+    day_tn_c: list[float] = []
     hourly_map: dict[str, float] = {}
     e_ttt = series_by_name.get("E_TTT") or []
+    tx = series_by_name.get("TX") or []
+    tn = series_by_name.get("TN") or []
 
     for idx, ts in enumerate(timestamps):
+        local_dt = ts.astimezone(station_tz)
+        if idx < len(tx) and tx[idx] is not None:
+            if (
+                (ts - timedelta(hours=6)).astimezone(station_tz).date() == target_local_date
+                and (ts - timedelta(hours=1)).astimezone(station_tz).date() == target_local_date
+            ):
+                day_tx_c.append(round(float(tx[idx]) - 273.15, 3))  # type: ignore[arg-type]
+        if idx < len(tn) and tn[idx] is not None:
+            shifted_tn = (ts - timedelta(hours=1)).astimezone(station_tz)
+            if (
+                local_dt.date() == target_local_date
+                and shifted_tn.date() == target_local_date
+                and shifted_tn.hour <= 13
+            ):
+                day_tn_c.append(round(float(tn[idx]) - 273.15, 3))  # type: ignore[arg-type]
+
         if idx >= len(ttt) or ttt[idx] is None:
             continue
-        if ts.astimezone(station_tz).date() != target_local_date:
+        if local_dt.date() != target_local_date:
             continue
         temp_c = round(float(ttt[idx]) - 273.15, 3)  # type: ignore[arg-type]
         day_temps_c.append(temp_c)
@@ -148,10 +168,23 @@ def parse_mosmix_kml(
     if not day_temps_c:
         return None
 
+    ttt_high = max(day_temps_c)
+    ttt_low = min(day_temps_c)
+    valid_tx = [v for v in day_tx_c if ttt_high - 0.5 <= v <= ttt_high + 2.5]
+    valid_tn = [v for v in day_tn_c if ttt_low - 2.5 <= v <= ttt_low + 0.5]
+    predicted_high_c = max([ttt_high, *valid_tx])
+    predicted_low_c = min([ttt_low, *valid_tn])
+
     issued = issue_time or ingested_at_utc or datetime.now(timezone.utc)
     available = issued + timedelta(minutes=MOSMIX_PUB_LATENCY_MINUTES)
     if ingested_at_utc is not None and ingested_at_utc > available:
         available = ingested_at_utc
+
+    meta: dict[str, Any] = {"n_hours": len(day_temps_c)}
+    if valid_tx:
+        meta["tx_c"] = max(valid_tx)
+    if valid_tn:
+        meta["tn_c"] = min(valid_tn)
 
     return ExternalMosForecast(
         source="dwd_mosmix",
@@ -159,11 +192,11 @@ def parse_mosmix_kml(
         local_date=target_local_date,
         issued_at_utc=issued,
         available_at_utc=available,
-        predicted_high_c=max(day_temps_c),
-        predicted_low_c=min(day_temps_c),
+        predicted_high_c=predicted_high_c,
+        predicted_low_c=predicted_low_c,
         uncertainty_c=round(sum(day_errs_c) / len(day_errs_c), 3) if day_errs_c else None,
         hourly_temps_c=hourly_map,
-        metadata={"n_hours": len(day_temps_c)},
+        metadata=meta,
     )
 
 

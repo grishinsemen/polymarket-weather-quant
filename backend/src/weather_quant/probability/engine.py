@@ -40,12 +40,16 @@ from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
+    compute_debiased_family_means_and_var,
     compute_debiased_family_var,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
     compute_external_mos_posterior,
+    compute_horizon_sigma_multiplier,
     compute_phys_ai_mean_and_var,
     compute_weighted_nwp_mean_and_var,
+    extract_ai_ensemble_daily_std_c,
+    extract_minutely_15_peak_delta_c,
     extract_phys_ai_family_means,
     has_weighted_nwp_means,
     map_student_t_cdf_to_probabilities,
@@ -399,6 +403,13 @@ class EnsembleProbabilityEngine:
         use_intraday_nowcast: bool = False,
         use_family_variance: bool = False,
         regional_family_het_var: Mapping[str, Sequence[float]] | None = None,
+        use_per_family_debias: bool = False,
+        use_horizon_sigma_scaling: bool = False,
+        horizon_sigma_ref_hours: float = 36.0,
+        horizon_sigma_floor: float = 0.70,
+        ai_ensemble_spread_weight: float = 0.0,
+        use_premarket_minutely_15: bool = False,
+        use_v4_1_censored_max: bool = False,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -421,6 +432,13 @@ class EnsembleProbabilityEngine:
         self.use_shadow_phys_ai = bool(use_shadow_phys_ai)
         self.use_intraday_nowcast = bool(use_intraday_nowcast)
         self.use_family_variance = bool(use_family_variance)
+        self.use_per_family_debias = bool(use_per_family_debias)
+        self.use_horizon_sigma_scaling = bool(use_horizon_sigma_scaling)
+        self.horizon_sigma_ref_hours = max(1.0, float(horizon_sigma_ref_hours))
+        self.horizon_sigma_floor = max(0.40, min(1.0, float(horizon_sigma_floor)))
+        self.ai_ensemble_spread_weight = max(0.0, min(0.5, float(ai_ensemble_spread_weight)))
+        self.use_premarket_minutely_15 = bool(use_premarket_minutely_15)
+        self.use_v4_1_censored_max = bool(use_v4_1_censored_max)
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -502,6 +520,13 @@ class EnsembleProbabilityEngine:
             use_intraday_nowcast=bool(cfg.get("use_intraday_nowcast", False)),
             use_family_variance=bool(cfg.get("use_family_variance", False)),
             regional_family_het_var=cfg.get("regional_family_het_var"),
+            use_per_family_debias=bool(cfg.get("use_per_family_debias", False)),
+            use_horizon_sigma_scaling=bool(cfg.get("use_horizon_sigma_scaling", False)),
+            horizon_sigma_ref_hours=float(cfg.get("horizon_sigma_ref_hours", 36.0)),
+            horizon_sigma_floor=float(cfg.get("horizon_sigma_floor", 0.70)),
+            ai_ensemble_spread_weight=float(cfg.get("ai_ensemble_spread_weight", 0.0)),
+            use_premarket_minutely_15=bool(cfg.get("use_premarket_minutely_15", False)),
+            use_v4_1_censored_max=bool(cfg.get("use_v4_1_censored_max", False)),
         )
 
     def _merge_warmstart_bias(
@@ -946,6 +971,7 @@ class EnsembleProbabilityEngine:
                 bias_c=curve_bias,
                 family_weights=fam_w,
                 model_weights=self.shadow_model_weights,
+                apply_minutely_15=not self.use_premarket_minutely_15,
             )
             nowcast_feats = extract_intraday_metar_features(
                 valid_obs=valid_obs,
@@ -974,15 +1000,44 @@ class EnsembleProbabilityEngine:
                 )
                 for obs, temp_c in zip(valid_obs, obs_temps_c)
             ]
-            cm_res = simulate_censored_extreme(
-                day_timestamps=day_timestamps,
-                prior_mean_curve_c=adj_mean,
-                prior_std_curve_c=adj_std,
-                obs_points=obs_points,
-                polarity=event.polarity,
-                seed_key=f"{event.event_id}:{latest_obs_utc.isoformat()}",
-                obs_noise_c=min(self.obs_noise_c, 0.35),
-            )
+            if self.use_v4_1_censored_max:
+                cm_obs_noise = (
+                    0.15
+                    if (event.remark_tenths_enabled and any(o.has_remark_tenths for o in valid_obs))
+                    else 0.35
+                )
+                if len(obs_points) >= 2:
+                    spacings = [
+                        (obs_points[i][0] - obs_points[i - 1][0]).total_seconds() / 60.0
+                        for i in range(1, len(obs_points))
+                        if obs_points[i][0] > obs_points[i - 1][0]
+                    ]
+                    step_min = 30 if (spacings and float(np.median(spacings)) <= 40.0) else 60
+                else:
+                    step_min = 60 if station.country.strip().upper() in {"US", "CA"} else 30
+                cm_res = simulate_censored_extreme(
+                    day_timestamps=day_timestamps,
+                    prior_mean_curve_c=adj_mean,
+                    prior_std_curve_c=adj_std,
+                    obs_points=obs_points,
+                    polarity=event.polarity,
+                    seed_key=f"{event.event_id}:{latest_obs_utc.isoformat()}",
+                    n_simulations=1000,
+                    obs_noise_c=cm_obs_noise,
+                    include_future_obs_noise=True,
+                    student_t_df=self.student_t_df,
+                    future_step_minutes=step_min,
+                )
+            else:
+                cm_res = simulate_censored_extreme(
+                    day_timestamps=day_timestamps,
+                    prior_mean_curve_c=adj_mean,
+                    prior_std_curve_c=adj_std,
+                    obs_points=obs_points,
+                    polarity=event.polarity,
+                    seed_key=f"{event.event_id}:{latest_obs_utc.isoformat()}",
+                    obs_noise_c=min(self.obs_noise_c, 0.35),
+                )
             nowcast_probs = map_extremes_c_to_probabilities(
                 cm_res.simulated_extremes_c,
                 event.buckets,
@@ -1000,6 +1055,7 @@ class EnsembleProbabilityEngine:
                     prior_mean_curve_c=adj_mean,
                     latest_obs_utc=latest_obs_utc,
                     polarity=event.polarity,
+                    soft_early_ramp=self.use_v4_1_censored_max,
                 )
                 blended_probs = blend_prior_and_nowcast_probs(
                     prior_probs=layer2.bias_probs,
@@ -1148,7 +1204,9 @@ class EnsembleProbabilityEngine:
             bias_hl = self.bias_half_life_days if self.bias_half_life_days is not None else 14.0
             scale_hl = self.scale_half_life_days if self.scale_half_life_days is not None else 21.0
             fam_var: float | None = None
-            if self.use_shadow_phys_ai and self.use_family_variance and shadow_active:
+            per_family_mu_c: float | None = None
+            per_family_bias_c: float | None = None
+            if self.use_shadow_phys_ai and shadow_active and (self.use_family_variance or self.use_per_family_debias):
                 eff_nwp_w = nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
                 mu_old3_f, mu_hr_f, mu_ai_f, _, _ = extract_phys_ai_family_means(
                     ensemble=ensemble,
@@ -1160,19 +1218,40 @@ class EnsembleProbabilityEngine:
                     nwp_weights=eff_nwp_w,
                     model_weights=self.shadow_model_weights,
                 )
-                fam_var = compute_debiased_family_var(
-                    mu_old3=mu_old3_f,
-                    mu_hr=mu_hr_f,
-                    mu_ai=mu_ai_f,
-                    recent_bias_obs=eff_recent_bias,
-                    global_bias_obs=eff_global_bias,
-                    event_local_date=event.local_date,
-                    decision_time=decision_time,
-                    window_days=self.bias_window_days,
-                    half_life_days=bias_hl,
-                    shrinkage_days=self.bias_shrinkage_days,
-                    strict_temporal=strict_temporal,
-                )
+                if self.use_per_family_debias:
+                    fam_w = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
+                    per_family_mu_c, computed_fam_var, per_family_bias_c = compute_debiased_family_means_and_var(
+                        mu_old3=mu_old3_f,
+                        mu_hr=mu_hr_f,
+                        mu_ai=mu_ai_f,
+                        family_weights=fam_w,
+                        recent_bias_obs=eff_recent_bias,
+                        global_bias_obs=eff_global_bias,
+                        event_local_date=event.local_date,
+                        decision_time=decision_time,
+                        window_days=self.bias_window_days,
+                        half_life_days=bias_hl,
+                        shrinkage_days=self.bias_shrinkage_days,
+                        strict_temporal=strict_temporal,
+                        use_robust_t_location=self.use_robust_t_bias,
+                        location_nu=self.student_t_df,
+                    )
+                    if self.use_family_variance:
+                        fam_var = computed_fam_var
+                elif self.use_family_variance:
+                    fam_var = compute_debiased_family_var(
+                        mu_old3=mu_old3_f,
+                        mu_hr=mu_hr_f,
+                        mu_ai=mu_ai_f,
+                        recent_bias_obs=eff_recent_bias,
+                        global_bias_obs=eff_global_bias,
+                        event_local_date=event.local_date,
+                        decision_time=decision_time,
+                        window_days=self.bias_window_days,
+                        half_life_days=bias_hl,
+                        shrinkage_days=self.bias_shrinkage_days,
+                        strict_temporal=strict_temporal,
+                    )
 
             if fam_var is not None:
                 c0_f, c1_f, c2_f = self.regional_family_het_var.get(
@@ -1183,19 +1262,33 @@ class EnsembleProbabilityEngine:
                 c0, c1 = self.regional_het_var.get(rp_key, (1.0, 0.2))
                 het_std_c = max(0.35, math.sqrt(max(0.05, c0 + c1 * im_var_c)))
 
-            bias_c = compute_ewma_station_bias(
-                recent_bias_obs=eff_recent_bias,
-                global_bias_obs=eff_global_bias,
-                event_local_date=event.local_date,
-                decision_time=decision_time,
-                window_days=self.bias_window_days,
-                half_life_days=bias_hl,
-                shrinkage_days=self.bias_shrinkage_days,
-                strict_temporal=strict_temporal,
-                use_robust_t_location=self.use_robust_t_bias,
-                location_nu=self.student_t_df,
-                obs_field=obs_field,
-            )
+            if per_family_mu_c is not None and per_family_bias_c is not None:
+                bias_c = per_family_bias_c
+                base_mu_c = per_family_mu_c
+            else:
+                bias_c = compute_ewma_station_bias(
+                    recent_bias_obs=eff_recent_bias,
+                    global_bias_obs=eff_global_bias,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    window_days=self.bias_window_days,
+                    half_life_days=bias_hl,
+                    shrinkage_days=self.bias_shrinkage_days,
+                    strict_temporal=strict_temporal,
+                    use_robust_t_location=self.use_robust_t_bias,
+                    location_nu=self.student_t_df,
+                    obs_field=obs_field,
+                )
+                base_mu_c = w_mean_c + bias_c
+
+            if self.use_premarket_minutely_15 and shadow_active:
+                base_mu_c += extract_minutely_15_peak_delta_c(
+                    ensemble,
+                    event.local_date,
+                    station.timezone,
+                    event.polarity,
+                )
+
             sigma_mult = compute_ewma_t_mle_scale(
                 recent_bias_obs=eff_recent_bias,
                 global_bias_obs=eff_global_bias,
@@ -1209,16 +1302,51 @@ class EnsembleProbabilityEngine:
                 strict_temporal=strict_temporal,
                 obs_field=obs_field,
             )
-            sigma_prior_c = max(0.35, het_std_c * sigma_mult)
+            horizon_mult = 1.0
+            if self.use_horizon_sigma_scaling and day_trajectories and day_indices:
+                n_h = len(day_indices)
+                mean_curve = [
+                    sum(traj[h] for traj in day_trajectories) / len(day_trajectories)
+                    for h in range(n_h)
+                ]
+                ext_pos = (
+                    int(np.argmax(mean_curve))
+                    if event.polarity == Polarity.HIGHEST
+                    else int(np.argmin(mean_curve))
+                )
+                raw_peak_ts = ensemble.hourly_timestamps_utc[day_indices[ext_pos]]
+                peak_utc = (
+                    raw_peak_ts if raw_peak_ts.tzinfo else raw_peak_ts.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                hours_to_peak = max(0.0, (peak_utc - decision_time).total_seconds() / 3600.0)
+                horizon_mult = compute_horizon_sigma_multiplier(
+                    hours_to_peak,
+                    ref_hours=self.horizon_sigma_ref_hours,
+                    floor_mult=self.horizon_sigma_floor,
+                )
+            sigma_prior_c = max(0.35, het_std_c * sigma_mult * horizon_mult)
+            if self.ai_ensemble_spread_weight > 0.0:
+                ai_std = extract_ai_ensemble_daily_std_c(
+                    ensemble,
+                    event.local_date,
+                    event.polarity,
+                )
+                if ai_std is not None:
+                    ai_cal_var = 0.16 + (1.10 * ai_std) ** 2
+                    w_ai_var = self.ai_ensemble_spread_weight
+                    sigma_prior_c = max(
+                        0.35,
+                        math.sqrt((1.0 - w_ai_var) * (sigma_prior_c ** 2) + w_ai_var * ai_cal_var),
+                    )
             anchor_shift_c, sigma_scale = compute_external_mos_posterior(
                 ensemble=ensemble,
                 polarity=event.polarity,
-                emos_mean_c=w_mean_c + bias_c,
+                emos_mean_c=base_mu_c,
                 emos_std_c=sigma_prior_c,
                 mos_anchor_weight=self.mos_anchor_weight,
                 sigma_shrink_strength=self.mos_sigma_shrink_strength,
             )
-            mu_c = w_mean_c + bias_c + anchor_shift_c
+            mu_c = base_mu_c + anchor_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale)
 
             bounds_c = [

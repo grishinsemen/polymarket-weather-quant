@@ -141,6 +141,7 @@ def build_intraday_prior_curve(
     family_weights: tuple[float, float, float] | None = None,
     model_weights: Mapping[str, float] | None = None,
     max_shadow_age_hours: float = _MAX_SHADOW_AGE_HOURS,
+    apply_minutely_15: bool = True,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -224,7 +225,7 @@ def build_intraday_prior_curve(
                 ]
 
         # Incorporate sub-hourly HRRR minutely_15 peak/trough delta against hourly peak so 15m spikes aren't clipped.
-        if isinstance(hr_dict, dict):
+        if apply_minutely_15 and isinstance(hr_dict, dict):
             m15_key = "minutely_15_daily_max_c" if polarity == Polarity.HIGHEST else "minutely_15_daily_min_c"
             m15_deltas: list[float] = []
             for m_name, payload in hr_dict.items():
@@ -488,6 +489,7 @@ def compute_kalman_nowcast_weight(
     prior_mean_curve_c: Sequence[float],
     latest_obs_utc: datetime,
     polarity: Polarity,
+    soft_early_ramp: bool = False,
 ) -> float:
     """Compute smooth inverse-variance Kalman transition weight in [0, 1] from Premarket Prior to Nowcast."""
     if lock_probability >= 0.99 or obs_count <= 0:
@@ -511,6 +513,11 @@ def compute_kalman_nowcast_weight(
     obs_ramp = min(1.0, obs_count / 4.0)
     # Morning (~1 obs far before peak): w ~ 0.05..0.15 (Prior keeps 85-95%); peak/post-peak: w -> 0.78..1.00
     structural_ramp = obs_ramp * (0.12 + 0.78 * (diurnal_progress ** 1.5))
+    if soft_early_ramp and hours_left > 6.0 and lock_probability < 0.85:
+        eff_resolved = resolved_var_share * diurnal_progress
+        early_cap = 0.15 if hours_left >= 10.0 else (0.15 + 0.30 * (10.0 - hours_left) / 4.0)
+        raw_w = max(eff_resolved, structural_ramp, float(lock_probability))
+        return max(0.05, min(early_cap, raw_w))
     return max(0.05, min(1.0, max(resolved_var_share, structural_ramp, float(lock_probability))))
 
 

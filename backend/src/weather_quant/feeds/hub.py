@@ -83,6 +83,11 @@ class ExternalMosFeedHub:
                 prefix="lamp",
                 coro=self._iem.fetch_lamp_lav(station, local_date),
             )
+            await self._collect_source(
+                anchors,
+                prefix="nbp",
+                coro=self._noaa.fetch_nbm_nbp(station, local_date),
+            )
         else:
             await self._collect_source(
                 anchors,
@@ -117,6 +122,16 @@ class ExternalMosFeedHub:
             added = True
         if res.uncertainty_c is not None:
             anchors[f"{prefix}_uncertainty_c"] = round(float(res.uncertainty_c), 3)
+        for pol_tag, meta_key in (("high", "nbp_high_quantiles_c"), ("low", "nbp_low_quantiles_c")):
+            q_map = (res.metadata or {}).get(meta_key)
+            if isinstance(q_map, dict):
+                for q_name, q_val in q_map.items():
+                    if q_val is not None:
+                        try:
+                            anchors[f"{prefix}_{pol_tag}_{q_name}_c"] = round(float(q_val), 3)
+                            added = True
+                        except (TypeError, ValueError):
+                            continue
         return added
 
     async def enrich_ensemble(

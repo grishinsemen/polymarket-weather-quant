@@ -68,7 +68,8 @@ def select_shadow_models_for_station(
         if country in {"GB", "UK"} or icao in _UK_ICAOS:
             hr_models: tuple[str, ...] = (
                 "ukmo_uk_deterministic_2km",
-                reg_ens,
+                "icon_d2",
+                "icon_eu",
                 "meteofrance_arome_france",
                 "meteofrance_arpege_europe",
                 "knmi_harmonie_arome_europe",

@@ -9,6 +9,7 @@ the exact point-mass peak-lock probability ``P_lock(t) = P(T_max = M_t | F_t)``.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Sequence
@@ -91,12 +92,16 @@ def simulate_censored_extreme(
     obs_noise_c: float = DEFAULT_OBS_NOISE_C,
     synoptic_share: float = DEFAULT_SYNOPTIC_SHARE,
     min_prior_std_c: float = DEFAULT_MIN_PRIOR_STD_C,
+    include_future_obs_noise: bool = False,
+    student_t_df: float | None = None,
+    future_step_minutes: int = 60,
+    future_obs_noise_scale: float = 0.5,
 ) -> CensoredMaxResult:
     """Simulate conditional daily extreme T_max = max(M_t, R_t) (or min for LOWEST).
 
-    Uses exact multivariate Gaussian Kalman conditioning across all intraday
-    Routine METAR observations ``obs_points`` and Cholesky sampling over the
-    remaining timestamps of the local day.
+    Uses exact multivariate Kalman conditioning across all intraday Routine METAR
+    observations ``obs_points`` and Cholesky sampling (Gaussian or variance-matched
+    Multivariate Student-t) over the remaining timestamps of the local day.
     """
     if not obs_points:
         raise ValueError("obs_points must be non-empty for D0 Censored-Max conditioning.")
@@ -109,27 +114,44 @@ def simulate_censored_extreme(
     latest_obs_utc = sorted_obs[-1][0]
 
     day_utc = [_ensure_utc(ts) for ts in day_timestamps]
-    future_indices = [idx for idx, ts in enumerate(day_utc) if ts > latest_obs_utc]
-    if not future_indices:
-        return CensoredMaxResult(
-            simulated_extremes_c=[realized_extreme_c] * n_simulations,
-            realized_extreme_c=realized_extreme_c,
-            lock_probability=1.0,
-            conditional_future_mean_c=[],
-        )
-
     origin = day_utc[0]
     grid_hours = np.asarray([(ts - origin).total_seconds() / 3600.0 for ts in day_utc], dtype=np.float64)
     grid_means = np.asarray(prior_mean_curve_c, dtype=np.float64)
     grid_stds = np.maximum(np.asarray(prior_std_curve_c, dtype=np.float64), min_prior_std_c)
 
     obs_hours = np.asarray([(ts - origin).total_seconds() / 3600.0 for ts, _ in sorted_obs], dtype=np.float64)
-    future_hours = grid_hours[future_indices]
+    latest_obs_h = float(obs_hours[-1])
+
+    if future_step_minutes < 60:
+        step_h = max(5, int(future_step_minutes)) / 60.0
+        first_step_idx = math.floor(latest_obs_h / step_h + 1e-9) + 1
+        first_h = first_step_idx * step_h
+        max_h = float(grid_hours[-1]) + max(0.0, 1.0 - step_h)
+        if first_h > max_h + 1e-9:
+            return CensoredMaxResult(
+                simulated_extremes_c=[realized_extreme_c] * n_simulations,
+                realized_extreme_c=realized_extreme_c,
+                lock_probability=1.0,
+                conditional_future_mean_c=[],
+            )
+        future_hours = np.arange(first_h, max_h + 1e-9, step_h, dtype=np.float64)
+        mu_r = _interp_curve(grid_hours, grid_means, future_hours)
+        std_r = _interp_curve(grid_hours, grid_stds, future_hours)
+    else:
+        future_indices = [idx for idx, ts in enumerate(day_utc) if ts > latest_obs_utc]
+        if not future_indices:
+            return CensoredMaxResult(
+                simulated_extremes_c=[realized_extreme_c] * n_simulations,
+                realized_extreme_c=realized_extreme_c,
+                lock_probability=1.0,
+                conditional_future_mean_c=[],
+            )
+        future_hours = grid_hours[future_indices]
+        mu_r = grid_means[future_indices]
+        std_r = grid_stds[future_indices]
 
     mu_o = _interp_curve(grid_hours, grid_means, obs_hours)
     std_o = _interp_curve(grid_hours, grid_stds, obs_hours)
-    mu_r = grid_means[future_indices]
-    std_r = grid_stds[future_indices]
 
     all_hours = np.concatenate([obs_hours, future_hours])
     all_stds = np.concatenate([std_o, std_r])
@@ -141,7 +163,6 @@ def simulate_censored_extreme(
     )
 
     n_o = len(obs_hours)
-    # Observation noise applies strictly to the observed METAR block sigma_oo, NOT future latent hours sigma_rr
     sigma_oo = cov[:n_o, :n_o] + (obs_noise_c ** 2 + 1e-6) * np.eye(n_o, dtype=np.float64)
     sigma_ro = cov[n_o:, :n_o]
     sigma_rr = cov[n_o:, n_o:]
@@ -153,8 +174,16 @@ def simulate_censored_extreme(
 
     chol = _safe_cholesky(sigma_r_given_o)
     rng = np.random.default_rng(_deterministic_seed(seed_key))
-    draws = rng.standard_normal(size=(n_simulations, len(future_indices)))
+    draws = rng.standard_normal(size=(n_simulations, len(future_hours)))
+    if student_t_df is not None and student_t_df > 2.0:
+        df_val = float(student_t_df)
+        chi2 = rng.chisquare(df=df_val, size=(n_simulations, 1))
+        draws = draws * np.sqrt((df_val - 2.0) / np.maximum(chi2, 1e-6))
     future_paths = mu_r_given_o[None, :] + draws @ chol.T
+    if include_future_obs_noise and future_obs_noise_scale > 0.0 and obs_noise_c > 0.0:
+        # Apply un-inflated Gaussian quantization/sensor noise on top of latent Student-t paths.
+        future_noise = float(obs_noise_c) * float(future_obs_noise_scale)
+        future_paths = future_paths + rng.normal(0.0, future_noise, size=future_paths.shape)
 
     if polarity == Polarity.HIGHEST:
         future_ext = np.max(future_paths, axis=1)

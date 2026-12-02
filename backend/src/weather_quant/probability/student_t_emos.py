@@ -375,6 +375,20 @@ def compute_phys_ai_mean_and_var(
     return blended, im_var, raw_mean, True
 
 
+def _get_family_obs_value(
+    obs: Any,
+    field_name: str,
+    fallback_fields: tuple[str, ...] = (),
+) -> float | None:
+    val = getattr(obs, field_name, None)
+    if val is None:
+        for fb in fallback_fields:
+            val = getattr(obs, fb, None)
+            if val is not None:
+                break
+    return float(val) if val is not None else None
+
+
 def _ewma_family_bias(
     valid_station_obs: Sequence[Any],
     valid_global_obs: Sequence[Any],
@@ -383,31 +397,47 @@ def _ewma_family_bias(
     event_local_date: date,
     half_life_days: float,
     shrinkage_days: float,
+    use_robust_t_location: bool = False,
+    location_nu: float = 6.0,
+    use_n_eff: bool = False,
+    fallback_fields: tuple[str, ...] = (),
 ) -> float:
     hl = max(1.0, float(half_life_days))
-    g_errs = [
-        float(o.observed_extreme_c) - float(getattr(o, field_name))
-        for o in valid_global_obs
-        if getattr(o, field_name, None) is not None
-    ]
-    prior_b = float(np.median(g_errs)) if len(g_errs) >= 5 else 0.0
+    g_errs: list[float] = []
+    for o in valid_global_obs:
+        val = _get_family_obs_value(o, field_name, fallback_fields)
+        if val is not None:
+            g_errs.append(float(o.observed_extreme_c) - val)
+    if len(g_errs) >= 5:
+        med_g = float(np.median(g_errs))
+        prior_b = ((len(g_errs) / (len(g_errs) + 10.0)) * med_g) if use_n_eff else med_g
+    else:
+        prior_b = 0.0
 
-    num = 0.0
-    den = 0.0
+    weights: list[float] = []
+    errs: list[float] = []
     for o in valid_station_obs:
-        val = getattr(o, field_name, None)
+        val = _get_family_obs_value(o, field_name, fallback_fields)
         if val is None:
             continue
         age = (event_local_date - o.local_date).days
         if age <= 0:
             continue
-        w = 0.5 ** ((age - 1) / hl)
-        num += w * (float(o.observed_extreme_c) - float(val))
-        den += w
-    if den <= _EPS:
+        weights.append(0.5 ** ((age - 1) / hl))
+        errs.append(float(o.observed_extreme_c) - val)
+
+    if not errs:
+        return prior_b
+    w_sum = sum(weights)
+    if w_sum <= _EPS:
         return prior_b
     shrk = max(0.5, float(shrinkage_days))
-    return (num + shrk * prior_b) / (den + shrk)
+    if use_robust_t_location:
+        raw_b = solve_weighted_t_mle_location(errs, weights, nu=location_nu)
+    else:
+        raw_b = sum(w * e for w, e in zip(weights, errs)) / w_sum
+    eff = (w_sum * w_sum) / max(sum(w * w for w in weights), _EPS) if use_n_eff else w_sum
+    return (eff * raw_b + shrk * prior_b) / (eff + shrk)
 
 
 def compute_debiased_family_var(
@@ -475,6 +505,247 @@ def compute_debiased_family_var(
     return max(0.0, min(16.0, float(var_v)))
 
 
+def compute_debiased_family_means_and_var(
+    *,
+    mu_old3: float,
+    mu_hr: float | None,
+    mu_ai: float | None,
+    family_weights: tuple[float, float, float],
+    recent_bias_obs: Sequence[Any],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    half_life_days: float = 10.0,
+    shrinkage_days: float = 6.0,
+    strict_temporal: bool = False,
+    use_robust_t_location: bool = True,
+    location_nu: float = 6.0,
+) -> tuple[float, float | None, float]:
+    """Debias Old3, HighRes, and AI families separately before blending; return ``(debiased_mean_c, fam_var, effective_bias_c)``."""
+    s_valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="family_bias_observation",
+        dedupe_by_date=True,
+    )
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="global_family_bias_observation",
+        dedupe_by_date=False,
+    )
+
+    b_old3 = _ewma_family_bias(
+        s_valid,
+        g_valid,
+        field_name="old3_extreme_c",
+        event_local_date=event_local_date,
+        half_life_days=half_life_days,
+        shrinkage_days=shrinkage_days,
+        use_robust_t_location=use_robust_t_location,
+        location_nu=location_nu,
+        use_n_eff=True,
+        fallback_fields=("raw_forecast_extreme_c", "forecast_extreme_c"),
+    )
+    d_old3 = float(mu_old3) + b_old3
+    w_old3, w_hr, w_ai = family_weights
+    raw_terms: list[tuple[float, float]] = [(float(mu_old3), max(0.0, float(w_old3)))]
+    deb_terms: list[tuple[float, float]] = [(d_old3, max(0.0, float(w_old3)))]
+    fam_vals: list[float] = [d_old3]
+
+    if mu_hr is not None:
+        b_hr = _ewma_family_bias(
+            s_valid,
+            g_valid,
+            field_name="highres_extreme_c",
+            event_local_date=event_local_date,
+            half_life_days=half_life_days,
+            shrinkage_days=shrinkage_days,
+            use_robust_t_location=use_robust_t_location,
+            location_nu=location_nu,
+            use_n_eff=True,
+        )
+        d_hr = float(mu_hr) + b_hr
+        raw_terms.append((float(mu_hr), max(0.0, float(w_hr))))
+        deb_terms.append((d_hr, max(0.0, float(w_hr))))
+        fam_vals.append(d_hr)
+
+    if mu_ai is not None:
+        b_ai = _ewma_family_bias(
+            s_valid,
+            g_valid,
+            field_name="ai_extreme_c",
+            event_local_date=event_local_date,
+            half_life_days=half_life_days,
+            shrinkage_days=shrinkage_days,
+            use_robust_t_location=use_robust_t_location,
+            location_nu=location_nu,
+            use_n_eff=True,
+        )
+        d_ai = float(mu_ai) + b_ai
+        raw_terms.append((float(mu_ai), max(0.0, float(w_ai))))
+        deb_terms.append((d_ai, max(0.0, float(w_ai))))
+        fam_vals.append(d_ai)
+
+    w_tot = sum(w for _, w in deb_terms)
+    if w_tot <= _EPS:
+        debiased_mean = d_old3
+        raw_blended = float(mu_old3)
+    else:
+        debiased_mean = sum(v * w for v, w in deb_terms) / w_tot
+        raw_blended = sum(v * w for v, w in raw_terms) / w_tot
+
+    if len(fam_vals) < 2:
+        fam_var: float | None = None
+    else:
+        mean_v = sum(fam_vals) / len(fam_vals)
+        var_v = sum((v - mean_v) ** 2 for v in fam_vals) / len(fam_vals)
+        fam_var = max(0.0, min(16.0, float(var_v)))
+    return debiased_mean, fam_var, (debiased_mean - raw_blended)
+
+
+def compute_horizon_sigma_multiplier(
+    hours_to_peak: float,
+    *,
+    ref_hours: float = 36.0,
+    floor_mult: float = 0.70,
+    cap_mult: float = 1.15,
+    exponent: float = 0.85,
+) -> float:
+    """Contract pre-market sigma smoothly as lead time to daily peak shrinks."""
+    ratio = max(0.0, min(1.8, float(hours_to_peak) / max(1.0, float(ref_hours))))
+    f2 = max(0.25, min(1.0, float(floor_mult))) ** 2
+    return max(
+        float(floor_mult),
+        min(float(cap_mult), math.sqrt(f2 + (1.0 - f2) * (ratio ** float(exponent)))),
+    )
+
+
+def extract_ai_ensemble_daily_std_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    polarity: Polarity,
+) -> float | None:
+    """Return member-count weighted RMS daily extreme spread across AI ensemble models."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    shadow = meta.get("shadow_models")
+    if not isinstance(shadow, dict):
+        return None
+    ens_dict = shadow.get("ensembles")
+    if not isinstance(ens_dict, dict):
+        return None
+
+    day_iso = local_date.isoformat()
+    std_key = "daily_max_std_c" if polarity == Polarity.HIGHEST else "daily_min_std_c"
+    p10_key = "daily_max_p10_c" if polarity == Polarity.HIGHEST else "daily_min_p10_c"
+    p90_key = "daily_max_p90_c" if polarity == Polarity.HIGHEST else "daily_min_p90_c"
+
+    weighted_var_sum = 0.0
+    weight_sum = 0.0
+    for payload in ens_dict.values():
+        if not isinstance(payload, dict):
+            continue
+        std_val: float | None = None
+        raw_map = payload.get(std_key)
+        if isinstance(raw_map, dict) and raw_map.get(day_iso) is not None:
+            try:
+                cand = float(raw_map[day_iso])
+                if math.isfinite(cand) and cand > 0.0:
+                    std_val = cand
+            except (TypeError, ValueError):
+                std_val = None
+        if std_val is None:
+            p10_map = payload.get(p10_key)
+            p90_map = payload.get(p90_key)
+            if isinstance(p10_map, dict) and isinstance(p90_map, dict):
+                raw_10 = p10_map.get(day_iso)
+                raw_90 = p90_map.get(day_iso)
+                if raw_10 is not None and raw_90 is not None:
+                    try:
+                        cand = (float(raw_90) - float(raw_10)) / 2.563
+                        if math.isfinite(cand) and cand > 0.0:
+                            std_val = cand
+                    except (TypeError, ValueError):
+                        std_val = None
+        if std_val is None:
+            continue
+        try:
+            m_cnt = max(1.0, float(payload.get("member_count") or 1.0))
+        except (TypeError, ValueError):
+            m_cnt = 1.0
+        weighted_var_sum += m_cnt * (std_val * std_val)
+        weight_sum += m_cnt
+
+    if weight_sum <= _EPS:
+        return None
+    rms_std = math.sqrt(weighted_var_sum / weight_sum)
+    return max(0.10, min(5.0, rms_std))
+
+
+def extract_minutely_15_peak_delta_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    polarity: Polarity,
+    *,
+    min_hours: int = 12,
+) -> float:
+    """Compute bounded average sub-hourly minutely_15 peak/trough delta against hourly curves."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    shadow = meta.get("shadow_models")
+    if not isinstance(shadow, dict):
+        return 0.0
+    hr_dict = shadow.get("highres")
+    if not isinstance(hr_dict, dict):
+        return 0.0
+    try:
+        station_tz: timezone | ZoneInfo = ZoneInfo(station_timezone)
+    except Exception:
+        station_tz = timezone.utc
+
+    hourly_extremes = _extract_series_extremes(
+        shadow.get("highres_timestamps_utc"),
+        hr_dict,
+        "hourly_c",
+        local_date=local_date,
+        station_tz=station_tz,
+        polarity=polarity,
+        min_hours=min_hours,
+    )
+    if not hourly_extremes:
+        return 0.0
+
+    day_iso = local_date.isoformat()
+    m15_key = "minutely_15_daily_max_c" if polarity == Polarity.HIGHEST else "minutely_15_daily_min_c"
+    deltas: list[float] = []
+    for m_name, hourly_ext in hourly_extremes.items():
+        payload = hr_dict.get(m_name)
+        if not isinstance(payload, dict):
+            continue
+        m15_map = payload.get(m15_key)
+        if not isinstance(m15_map, dict) or m15_map.get(day_iso) is None:
+            continue
+        try:
+            m15_val = float(m15_map[day_iso])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(m15_val):
+            continue
+        delta = m15_val - hourly_ext
+        if polarity == Polarity.HIGHEST:
+            deltas.append(max(0.0, min(0.8, delta)))
+        else:
+            deltas.append(min(0.0, max(-0.8, delta)))
+    return (sum(deltas) / len(deltas)) if deltas else 0.0
+
+
 def _obs_forecast_extreme_c(
     obs: Any,
     obs_field: Literal["forecast_extreme_c", "raw_forecast_extreme_c"] = "forecast_extreme_c",
@@ -495,29 +766,27 @@ def solve_weighted_t_mle_location(
     """Solve weighted 1D Student-t(nu) MLE location via IRLS so storm outliers don't pull station bias."""
     if not errors:
         return 0.0
-    w_sum = sum(weights)
+    x = np.asarray(errors, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    w_sum = float(np.sum(w))
     if w_sum <= _EPS:
         return 0.0
-    mu = sum(w * x for w, x in zip(weights, errors)) / w_sum
-    s2 = max(0.09, sum(w * (x - mu) ** 2 for w, x in zip(weights, errors)) / w_sum)
+    mu = float(np.sum(w * x) / w_sum)
+    diff = x - mu
+    s2 = max(0.09, float(np.sum(w * (diff * diff)) / w_sum))
     for _ in range(n_iters):
-        wu_sum = 0.0
-        wu_x_sum = 0.0
-        for x, w in zip(errors, weights):
-            diff = x - mu
-            u = (nu + 1.0) / (nu + (diff * diff) / s2)
-            wu = w * u
-            wu_sum += wu
-            wu_x_sum += wu * x
+        diff = x - mu
+        diff2 = diff * diff
+        u = (nu + 1.0) / (nu + diff2 / s2)
+        wu = w * u
+        wu_sum = float(np.sum(wu))
         if wu_sum <= _EPS:
             break
-        mu = wu_x_sum / wu_sum
-        s2_num = 0.0
-        for x, w in zip(errors, weights):
-            diff = x - mu
-            u = (nu + 1.0) / (nu + (diff * diff) / s2)
-            s2_num += w * u * diff * diff
-        s2 = max(0.09, s2_num / w_sum)
+        mu = float(np.sum(wu * x) / wu_sum)
+        diff = x - mu
+        diff2 = diff * diff
+        u = (nu + 1.0) / (nu + diff2 / s2)
+        s2 = max(0.09, float(np.sum(w * u * diff2) / w_sum))
     return mu
 
 
@@ -625,18 +894,18 @@ def solve_weighted_t_mle_sigma_mult(
     """Solve 1D weighted Student-t(nu) MLE for variance-matched sigma multiplier via IRLS."""
     if not z_vals:
         return 1.0
-    w_sum = sum(weights)
+    z = np.asarray(z_vals, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    w_sum = float(np.sum(w))
     if w_sum <= _EPS:
         return 1.0
     var_to_scale = math.sqrt((nu - 2.0) / nu) if nu > 2.0 else 1.0
     s_t = var_to_scale
+    z2 = z * z
     for _ in range(n_iters):
         s2 = max(0.04, s_t * s_t)
-        num = 0.0
-        for z, w in zip(z_vals, weights):
-            u = (nu + 1.0) / (nu + (z * z) / s2)
-            num += w * u * z * z
-        s_t = math.sqrt(max(0.04, num / w_sum))
+        u = (nu + 1.0) / (nu + z2 / s2)
+        s_t = math.sqrt(max(0.04, float(np.sum(w * u * z2) / w_sum)))
     return s_t / max(var_to_scale, _EPS)
 
 
@@ -796,32 +1065,35 @@ def compute_external_mos_posterior(
         return 0.0, 1.0
     meta = ensemble.metadata
     suffix = "high_c" if polarity == Polarity.HIGHEST else "low_c"
-    prefixes = ("mosmix", "nbm", "nws_point")
+    nbm_candidates = ("nbp", "nbm")
+    prefix_groups: tuple[tuple[str, ...], ...] = (("mosmix",), nbm_candidates, ("nws_point",))
 
     entries: list[tuple[float, float | None]] = []
-    for pref in prefixes:
-        raw_v = meta.get(f"{pref}_{suffix}")
-        if raw_v is None and polarity == Polarity.HIGHEST:
-            raw_v = meta.get(f"{pref}_extreme_c")
-        if raw_v is None:
-            continue
-        try:
-            val = float(raw_v)
-            if not math.isfinite(val):
+    for group in prefix_groups:
+        for pref in group:
+            raw_v = meta.get(f"{pref}_{suffix}")
+            if raw_v is None and polarity == Polarity.HIGHEST:
+                raw_v = meta.get(f"{pref}_extreme_c")
+            if raw_v is None:
                 continue
-        except (TypeError, ValueError):
-            continue
-
-        unc_val: float | None = None
-        raw_unc = meta.get(f"{pref}_uncertainty_c")
-        if raw_unc is not None:
             try:
-                u = float(raw_unc)
-                if math.isfinite(u) and u > 0.1:
-                    unc_val = u
+                val = float(raw_v)
+                if not math.isfinite(val):
+                    continue
             except (TypeError, ValueError):
-                unc_val = None
-        entries.append((val, unc_val))
+                continue
+
+            unc_val: float | None = None
+            raw_unc = meta.get(f"{pref}_uncertainty_c")
+            if raw_unc is not None:
+                try:
+                    u = float(raw_unc)
+                    if math.isfinite(u) and u > 0.1:
+                        unc_val = u
+                except (TypeError, ValueError):
+                    unc_val = None
+            entries.append((val, unc_val))
+            break
 
     if not entries:
         return 0.0, 1.0
