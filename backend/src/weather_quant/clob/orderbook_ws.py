@@ -453,7 +453,11 @@ class ClobOrderBookStream:
             text = raw.strip()
             if not text or text.upper() in {"PONG", "PING"}:
                 return []
-            payload: Any = json.loads(text)
+            try:
+                payload: Any = json.loads(text)
+            except json.JSONDecodeError as exc:
+                logger.debug("Ignoring malformed CLOB WS JSON payload: %s", exc)
+                return []
         else:
             payload = raw
 

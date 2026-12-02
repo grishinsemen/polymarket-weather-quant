@@ -283,6 +283,8 @@ def parse_shadow_highres_payload(
     payload: dict[str, Any] | list[dict[str, Any]],
     requested_models: Sequence[str],
     station_timezone: str,
+    *,
+    min_m15_points_per_day: int = 1,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Extract hourly deterministic curves and optional minutely_15 daily extremes."""
     blocks = payload if isinstance(payload, list) else [payload]
@@ -348,12 +350,45 @@ def parse_shadow_highres_payload(
                     if raw_v is None:
                         continue
                     by_day.setdefault(day_iso, []).append(float(raw_v))
-                if by_day:
+                filtered_days = {d: vs for d, vs in sorted(by_day.items()) if len(vs) >= min_m15_points_per_day}
+                if filtered_days:
                     entry = highres.setdefault(model_name, {})
-                    entry["minutely_15_daily_max_c"] = {d: round(max(vs), 3) for d, vs in sorted(by_day.items())}
-                    entry["minutely_15_daily_min_c"] = {d: round(min(vs), 3) for d, vs in sorted(by_day.items())}
+                    entry["minutely_15_daily_max_c"] = {d: round(max(vs), 3) for d, vs in filtered_days.items()}
+                    entry["minutely_15_daily_min_c"] = {d: round(min(vs), 3) for d, vs in filtered_days.items()}
 
     return ref_times_iso, highres
+
+
+def _extract_shadow_cloud_cover(
+    payload: dict[str, Any] | list[dict[str, Any]],
+    ref_times_iso: Sequence[str],
+) -> list[float | None]:
+    """Average hourly cloud_cover (%) across models aligned to *ref_times_iso*."""
+    if not ref_times_iso:
+        return []
+    blocks = payload if isinstance(payload, list) else [payload]
+    ref_dt = [_parse_iso_utc(ts) for ts in ref_times_iso]
+    sums = [0.0] * len(ref_dt)
+    counts = [0] * len(ref_dt)
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        hourly = block.get("hourly")
+        if not isinstance(hourly, dict) or not hourly.get("time"):
+            continue
+        parsed_times = [_parse_iso_utc(str(t)) for t in hourly["time"]]
+        time_idx = {ts: idx for idx, ts in enumerate(parsed_times)}
+        for key, vals in hourly.items():
+            if not isinstance(key, str) or not key.startswith("cloud_cover") or not isinstance(vals, list):
+                continue
+            for out_idx, rts in enumerate(ref_dt):
+                pos = time_idx.get(rts)
+                if pos is not None and pos < len(vals) and vals[pos] is not None:
+                    sums[out_idx] += float(vals[pos])
+                    counts[out_idx] += 1
+    if not any(counts):
+        return []
+    return [round(sums[i] / counts[i], 1) if counts[i] > 0 else None for i in range(len(ref_dt))]
 
 
 class ShadowModelFeedHub:
@@ -400,6 +435,7 @@ class ShadowModelFeedHub:
         self._cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
         self._ens_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
         self._hr_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
+        self._hr_cloud_cache: dict[str, list[float | None]] = {}
         self._ens_cooldown_until: datetime | None = None
         self._ens_consecutive_429s: int = 0
         self._hr_cooldown_until: datetime | None = None
@@ -517,7 +553,7 @@ class ShadowModelFeedHub:
             "longitude": station.lon,
             "elevation": station.elevation_m,
             "hourly": "temperature_2m",
-            "past_days": 0,
+            "past_days": 1,
             "forecast_days": 3,
             "timezone": "UTC",
         }
@@ -549,7 +585,11 @@ class ShadowModelFeedHub:
             # 2. Single batched call for AI deterministic + regional high-res (+ minutely_15 for US)
             if want_hr:
                 try:
-                    hr_params: dict[str, Any] = {**base_params, "models": ",".join(hr_models)}
+                    hr_params: dict[str, Any] = {
+                        **base_params,
+                        "hourly": "temperature_2m,cloud_cover",
+                        "models": ",".join(hr_models),
+                    }
                     if fetch_m15:
                         hr_params["minutely_15"] = "temperature_2m"
                     raw = await self._fetch_endpoint_json(
@@ -560,11 +600,17 @@ class ShadowModelFeedHub:
                     )
                     if raw is not None:
                         parsed_ht, parsed_h = parse_shadow_highres_payload(
-                            raw, hr_models, station.timezone
+                            raw,
+                            hr_models,
+                            station.timezone,
+                            min_m15_points_per_day=48,
                         )
                         if parsed_h:
                             hr_times, hr_agg = parsed_ht, parsed_h
                             self._hr_cache[icao] = (now_utc, hr_times, hr_agg)
+                            cloud_series = _extract_shadow_cloud_cover(raw, hr_times)
+                            if cloud_series:
+                                self._hr_cloud_cache[icao] = cloud_series
                             fetched_any = True
                 except Exception as exc:
                     logger.debug("Shadow highres fetch failed for %s: %s", icao, exc)
@@ -584,6 +630,9 @@ class ShadowModelFeedHub:
             "highres_timestamps_utc": hr_times,
             "highres": hr_agg,
         }
+        cached_cloud = self._hr_cloud_cache.get(icao)
+        if cached_cloud:
+            payload["cloud_cover"] = cached_cloud
         self._cache[icao] = (now_utc, dict(payload))
         return payload
 
@@ -598,4 +647,7 @@ class ShadowModelFeedHub:
             return ensemble
         merged_meta = dict(ensemble.metadata or {})
         merged_meta["shadow_models"] = payload
+        cloud_vals = payload.get("cloud_cover")
+        if isinstance(cloud_vals, list) and cloud_vals and "cloud_cover" not in merged_meta:
+            merged_meta["cloud_cover"] = [v for v in cloud_vals if v is not None]
         return ensemble.model_copy(update={"metadata": merged_meta})

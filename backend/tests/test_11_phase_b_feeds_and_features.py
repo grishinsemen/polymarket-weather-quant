@@ -106,8 +106,9 @@ def test_parse_nws_point_forecast_periods() -> None:
         "properties": {
             "updateTime": "2026-11-25T15:00:00+00:00",
             "periods": [
+                {"startTime": "2026-11-25T18:00:00-05:00", "isDaytime": False, "temperature": 68, "temperatureUnit": "F"},
                 {"startTime": "2026-11-26T07:00:00-05:00", "isDaytime": True, "temperature": 82, "temperatureUnit": "F"},
-                {"startTime": "2026-11-26T18:00:00-05:00", "isDaytime": False, "temperature": 68, "temperatureUnit": "F"},
+                {"startTime": "2026-11-26T18:00:00-05:00", "isDaytime": False, "temperature": 55, "temperatureUnit": "F"},
             ],
         }
     }

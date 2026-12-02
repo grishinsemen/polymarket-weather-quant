@@ -2357,17 +2357,31 @@ class StrategyEngine:
     ) -> None:
         m = self.manifest
         resting = [
-            o for o in await self.store.list_resting_orders(event.event_id)
-            if o.bucket_id == cand.bucket_id and o.side == "BUY"
+            o
+            for o in await self.store.list_resting_orders(event.event_id)
+            if o.bucket_id == cand.bucket_id
+            and o.side == "BUY"
+            and o.model_version == cand.model_version
+            and o.strategy_version == m.strategy_version
         ]
         if resting:
             await self._skip(result, event, cand.bucket_id, [R_RESTING], cand.model_version)
             return
 
-        per_bucket, total = await self.store.commitments()
+        per_bucket, total = await self.store.commitments(
+            model_version=cand.model_version,
+            strategy_version=m.strategy_version,
+        )
         bucket_committed = per_bucket.get((event.event_id, cand.bucket_id), 0.0)
         city_committed = sum(v for (eid, _), v in per_bucket.items() if eid == event.event_id)
-        cash = m.reference_bankroll + await self.store.realized_pnl() - total
+        cash = (
+            m.reference_bankroll
+            + await self.store.realized_pnl(
+                model_version=cand.model_version,
+                strategy_version=m.strategy_version,
+            )
+            - total
+        )
         reserve = m.intraday_cash_reserve_ratio * m.reference_bankroll
 
         f_star = max(0.0, (cand.fair - cand.limit) / (1.0 - cand.limit))

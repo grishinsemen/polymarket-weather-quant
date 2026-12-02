@@ -438,6 +438,7 @@ def compute_debiased_family_var(
         window_days=window_days,
         strict_temporal=strict_temporal,
         label="family_bias_observation",
+        dedupe_by_date=True,
     )
     g_valid = _filter_valid_bias_obs(
         global_bias_obs,
@@ -446,6 +447,7 @@ def compute_debiased_family_var(
         window_days=window_days,
         strict_temporal=strict_temporal,
         label="global_family_bias_observation",
+        dedupe_by_date=False,
     )
 
     b_old3 = _ewma_family_bias(
@@ -526,6 +528,8 @@ def _filter_valid_bias_obs(
     window_days: int,
     strict_temporal: bool,
     label: str,
+    *,
+    dedupe_by_date: bool = True,
 ) -> list[Any]:
     valid: list[Any] = []
     seen_dates: set[date] = set()
@@ -542,9 +546,10 @@ def _filter_valid_bias_obs(
                 if strict_temporal:
                     raise
                 continue
-        if obs.local_date in seen_dates:
-            continue
-        seen_dates.add(obs.local_date)
+        if dedupe_by_date:
+            if obs.local_date in seen_dates:
+                continue
+            seen_dates.add(obs.local_date)
         valid.append(obs)
     return valid
 

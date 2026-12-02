@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, pstdev
@@ -20,6 +21,48 @@ DEFAULT_ENSEMBLE_MODELS: tuple[str, ...] = (
     "icon_seamless",
 )
 DEFAULT_ENSEMBLE_HOURLY_VARS: tuple[str, ...] = ("temperature_2m",)
+_ENSEMBLE_MODEL_ALIASES: dict[str, str] = {
+    "ncep_gefs_seamless": "gfs_seamless",
+    "ecmwf_ifs025_ensemble": "ecmwf_ifs025",
+    "icon_seamless_eps": "icon_seamless",
+}
+_ENSEMBLE_SUFFIX_STRIP: tuple[str, ...] = ("_ensemble", "_eps")
+_MEMBER_PREFIX_RE = re.compile(r"^member\d+_?")
+
+
+def _norm_ensemble_model(name: str) -> str:
+    cleaned = name.strip().lower()
+    if cleaned in _ENSEMBLE_MODEL_ALIASES:
+        return _ENSEMBLE_MODEL_ALIASES[cleaned]
+    for suffix in _ENSEMBLE_SUFFIX_STRIP:
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    return _ENSEMBLE_MODEL_ALIASES.get(cleaned, cleaned)
+
+
+def _resolve_ensemble_model_name(
+    key: str,
+    block_model: str | None,
+    requested_models: Sequence[str],
+    block_idx: int,
+) -> str:
+    norm_requested = [(_norm_ensemble_model(m), m) for m in requested_models]
+    if block_model:
+        nb = _norm_ensemble_model(block_model)
+        for nm, orig in norm_requested:
+            if nb == nm:
+                return orig
+        return nb
+
+    raw_suffix = key[len("temperature_2m") :].lstrip("_")
+    raw_suffix = _MEMBER_PREFIX_RE.sub("", raw_suffix)
+    ns = _norm_ensemble_model(raw_suffix)
+    if ns:
+        for nm, orig in norm_requested:
+            if ns == nm or ns.endswith(f"_{nm}"):
+                return orig
+    return f"model_{block_idx}"
 
 
 class EnsembleFetcherPort(Protocol):
@@ -64,7 +107,8 @@ def _extract_hourly_trajectories(
         if not isinstance(block, dict):
             continue
         model_name = block.get("model")
-        block_model = str(model_name) if isinstance(model_name, str) and model_name else None
+        raw_block_model = str(model_name) if isinstance(model_name, str) and model_name else None
+        block_model = _norm_ensemble_model(raw_block_model) if raw_block_model else None
         if block_model and block_model not in discovered_models:
             discovered_models.append(block_model)
 
@@ -98,15 +142,13 @@ def _extract_hourly_trajectories(
                 continue
             if not key.startswith("temperature_2m"):
                 continue
-            resolved_model = block_model
-            if resolved_model is None:
-                for m_candidate in requested_models:
-                    if key.endswith(f"_{m_candidate}"):
-                        resolved_model = m_candidate
-                        break
-            if resolved_model is None:
-                resolved_model = f"model_{block_idx}"
-            elif resolved_model not in discovered_models:
+            resolved_model = _resolve_ensemble_model_name(
+                key,
+                raw_block_model,
+                requested_models,
+                block_idx,
+            )
+            if resolved_model not in discovered_models and not resolved_model.startswith("model_"):
                 discovered_models.append(resolved_model)
 
             aligned: list[float] = []

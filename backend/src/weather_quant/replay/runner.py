@@ -836,7 +836,7 @@ async def _execute_replay_isolated(
                                 for obs in obs_list
                             ]
                         else:
-                            cache_key = (icao_ev, event.local_date, tick_local_day)
+                            cache_key = (icao_ev, event.polarity.value, event.local_date, tick_local_day)
                             if cache_key not in rolling_bias_cache:
                                 rolling_bias_cache[cache_key] = build_daily_bias_observations_from_history(
                                     station=event.station,
@@ -852,6 +852,9 @@ async def _execute_replay_isolated(
                                     use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
                                     regional_family_weights=base_prob_engine.regional_family_weights,
                                     shadow_model_weights=base_prob_engine.shadow_model_weights,
+                                    use_family_variance=base_prob_engine.use_family_variance,
+                                    regional_het_var=base_prob_engine.regional_het_var,
+                                    regional_family_het_var=base_prob_engine.regional_family_het_var,
                                 )
                             bias_obs = rolling_bias_cache[cache_key]
                             # Hierarchical cross-station pool strictly prior to tick_time
@@ -863,7 +866,7 @@ async def _execute_replay_isolated(
                                 except Exception:
                                     o_tz = timezone.utc
                                 o_day = tick_time.astimezone(o_tz).date()
-                                ok = (other_icao, event.local_date, o_day)
+                                ok = (other_icao, event.polarity.value, event.local_date, o_day)
                                 if ok not in rolling_bias_cache:
                                     rolling_bias_cache[ok] = build_daily_bias_observations_from_history(
                                         station=other_station,
@@ -879,6 +882,9 @@ async def _execute_replay_isolated(
                                         use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
                                         regional_family_weights=base_prob_engine.regional_family_weights,
                                         shadow_model_weights=base_prob_engine.shadow_model_weights,
+                                        use_family_variance=base_prob_engine.use_family_variance,
+                                        regional_het_var=base_prob_engine.regional_het_var,
+                                        regional_family_het_var=base_prob_engine.regional_family_het_var,
                                     )
                                 for b_item in rolling_bias_cache[ok]:
                                     gk = (other_icao, b_item.local_date)

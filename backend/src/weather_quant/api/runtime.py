@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from weather_quant.archive.parquet_store import ParquetArchiveStore
 from weather_quant.clob.orderbook_ws import ClobOrderBookStream
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
-from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, OrderBookSnapshot, WeatherEvent
+from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, OrderBookSnapshot, Polarity, WeatherEvent
 from weather_quant.feeds.hub import ExternalMosFeedHub, apply_date_mos_anchors
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
@@ -85,6 +85,7 @@ class AutonomousRuntime:
         self._ensemble_warmed_from_archive: bool = False
         self._hist_ensembles_cache: list[EnsembleSnapshot] = []
         self._hist_ensembles_loaded_at: datetime | None = None
+        self._global_bias_by_polarity_cache: dict[Polarity, list[DailyBiasObservation]] = {}
         self._ensemble_cooldown_until: datetime | None = None
         self._ensemble_consecutive_429s: int = 0
         self._archived_ensemble_keys: set[tuple[str, str]] = set()
@@ -337,7 +338,7 @@ class AutonomousRuntime:
             if age < self._station_refresh_interval(icao) and _ensemble_covers_event_date(
                 cached, event
             ):
-                had_shadow = isinstance((cached.metadata or {}).get("shadow_models"), dict)
+                prev_shadow_ts = ((cached.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 event_snap = (
                     cached
                     if cached.event_id == event.event_id
@@ -351,15 +352,13 @@ class AutonomousRuntime:
                         primary_date=event.local_date,
                     )
                     self._ensemble_cache[icao] = event_snap
-                if shadow_hub is not None and not had_shadow:
+                if shadow_hub is not None:
                     event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
                     self._ensemble_cache[icao] = event_snap
-                newly_attached_shadow = (
-                    not had_shadow
-                    and isinstance((event_snap.metadata or {}).get("shadow_models"), dict)
-                )
+                new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
+                shadow_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
                 arch_key = (icao, ensure_utc(event_snap.fetched_at_utc).isoformat())
-                if arch_key not in self._archived_ensemble_keys or newly_attached_shadow:
+                if arch_key not in self._archived_ensemble_keys or shadow_updated:
                     self._archived_ensemble_keys.add(arch_key)
                     await archive.awrite_ensemble_snapshots([event_snap])
                 return apply_date_mos_anchors(event_snap, event.local_date)
@@ -374,14 +373,24 @@ class AutonomousRuntime:
                 if cached is not None and cached.event_id != event.event_id
                 else cached
             )
-            if fallback is not None and mos_hub is not None:
-                fallback = await mos_hub.enrich_ensemble_for_dates(
-                    fallback,
-                    event.station,
-                    target_dates,
-                    primary_date=event.local_date,
-                )
-                self._ensemble_cache[icao] = fallback
+            if fallback is not None:
+                prev_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
+                if mos_hub is not None:
+                    fallback = await mos_hub.enrich_ensemble_for_dates(
+                        fallback,
+                        event.station,
+                        target_dates,
+                        primary_date=event.local_date,
+                    )
+                    self._ensemble_cache[icao] = fallback
+                if shadow_hub is not None:
+                    fallback = await shadow_hub.enrich_ensemble(fallback, event.station)
+                    self._ensemble_cache[icao] = fallback
+                new_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
+                if new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts:
+                    arch_key = (icao, ensure_utc(fallback.fetched_at_utc).isoformat())
+                    self._archived_ensemble_keys.add(arch_key)
+                    await archive.awrite_ensemble_snapshots([fallback])
             return apply_date_mos_anchors(fallback, event.local_date) if fallback is not None else None
 
         try:
@@ -572,11 +581,14 @@ class AutonomousRuntime:
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
 
-            # Build per-event station bias and cross-station hierarchical global bias pool
+            # Build per-event station bias and cross-station hierarchical global bias pool by polarity
             event_metars_cache: dict[str, list[MetarObservation]] = {}
             station_bias_by_event: dict[str, list[DailyBiasObservation]] = {}
-            global_bias_pool: list[DailyBiasObservation] = []
-            seen_global_keys: set[tuple[str, str]] = set()
+            global_bias_by_polarity: dict[Polarity, list[DailyBiasObservation]] = {
+                Polarity.HIGHEST: [],
+                Polarity.LOWEST: [],
+            }
+            seen_global_keys: set[tuple[str, str, str]] = set()
             for event in events:
                 if settlement_close_utc(event) <= now_utc:
                     continue
@@ -597,13 +609,17 @@ class AutonomousRuntime:
                     use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
                     regional_family_weights=prob_engine.regional_family_weights,
                     shadow_model_weights=prob_engine.shadow_model_weights,
+                    use_family_variance=prob_engine.use_family_variance,
+                    regional_het_var=prob_engine.regional_het_var,
+                    regional_family_het_var=prob_engine.regional_family_het_var,
                 )
                 station_bias_by_event[event.event_id] = s_bias
                 for b_obs in s_bias:
-                    gk = (icao, b_obs.local_date.isoformat())
+                    gk = (icao, event.polarity.value, b_obs.local_date.isoformat())
                     if gk not in seen_global_keys:
                         seen_global_keys.add(gk)
-                        global_bias_pool.append(b_obs)
+                        global_bias_by_polarity.setdefault(event.polarity, []).append(b_obs)
+            self._global_bias_by_polarity_cache = global_bias_by_polarity
 
             active_dates_by_icao: dict[str, list[Any]] = {}
             for ev in events:
@@ -658,7 +674,7 @@ class AutonomousRuntime:
                             intraday_metars=intraday_metars,
                             clock=clock,
                             model_version=active_mv,
-                            global_bias_obs=global_bias_pool,
+                            global_bias_obs=global_bias_by_polarity.get(event.polarity, ()),
                         )
                 except (ValueError, ZoneInfoNotFoundError) as exc:
                     logger.warning(
@@ -963,6 +979,8 @@ class AutonomousRuntime:
             )
             prob_engine = self._get_probability_engine(active_model_rec)
             mos_hub = self._get_mos_feed_hub()
+            shadow_hub = self._get_shadow_feed_hub()
+            shadow_hub.begin_cycle()
             fetcher = self._get_ensemble_fetcher()
             hist_ensembles = self._hist_ensembles_cache
             if not hist_ensembles:
@@ -996,6 +1014,7 @@ class AutonomousRuntime:
                         archive,
                         now_utc,
                         mos_hub=mos_hub,
+                        shadow_hub=shadow_hub,
                         allow_network_fetch=False,
                     )
                     if ensemble is not None:
@@ -1013,6 +1032,9 @@ class AutonomousRuntime:
                             use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
                             regional_family_weights=prob_engine.regional_family_weights,
                             shadow_model_weights=prob_engine.shadow_model_weights,
+                            use_family_variance=prob_engine.use_family_variance,
+                            regional_het_var=prob_engine.regional_het_var,
+                            regional_family_het_var=prob_engine.regional_family_het_var,
                         )
                         try:
                             if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):
@@ -1033,6 +1055,7 @@ class AutonomousRuntime:
                                     intraday_metars=intraday_metars,
                                     clock=clock,
                                     model_version=active_mv,
+                                    global_bias_obs=self._global_bias_by_polarity_cache.get(event.polarity, ()),
                                 )
                             await save_event_probability_snapshot(db, prob_snap)
                         except (ValueError, ZoneInfoNotFoundError):

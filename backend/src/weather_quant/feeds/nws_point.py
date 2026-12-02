@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -55,10 +55,25 @@ def parse_nws_forecast_periods(
         if not isinstance(start_raw, str) or temp_val is None:
             continue
         start_local = _parse_iso_utc(start_raw).astimezone(station_tz)
-        if start_local.date() != target_local_date:
+        is_daytime = bool(period.get("isDaytime", True))
+        if is_daytime:
+            period_date = start_local.date()
+        else:
+            # NWS "Tonight" period starts at ~18:00 local on day D, while overnight low settles morning D+1.
+            end_raw = period.get("endTime")
+            if isinstance(end_raw, str) and end_raw.strip():
+                end_local = _parse_iso_utc(end_raw).astimezone(station_tz)
+                period_date = (
+                    end_local.date()
+                    if start_local.hour >= 15 and end_local.date() > start_local.date()
+                    else ((start_local + timedelta(days=1)).date() if start_local.hour >= 15 else start_local.date())
+                )
+            else:
+                period_date = (start_local + timedelta(days=1)).date() if start_local.hour >= 15 else start_local.date()
+        if period_date != target_local_date:
             continue
         temp_c = _to_c(float(temp_val), str(period.get("temperatureUnit") or "F"))
-        if bool(period.get("isDaytime", True)):
+        if is_daytime:
             day_highs_c.append(temp_c)
         else:
             day_lows_c.append(temp_c)
