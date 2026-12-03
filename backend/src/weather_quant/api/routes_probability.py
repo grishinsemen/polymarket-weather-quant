@@ -157,6 +157,7 @@ async def recompute_probabilities(
                 use_shadow_phys_ai=engine.use_shadow_phys_ai,
                 regional_family_weights=engine.regional_family_weights,
                 shadow_model_weights=engine.shadow_model_weights,
+                select_freshest_premarket=engine.use_freshest_premarket_bias,
             )
         else:
             bias_obs = []

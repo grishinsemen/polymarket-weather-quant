@@ -158,6 +158,34 @@ class AutonomousRuntime:
             self.app.state.mos_feed_hub = hub
         return hub
 
+    @staticmethod
+    def _build_station_bias_obs(
+        prob_engine: EnsembleProbabilityEngine,
+        event: WeatherEvent,
+        hist_ensembles: Sequence[EnsembleSnapshot],
+        metars: Sequence[MetarObservation],
+        now_utc: datetime,
+    ) -> list[DailyBiasObservation]:
+        return build_daily_bias_observations_from_history(
+            station=event.station,
+            polarity=event.polarity,
+            remark_tenths_enabled=event.remark_tenths_enabled,
+            ensembles=hist_ensembles,
+            metars=metars,
+            before_local_date=event.local_date,
+            window_days=prob_engine.bias_window_days,
+            decision_time_utc=now_utc,
+            use_regional_nwp_weights=prob_engine.use_regional_nwp_weights,
+            regional_nwp_weights=prob_engine.regional_nwp_weights,
+            use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
+            regional_family_weights=prob_engine.regional_family_weights,
+            shadow_model_weights=prob_engine.shadow_model_weights,
+            use_family_variance=prob_engine.use_family_variance,
+            regional_het_var=prob_engine.regional_het_var,
+            regional_family_het_var=prob_engine.regional_family_het_var,
+            select_freshest_premarket=prob_engine.use_freshest_premarket_bias,
+        )
+
     def _get_shadow_feed_hub(self) -> ShadowModelFeedHub:
         hub = getattr(self.app.state, "shadow_feed_hub", None)
         if not isinstance(hub, ShadowModelFeedHub):
@@ -571,7 +599,7 @@ class AutonomousRuntime:
                     self._hist_ensembles_cache = await archive.aread_latest_ensemble_snapshots(
                         start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
                         dedupe_by="station_day",
-                        keep="earliest",
+                        keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
                     )
                     self._hist_ensembles_loaded_at = now_utc
                 except Exception:
@@ -595,23 +623,12 @@ class AutonomousRuntime:
                 icao = event.station.icao.upper()
                 if icao not in event_metars_cache:
                     event_metars_cache[icao] = await list_station_routine_metars(db, icao)
-                s_bias = build_daily_bias_observations_from_history(
-                    station=event.station,
-                    polarity=event.polarity,
-                    remark_tenths_enabled=event.remark_tenths_enabled,
-                    ensembles=hist_ensembles,
-                    metars=event_metars_cache[icao],
-                    before_local_date=event.local_date,
-                    window_days=prob_engine.bias_window_days,
-                    decision_time_utc=now_utc,
-                    use_regional_nwp_weights=prob_engine.use_regional_nwp_weights,
-                    regional_nwp_weights=prob_engine.regional_nwp_weights,
-                    use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
-                    regional_family_weights=prob_engine.regional_family_weights,
-                    shadow_model_weights=prob_engine.shadow_model_weights,
-                    use_family_variance=prob_engine.use_family_variance,
-                    regional_het_var=prob_engine.regional_het_var,
-                    regional_family_het_var=prob_engine.regional_family_het_var,
+                s_bias = self._build_station_bias_obs(
+                    prob_engine,
+                    event,
+                    hist_ensembles,
+                    event_metars_cache[icao],
+                    now_utc,
                 )
                 station_bias_by_event[event.event_id] = s_bias
                 for b_obs in s_bias:
@@ -1018,23 +1035,12 @@ class AutonomousRuntime:
                         allow_network_fetch=False,
                     )
                     if ensemble is not None:
-                        s_bias = build_daily_bias_observations_from_history(
-                            station=event.station,
-                            polarity=event.polarity,
-                            remark_tenths_enabled=event.remark_tenths_enabled,
-                            ensembles=hist_ensembles,
-                            metars=intraday_metars,
-                            before_local_date=event.local_date,
-                            window_days=prob_engine.bias_window_days,
-                            decision_time_utc=now_utc,
-                            use_regional_nwp_weights=prob_engine.use_regional_nwp_weights,
-                            regional_nwp_weights=prob_engine.regional_nwp_weights,
-                            use_shadow_phys_ai=prob_engine.use_shadow_phys_ai,
-                            regional_family_weights=prob_engine.regional_family_weights,
-                            shadow_model_weights=prob_engine.shadow_model_weights,
-                            use_family_variance=prob_engine.use_family_variance,
-                            regional_het_var=prob_engine.regional_het_var,
-                            regional_family_het_var=prob_engine.regional_family_het_var,
+                        s_bias = self._build_station_bias_obs(
+                            prob_engine,
+                            event,
+                            hist_ensembles,
+                            intraday_metars,
+                            now_utc,
                         )
                         try:
                             if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):

@@ -205,6 +205,7 @@ def _eval_model_on_captures(
                 use_family_variance=engine.use_family_variance,
                 regional_het_var=engine.regional_het_var,
                 regional_family_het_var=engine.regional_family_het_var,
+                select_freshest_premarket=engine.use_freshest_premarket_bias,
             )
         bias_obs = rolling_bias_cache[cache_key]
 
@@ -239,6 +240,7 @@ def _eval_model_on_captures(
                     use_family_variance=engine.use_family_variance,
                     regional_het_var=engine.regional_het_var,
                     regional_family_het_var=engine.regional_family_het_var,
+                    select_freshest_premarket=engine.use_freshest_premarket_bias,
                 )
             for b_item in rolling_bias_cache[ok]:
                 gk = (other_icao, b_item.local_date)

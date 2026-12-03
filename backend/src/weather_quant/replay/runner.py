@@ -855,6 +855,7 @@ async def _execute_replay_isolated(
                                     use_family_variance=base_prob_engine.use_family_variance,
                                     regional_het_var=base_prob_engine.regional_het_var,
                                     regional_family_het_var=base_prob_engine.regional_family_het_var,
+                                    select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
                                 )
                             bias_obs = rolling_bias_cache[cache_key]
                             # Hierarchical cross-station pool strictly prior to tick_time
@@ -885,6 +886,7 @@ async def _execute_replay_isolated(
                                         use_family_variance=base_prob_engine.use_family_variance,
                                         regional_het_var=base_prob_engine.regional_het_var,
                                         regional_family_het_var=base_prob_engine.regional_family_het_var,
+                                        select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
                                     )
                                 for b_item in rolling_bias_cache[ok]:
                                     gk = (other_icao, b_item.local_date)
@@ -1373,11 +1375,12 @@ def load_replay_archive_inputs(
         )
         prior_start = resolved_start - timedelta(days=max(1, bias_days) + 2)
         prior_end = resolved_start - timedelta(microseconds=1)
+        use_freshest_premarket = bool((model_rec.config_json or {}).get("use_freshest_premarket_bias", False))
         prior_ens = archive_store.read_latest_ensemble_snapshots(
             start_utc=prior_start,
             end_utc=prior_end,
             dedupe_by="station_day",
-            keep="earliest",
+            keep="latest" if use_freshest_premarket else "earliest",
         )
         prior_met = archive_store.read_metar_observations(
             start_utc=prior_start,

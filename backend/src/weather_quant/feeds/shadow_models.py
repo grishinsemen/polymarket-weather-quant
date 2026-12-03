@@ -650,5 +650,12 @@ class ShadowModelFeedHub:
         merged_meta["shadow_models"] = payload
         cloud_vals = payload.get("cloud_cover")
         if isinstance(cloud_vals, list) and cloud_vals and "cloud_cover" not in merged_meta:
-            merged_meta["cloud_cover"] = [v for v in cloud_vals if v is not None]
+            hr_ts = payload.get("highres_timestamps_utc")
+            if isinstance(hr_ts, list) and len(hr_ts) == len(cloud_vals):
+                paired = [(ts, v) for ts, v in zip(hr_ts, cloud_vals) if v is not None]
+                merged_meta["cloud_cover"] = [v for _, v in paired]
+                if "cloud_cover_timestamps_utc" not in merged_meta:
+                    merged_meta["cloud_cover_timestamps_utc"] = [ts for ts, _ in paired]
+            else:
+                merged_meta["cloud_cover"] = [v for v in cloud_vals if v is not None]
         return ensemble.model_copy(update={"metadata": merged_meta})

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
@@ -40,7 +40,7 @@ from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
-    compute_debiased_family_means_and_var,
+    compute_debiased_family_details,
     compute_debiased_family_var,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
@@ -86,6 +86,10 @@ class PremarketLayer2State:
     bias_probs: list[float]
     bias_trajectories: list[list[float]]
     bias_extremes_c: list[float]
+    old3_bias_c: float | None = None
+    hr_bias_c: float | None = None
+    ai_bias_c: float | None = None
+    post_blend_shift_c: float = 0.0
 
     def pit(self, actual_extreme_c: float) -> float:
         """Compute Probability Integral Transform P(Y <= actual_extreme_c) under the Layer 2 distribution."""
@@ -410,6 +414,9 @@ class EnsembleProbabilityEngine:
         ai_ensemble_spread_weight: float = 0.0,
         use_premarket_minutely_15: bool = False,
         use_v4_1_censored_max: bool = False,
+        use_unbiased_intraday_prior: bool = False,
+        use_freshest_premarket_bias: bool = False,
+        align_cloud_cover_to_day: bool = False,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -439,6 +446,9 @@ class EnsembleProbabilityEngine:
         self.ai_ensemble_spread_weight = max(0.0, min(0.5, float(ai_ensemble_spread_weight)))
         self.use_premarket_minutely_15 = bool(use_premarket_minutely_15)
         self.use_v4_1_censored_max = bool(use_v4_1_censored_max)
+        self.use_unbiased_intraday_prior = bool(use_unbiased_intraday_prior)
+        self.use_freshest_premarket_bias = bool(use_freshest_premarket_bias)
+        self.align_cloud_cover_to_day = bool(align_cloud_cover_to_day)
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -527,6 +537,9 @@ class EnsembleProbabilityEngine:
             ai_ensemble_spread_weight=float(cfg.get("ai_ensemble_spread_weight", 0.0)),
             use_premarket_minutely_15=bool(cfg.get("use_premarket_minutely_15", False)),
             use_v4_1_censored_max=bool(cfg.get("use_v4_1_censored_max", False)),
+            use_unbiased_intraday_prior=bool(cfg.get("use_unbiased_intraday_prior", False)),
+            use_freshest_premarket_bias=bool(cfg.get("use_freshest_premarket_bias", False)),
+            align_cloud_cover_to_day=bool(cfg.get("align_cloud_cover_to_day", False)),
         )
 
     def _merge_warmstart_bias(
@@ -959,7 +972,21 @@ class EnsembleProbabilityEngine:
         if self.use_intraday_nowcast and day_timestamps and bias_trajectories and ensemble is not None:
             rp_key = region_polarity_key(station, event.polarity)
             fam_w = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
-            curve_bias = (layer2.mu_c - layer2.raw_mean_c) if layer2 is not None else 0.0
+            if self.use_unbiased_intraday_prior and layer2 is not None:
+                eff_old3_bias = (
+                    layer2.old3_bias_c if layer2.old3_bias_c is not None else layer2.bias_c
+                )
+                curve_bias = eff_old3_bias
+                hr_curve_bias = layer2.hr_bias_c if layer2.hr_bias_c is not None else layer2.bias_c
+                ai_curve_bias = layer2.ai_bias_c if layer2.ai_bias_c is not None else layer2.bias_c
+                old3_anchor_remove_c = (layer2.mu_c - layer2.raw_mean_c) - eff_old3_bias
+                post_blend_shift_c = layer2.post_blend_shift_c
+            else:
+                curve_bias = (layer2.mu_c - layer2.raw_mean_c) if layer2 is not None else 0.0
+                hr_curve_bias = None
+                ai_curve_bias = None
+                old3_anchor_remove_c = 0.0
+                post_blend_shift_c = 0.0
             prior_curve = build_intraday_prior_curve(
                 station=station,
                 polarity=event.polarity,
@@ -972,6 +999,10 @@ class EnsembleProbabilityEngine:
                 family_weights=fam_w,
                 model_weights=self.shadow_model_weights,
                 apply_minutely_15=not self.use_premarket_minutely_15,
+                hr_bias_c=hr_curve_bias,
+                ai_bias_c=ai_curve_bias,
+                old3_anchor_remove_c=old3_anchor_remove_c,
+                post_blend_shift_c=post_blend_shift_c,
             )
             nowcast_feats = extract_intraday_metar_features(
                 valid_obs=valid_obs,
@@ -981,6 +1012,7 @@ class EnsembleProbabilityEngine:
                 station_tz=station_tz,
                 polarity=event.polarity,
                 ensemble=ensemble,
+                align_cloud_cover_to_day=self.align_cloud_cover_to_day,
             )
             adj_mean, adj_std = adjust_future_prior_curves(
                 day_timestamps=day_timestamps,
@@ -1206,6 +1238,9 @@ class EnsembleProbabilityEngine:
             fam_var: float | None = None
             per_family_mu_c: float | None = None
             per_family_bias_c: float | None = None
+            old3_bias_c: float | None = None
+            hr_bias_c: float | None = None
+            ai_bias_c: float | None = None
             if self.use_shadow_phys_ai and shadow_active and (self.use_family_variance or self.use_per_family_debias):
                 eff_nwp_w = nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
                 mu_old3_f, mu_hr_f, mu_ai_f, _, _ = extract_phys_ai_family_means(
@@ -1220,7 +1255,14 @@ class EnsembleProbabilityEngine:
                 )
                 if self.use_per_family_debias:
                     fam_w = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
-                    per_family_mu_c, computed_fam_var, per_family_bias_c = compute_debiased_family_means_and_var(
+                    (
+                        per_family_mu_c,
+                        computed_fam_var,
+                        per_family_bias_c,
+                        old3_bias_c,
+                        hr_bias_c,
+                        ai_bias_c,
+                    ) = compute_debiased_family_details(
                         mu_old3=mu_old3_f,
                         mu_hr=mu_hr_f,
                         mu_ai=mu_ai_f,
@@ -1281,13 +1323,15 @@ class EnsembleProbabilityEngine:
                 )
                 base_mu_c = w_mean_c + bias_c
 
+            premarket_m15_delta_c = 0.0
             if self.use_premarket_minutely_15 and shadow_active:
-                base_mu_c += extract_minutely_15_peak_delta_c(
+                premarket_m15_delta_c = extract_minutely_15_peak_delta_c(
                     ensemble,
                     event.local_date,
                     station.timezone,
                     event.polarity,
                 )
+                base_mu_c += premarket_m15_delta_c
 
             sigma_mult = compute_ewma_t_mle_scale(
                 recent_bias_obs=eff_recent_bias,
@@ -1390,6 +1434,10 @@ class EnsembleProbabilityEngine:
                 bias_probs=bias_probs,
                 bias_trajectories=bias_trajectories,
                 bias_extremes_c=bias_extremes_c,
+                old3_bias_c=old3_bias_c,
+                hr_bias_c=hr_bias_c,
+                ai_bias_c=ai_bias_c,
+                post_blend_shift_c=premarket_m15_delta_c + anchor_shift_c,
             )
 
         bias_c, scale = self._compute_station_bias(
@@ -1824,6 +1872,7 @@ def build_daily_bias_observations_from_history(
     use_family_variance: bool = False,
     regional_het_var: Mapping[str, Sequence[float]] | None = None,
     regional_family_het_var: Mapping[str, Sequence[float]] | None = None,
+    select_freshest_premarket: bool = False,
 ) -> list[DailyBiasObservation]:
     """Build leak-free historical DailyBiasObservation pairs strictly prior to *before_local_date*.
 
@@ -1867,7 +1916,7 @@ def build_daily_bias_observations_from_history(
     if not metars_by_day:
         return []
 
-    # Use the earliest archived ensemble snapshot covering each past day (strict pre-day forecast)
+    # Pick either the freshest strict pre-day snapshot (<= local 02:00) or legacy earliest snapshot
     ens_by_day: dict[date, EnsembleSnapshot] = {}
     sorted_ens = sorted(
         (e for e in ensembles if e.station_icao.strip().upper() == target_icao),
@@ -1877,18 +1926,45 @@ def build_daily_bias_observations_from_history(
             else e.ingested_at_utc.replace(tzinfo=timezone.utc)
         ),
     )
-    for snap in sorted_ens:
-        if not snap.hourly_timestamps_utc or not snap.member_temps_c:
-            continue
-        covered_days = {
-            (
-                ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-            ).astimezone(tz).date()
-            for ts in snap.hourly_timestamps_utc
+    if select_freshest_premarket:
+        day_cutoffs = {
+            d: datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz).astimezone(timezone.utc) + timedelta(hours=2)
+            for d in metars_by_day
         }
-        for d in covered_days:
-            if d in metars_by_day and d not in ens_by_day:
-                ens_by_day[d] = snap
+        remaining = set(metars_by_day)
+        for snap in reversed(sorted_ens):
+            if not remaining:
+                break
+            if not snap.hourly_timestamps_utc or not snap.member_temps_c:
+                continue
+            s_ingested = (
+                snap.ingested_at_utc
+                if snap.ingested_at_utc.tzinfo
+                else snap.ingested_at_utc.replace(tzinfo=timezone.utc)
+            ).astimezone(timezone.utc)
+            if decision_utc is not None and s_ingested >= decision_utc:
+                continue
+            covered_days = {
+                (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
+                for ts in snap.hourly_timestamps_utc
+            }
+            for d in covered_days:
+                if d in remaining and s_ingested <= day_cutoffs[d]:
+                    ens_by_day[d] = snap
+                    remaining.remove(d)
+    else:
+        for snap in sorted_ens:
+            if not snap.hourly_timestamps_utc or not snap.member_temps_c:
+                continue
+            covered_days = {
+                (
+                    ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+                ).astimezone(tz).date()
+                for ts in snap.hourly_timestamps_utc
+            }
+            for d in covered_days:
+                if d in metars_by_day and d not in ens_by_day:
+                    ens_by_day[d] = snap
 
     out: list[DailyBiasObservation] = []
     for d in sorted(ens_by_day):

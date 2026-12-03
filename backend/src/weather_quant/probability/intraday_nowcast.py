@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -142,6 +142,10 @@ def build_intraday_prior_curve(
     model_weights: Mapping[str, float] | None = None,
     max_shadow_age_hours: float = _MAX_SHADOW_AGE_HOURS,
     apply_minutely_15: bool = True,
+    hr_bias_c: float | None = None,
+    ai_bias_c: float | None = None,
+    old3_anchor_remove_c: float = 0.0,
+    post_blend_shift_c: float = 0.0,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -171,6 +175,8 @@ def build_intraday_prior_curve(
                 shadow_fresh = False
 
     if isinstance(shadow, dict) and shadow_fresh:
+        eff_hr_bias = hr_bias_c if hr_bias_c is not None else bias_c
+        eff_ai_bias = ai_bias_c if ai_bias_c is not None else bias_c
         curves_by_model: dict[str, list[float]] = {}
         hr_dict = shadow.get("highres")
         hr_ts = shadow.get("highres_timestamps_utc")
@@ -184,8 +190,8 @@ def build_intraday_prior_curve(
                     series_vals=payload.get("hourly_c"),
                 )
                 if aligned is not None:
-                    # Shift shadow curve by station EMOS bias so hourly prior aligns with debiased Level-2 expectation.
-                    curves_by_model[str(m_name)] = [v + bias_c for v in aligned]
+                    # Shift shadow curve by station/family EMOS bias without double-counting family delta.
+                    curves_by_model[str(m_name)] = [v + eff_hr_bias for v in aligned]
                     used_models.append(str(m_name))
 
         ens_dict = shadow.get("ensembles")
@@ -204,7 +210,7 @@ def build_intraday_prior_curve(
                     series_vals=payload.get("hourly_mean_c"),
                 )
                 if aligned is not None:
-                    curves_by_model[target_name] = [v + bias_c for v in aligned]
+                    curves_by_model[target_name] = [v + eff_ai_bias for v in aligned]
                     used_models.append(target_name)
 
         w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
@@ -212,7 +218,12 @@ def build_intraday_prior_curve(
         ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
         if hr_curve is not None or ai_curve is not None:
             w_old3, w_hr, w_ai = family_weights or (0.50, 0.25, 0.25)
-            fam_terms: list[tuple[list[float], float]] = [(old3_mean, max(0.0, float(w_old3)))]
+            old3_base = (
+                [v - old3_anchor_remove_c for v in old3_mean]
+                if abs(old3_anchor_remove_c) > _EPS
+                else old3_mean
+            )
+            fam_terms: list[tuple[list[float], float]] = [(old3_base, max(0.0, float(w_old3)))]
             if hr_curve is not None:
                 fam_terms.append((hr_curve, max(0.0, float(w_hr))))
             if ai_curve is not None:
@@ -220,7 +231,7 @@ def build_intraday_prior_curve(
             w_sum = sum(w for _, w in fam_terms)
             if w_sum > _EPS:
                 mean_curve = [
-                    sum(c[h] * w for c, w in fam_terms) / w_sum
+                    (sum(c[h] * w for c, w in fam_terms) / w_sum) + post_blend_shift_c
                     for h in range(n_hours)
                 ]
 
@@ -235,7 +246,7 @@ def build_intraday_prior_curve(
                 if not isinstance(m15_map, dict) or local_date_iso not in m15_map:
                     continue
                 try:
-                    m15_val = float(m15_map[local_date_iso]) + bias_c
+                    m15_val = float(m15_map[local_date_iso]) + eff_hr_bias
                 except (TypeError, ValueError):
                     continue
                 hourly_curve = curves_by_model[str(m_name)]
@@ -320,6 +331,78 @@ def _circular_deg_diff(d1: int, d2: int) -> float:
     return float(min(raw, 360 - raw))
 
 
+def _resolve_expected_cloud_frac(
+    *,
+    ensemble: EnsembleSnapshot,
+    day_timestamps: Sequence[datetime],
+    station_tz: ZoneInfo,
+    polarity: Polarity,
+    t_latest: datetime,
+    peak_utc: datetime,
+    align_to_day: bool,
+) -> float:
+    """Resolve expected cloud fraction for the active local day heating/cooling window."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    if align_to_day and day_timestamps:
+        shadow = meta.get("shadow_models")
+        candidate_pairs: list[tuple[Any, Any]] = []
+        if isinstance(shadow, dict):
+            candidate_pairs.append((shadow.get("highres_timestamps_utc"), shadow.get("cloud_cover")))
+        candidate_pairs.append((meta.get("cloud_cover_timestamps_utc"), meta.get("cloud_cover")))
+
+        day_start = _ensure_utc(day_timestamps[0])
+        day_end = _ensure_utc(day_timestamps[-1]) + timedelta(hours=1)
+        win_start = max(day_start, t_latest - timedelta(hours=1))
+        win_end = min(day_end, peak_utc + timedelta(hours=1))
+
+        for raw_ts, raw_cc in candidate_pairs:
+            if (
+                not isinstance(raw_ts, Sequence)
+                or not isinstance(raw_cc, Sequence)
+                or isinstance(raw_ts, (str, bytes))
+                or isinstance(raw_cc, (str, bytes))
+                or len(raw_ts) != len(raw_cc)
+            ):
+                continue
+            day_pts: list[tuple[datetime, float]] = []
+            for ts_item, val in zip(raw_ts, raw_cc):
+                if val is None:
+                    continue
+                ts_utc = _parse_optional_utc(ts_item)
+                if ts_utc is None:
+                    continue
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fval) and day_start <= ts_utc < day_end:
+                    day_pts.append((ts_utc, fval))
+            if not day_pts:
+                continue
+
+            peak_pts = [v for ts_u, v in day_pts if win_start <= ts_u <= win_end]
+            if peak_pts:
+                return max(0.0, min(1.0, (sum(peak_pts) / len(peak_pts)) / 100.0))
+
+            if polarity == Polarity.HIGHEST:
+                active_pts = [v for ts_u, v in day_pts if 8 <= ts_u.astimezone(station_tz).hour <= 16]
+            else:
+                active_pts = [
+                    v
+                    for ts_u, v in day_pts
+                    if ts_u.astimezone(station_tz).hour >= 21 or ts_u.astimezone(station_tz).hour <= 7
+                ]
+            chosen = active_pts or [v for _, v in day_pts]
+            return max(0.0, min(1.0, (sum(chosen) / len(chosen)) / 100.0))
+
+    forecast_cloud_raw = meta.get("cloud_cover")
+    if isinstance(forecast_cloud_raw, Sequence) and not isinstance(forecast_cloud_raw, (str, bytes)):
+        valid_fc = [float(v) for v in forecast_cloud_raw if v is not None and math.isfinite(float(v))]
+        if valid_fc:
+            return max(0.0, min(1.0, (sum(valid_fc) / len(valid_fc)) / 100.0))
+    return 0.50
+
+
 def extract_intraday_metar_features(
     *,
     valid_obs: Sequence[MetarObservation],
@@ -329,6 +412,7 @@ def extract_intraday_metar_features(
     station_tz: ZoneInfo,
     polarity: Polarity,
     ensemble: EnsembleSnapshot,
+    align_cloud_cover_to_day: bool = False,
 ) -> IntradayNowcastFeatures:
     """Compute dT/dt slope residual, cloud radiation adjustment, and wind-shift uncertainty factor."""
     obs_points = [(_ensure_utc(obs.observed_at_utc), float(t)) for obs, t in zip(valid_obs, obs_temps_c)]
@@ -381,14 +465,16 @@ def extract_intraday_metar_features(
     hours_to_peak = (peak_utc - t_latest).total_seconds() / 3600.0
     local_hour = t_latest.astimezone(station_tz).hour
 
-    # Compare observed cloud fraction vs forecast cloud_cover if present, else neutral 0.50
-    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
-    forecast_cloud_raw = meta.get("cloud_cover")
-    expected_cloud_frac = 0.50
-    if isinstance(forecast_cloud_raw, Sequence) and not isinstance(forecast_cloud_raw, (str, bytes)):
-        valid_fc = [float(v) for v in forecast_cloud_raw if v is not None and math.isfinite(float(v))]
-        if valid_fc:
-            expected_cloud_frac = max(0.0, min(1.0, (sum(valid_fc) / len(valid_fc)) / 100.0))
+    # Compare observed cloud fraction vs forecast cloud_cover aligned to the active local window
+    expected_cloud_frac = _resolve_expected_cloud_frac(
+        ensemble=ensemble,
+        day_timestamps=day_timestamps,
+        station_tz=station_tz,
+        polarity=polarity,
+        t_latest=t_latest,
+        peak_utc=peak_utc,
+        align_to_day=align_cloud_cover_to_day,
+    )
 
     cloud_adj = 0.0
     if cloud_now is not None and hours_to_peak > 0.5:

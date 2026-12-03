@@ -505,7 +505,7 @@ def compute_debiased_family_var(
     return max(0.0, min(16.0, float(var_v)))
 
 
-def compute_debiased_family_means_and_var(
+def compute_debiased_family_details(
     *,
     mu_old3: float,
     mu_hr: float | None,
@@ -521,8 +521,8 @@ def compute_debiased_family_means_and_var(
     strict_temporal: bool = False,
     use_robust_t_location: bool = True,
     location_nu: float = 6.0,
-) -> tuple[float, float | None, float]:
-    """Debias Old3, HighRes, and AI families separately before blending; return ``(debiased_mean_c, fam_var, effective_bias_c)``."""
+) -> tuple[float, float | None, float, float, float | None, float | None]:
+    """Debias Old3, HighRes, and AI families separately; return ``(debiased_mean, fam_var, eff_bias, b_old3, b_hr, b_ai)``."""
     s_valid = _filter_valid_bias_obs(
         recent_bias_obs,
         event_local_date=event_local_date,
@@ -559,6 +559,8 @@ def compute_debiased_family_means_and_var(
     raw_terms: list[tuple[float, float]] = [(float(mu_old3), max(0.0, float(w_old3)))]
     deb_terms: list[tuple[float, float]] = [(d_old3, max(0.0, float(w_old3)))]
     fam_vals: list[float] = [d_old3]
+    b_hr: float | None = None
+    b_ai: float | None = None
 
     if mu_hr is not None:
         b_hr = _ewma_family_bias(
@@ -608,7 +610,44 @@ def compute_debiased_family_means_and_var(
         mean_v = sum(fam_vals) / len(fam_vals)
         var_v = sum((v - mean_v) ** 2 for v in fam_vals) / len(fam_vals)
         fam_var = max(0.0, min(16.0, float(var_v)))
-    return debiased_mean, fam_var, (debiased_mean - raw_blended)
+    return debiased_mean, fam_var, (debiased_mean - raw_blended), b_old3, b_hr, b_ai
+
+
+def compute_debiased_family_means_and_var(
+    *,
+    mu_old3: float,
+    mu_hr: float | None,
+    mu_ai: float | None,
+    family_weights: tuple[float, float, float],
+    recent_bias_obs: Sequence[Any],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    half_life_days: float = 10.0,
+    shrinkage_days: float = 6.0,
+    strict_temporal: bool = False,
+    use_robust_t_location: bool = True,
+    location_nu: float = 6.0,
+) -> tuple[float, float | None, float]:
+    """Debias Old3, HighRes, and AI families separately before blending; return ``(debiased_mean_c, fam_var, effective_bias_c)``."""
+    debiased_mean, fam_var, eff_bias, _, _, _ = compute_debiased_family_details(
+        mu_old3=mu_old3,
+        mu_hr=mu_hr,
+        mu_ai=mu_ai,
+        family_weights=family_weights,
+        recent_bias_obs=recent_bias_obs,
+        global_bias_obs=global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        half_life_days=half_life_days,
+        shrinkage_days=shrinkage_days,
+        strict_temporal=strict_temporal,
+        use_robust_t_location=use_robust_t_location,
+        location_nu=location_nu,
+    )
+    return debiased_mean, fam_var, eff_bias
 
 
 def compute_horizon_sigma_multiplier(
