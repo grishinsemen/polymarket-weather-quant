@@ -23,6 +23,7 @@ from weather_quant.strategy.engine import (
     R_FUTURE_PROB,
     R_INTRADAY_ENTRY_EDGE,
     R_KELLY_SMALL,
+    R_MODAL_NO_GUARD,
     R_NO_BOOK,
     R_NO_PROBABILITY,
     R_PAUSED,
@@ -48,6 +49,7 @@ from weather_quant.strategy.engine import (
     v4_multi_kelly_strict_manifest,
     v5_multi_kelly_strict_manifest,
     v6_1_1_multi_kelly_strict_manifest,
+    v6_1_2_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -78,6 +80,7 @@ __all__ = [
     "R_FUTURE_PROB",
     "R_INTRADAY_ENTRY_EDGE",
     "R_KELLY_SMALL",
+    "R_MODAL_NO_GUARD",
     "R_NO_BOOK",
     "R_NO_PROBABILITY",
     "R_PAUSED",
@@ -102,6 +105,7 @@ __all__ = [
     "v4_multi_kelly_strict_manifest",
     "v5_multi_kelly_strict_manifest",
     "v6_1_1_multi_kelly_strict_manifest",
+    "v6_1_2_multi_kelly_strict_manifest",
     "v6_1_multi_kelly_strict_manifest",
     "v6_multi_kelly_strict_manifest",
 ]

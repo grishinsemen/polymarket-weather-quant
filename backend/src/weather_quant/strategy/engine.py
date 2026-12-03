@@ -227,6 +227,7 @@ R_REPRICE_SPREAD = "REPRICE_SPREAD_INSIDE"
 R_TAKER_EDGE = "SELECTIVE_TAKER_NET_EDGE_OK"
 R_TAKER_UNFILLED = "TAKER_UNFILLED_IOC"
 R_STALE_EXIT_CANCEL = "STALE_EXIT_CANCEL_EDGE_RECOVERED"
+R_MODAL_NO_GUARD = "MODAL_BUCKET_NO_GUARD"
 
 
 # --------------------------------------------------------------------------------------------
@@ -304,6 +305,11 @@ class StrategyParams(BaseModel):
     cancel_resting_on_blackout: bool = True
     # V6.1.1 exit hygiene: cancel stale resting SELL orders when edge recovers or NO is guaranteed win
     cancel_stale_exit_orders: bool = False
+    # V6.1.2 modal BUY NO guards & entry taker fee accounting
+    modal_no_min_edge: float | None = None
+    modal_no_kelly_multiplier: float = 1.0
+    modal_no_include_neighbors: bool = False
+    account_entry_fee_in_profit_take: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -534,6 +540,38 @@ def v6_1_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
         config_json={
             **v6_1_cfg,
             "cancel_stale_exit_orders": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_1_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.1.2 ``kelly-multi-strict-v6.1.2``: V6.1.1 + modal NO guard (A+B) + entry fee exit floor."""
+    v6_1_1_cfg = dict(v6_1_1_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.1.2",
+        description=(
+            "V6.1.2 Patch: V6.1.1 + min_buy_no_price=0.45 / max_buy_no_price=0.70, "
+            "modal-bucket BUY NO guard (min_edge=0.11, 0.5x Kelly), and entry taker fee profit-take floor (+4c)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_1_1_cfg,
+            "min_buy_no_price": 0.45,
+            "max_buy_no_price": 0.70,
+            "modal_no_min_edge": 0.11,
+            "modal_no_kelly_multiplier": 0.5,
+            "profit_take_min_profit": 0.04,
+            "account_entry_fee_in_profit_take": True,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -1293,6 +1331,39 @@ class StrategyStore:
             row = await cur.fetchone()
         return None if row is None or row["ts"] is None else _dt(row["ts"])
 
+    async def entry_fee_per_share(
+        self,
+        event_id: str,
+        bucket_id: str,
+        outcome_side: Literal["YES", "NO"] = "YES",
+    ) -> float:
+        """Compute average entry fee per share across BUY fills in the active position cycle."""
+        async with self.db.conn.execute(
+            """
+            SELECT side, fill_shares, fee_usd FROM fills
+            WHERE event_id = ? AND bucket_id = ? AND outcome_side = ?
+            ORDER BY filled_at_utc, rowid
+            """,
+            (event_id, bucket_id, outcome_side),
+        ) as cur:
+            rows = await cur.fetchall()
+        open_shares = 0.0
+        buy_shares = 0.0
+        buy_fees = 0.0
+        for r in rows:
+            sh = float(r["fill_shares"])
+            if str(r["side"]) == "BUY":
+                open_shares += sh
+                buy_shares += sh
+                buy_fees += float(r["fee_usd"])
+            else:
+                open_shares = max(0.0, open_shares - sh)
+                if open_shares <= _EPS:
+                    open_shares = 0.0
+                    buy_shares = 0.0
+                    buy_fees = 0.0
+        return buy_fees / buy_shares if buy_shares > _EPS else 0.0
+
     # ---- CLV ------------------------------------------------------------------------------
     async def insert_clv(self, c: ClvSnapshot) -> bool:
         cur = await self.db.conn.execute(
@@ -1663,6 +1734,66 @@ class StrategyEngine:
             return cand.edge / max(cand.limit, _EPS)
         return cand.edge
 
+    def _resolve_modal_bucket_ids(
+        self,
+        event: WeatherEvent,
+        raw_fair_by_bucket: Mapping[str, float],
+        prob_by_bucket: Mapping[str, BucketFairProbability],
+        books: Mapping[str, OrderBookSnapshot],
+        now: datetime,
+    ) -> set[str]:
+        """Identify modal bucket IDs (model argmax & market midpoint argmax) for BUY NO guards."""
+        if (
+            self.params.modal_no_min_edge is None
+            and self.params.modal_no_kelly_multiplier >= 1.0 - _EPS
+        ) or not event.buckets:
+            return set()
+
+        ordered = sorted(event.buckets, key=lambda b: b.outcome_index)
+        modal_indices: set[int] = set()
+
+        best_model_idx = -1
+        best_model_prob = 0.0
+        best_mkt_idx = -1
+        best_mkt_prob = 0.0
+        for idx, b in enumerate(ordered):
+            prob = prob_by_bucket.get(b.bucket_id)
+            if prob is not None and prob.is_impossible:
+                continue
+            mf = raw_fair_by_bucket.get(b.bucket_id, 0.0)
+            if mf > best_model_prob + _EPS:
+                best_model_prob = mf
+                best_model_idx = idx
+            book = books.get(b.bucket_id)
+            if book is not None and not self._is_stale(book, now) and book.midpoint is not None:
+                if book.midpoint > best_mkt_prob + _EPS:
+                    best_mkt_prob = book.midpoint
+                    best_mkt_idx = idx
+
+        for anchor_idx in (best_model_idx, best_mkt_idx):
+            if anchor_idx < 0:
+                continue
+            modal_indices.add(anchor_idx)
+            if self.params.modal_no_include_neighbors:
+                for off in (-1, 1):
+                    nb = anchor_idx + off
+                    if 0 <= nb < len(ordered):
+                        modal_indices.add(nb)
+
+        out: set[str] = set()
+        for idx in modal_indices:
+            bid = ordered[idx].bucket_id
+            prob = prob_by_bucket.get(bid)
+            if prob is None or not prob.is_impossible:
+                out.add(bid)
+        return out
+
+    def _required_no_edge(self, bucket_id: str, modal_bucket_ids: set[str], *, is_taker: bool) -> float:
+        base = self.params.taker_min_net_edge if is_taker else self.manifest.min_edge
+        if bucket_id in modal_bucket_ids and self.params.modal_no_min_edge is not None:
+            return max(base, self.params.modal_no_min_edge)
+        return base
+
     def _passive_buy_limit(
         self,
         book: OrderBookSnapshot,
@@ -1707,8 +1838,10 @@ class StrategyEngine:
         *,
         min_price: float,
         max_price: float,
+        min_net_edge: float | None = None,
     ) -> tuple[float, float] | None:
         """Return ``(limit_price, net_edge_taker)`` when ask liquidity clears ``taker_min_net_edge``."""
+        req_taker_edge = self.params.taker_min_net_edge if min_net_edge is None else min_net_edge
         if not self.params.enable_selective_taker or book.best_ask is None:
             return None
         tick = resolve_tick_size(book, self.params.tick_size)
@@ -1730,7 +1863,7 @@ class StrategyEngine:
             if lvl.price > max_price + _EPS:
                 break
             lvl_edge = calculate_net_edge(fair, lvl.price, side="BUY", is_maker=False, event=event)
-            if lvl_edge < self.params.taker_min_net_edge - _EPS:
+            if lvl_edge < req_taker_edge - _EPS:
                 break
             acceptable.append(lvl)
         if not acceptable:
@@ -1757,7 +1890,7 @@ class StrategyEngine:
             return None
         vwap_ask = spent_usd / filled_s
         net_edge = calculate_net_edge(fair, vwap_ask, side="BUY", is_maker=False, event=event)
-        if net_edge < self.params.taker_min_net_edge - _EPS:
+        if net_edge < req_taker_edge - _EPS:
             return None
         limit_px = clamp_order_price(acceptable[-1].price, tick)
         if limit_px is None:
@@ -1877,6 +2010,10 @@ class StrategyEngine:
                         update={"fair_probability": shrunk[idx]}
                     )
 
+        modal_bucket_ids = self._resolve_modal_bucket_ids(
+            event, raw_fair_by_bucket, prob_by_bucket, books, now
+        )
+
         close_at = settlement_close_utc(event)
         in_cutoff = now >= close_at - timedelta(minutes=self.manifest.cutoff_minutes_before_settlement)
         paused = await self.store.is_paused()
@@ -1988,8 +2125,10 @@ class StrategyEngine:
             ):
                 if order.outcome_side == "NO":
                     eff_fair = 1.0 if prob.is_impossible else (1.0 - prob.fair_probability)
+                    req_buy_edge = self._required_no_edge(order.bucket_id, modal_bucket_ids, is_taker=False)
                 else:
                     eff_fair = 0.0 if prob.is_impossible else prob.fair_probability
+                    req_buy_edge = self.manifest.min_edge
                 edge = calculate_net_edge(eff_fair, order.limit_price, side="BUY", is_maker=True, event=event)
                 # Adverse-selection crash guard: cancel if ask collapsed to floor or dropped sharply vs limit.
                 crash_thr = self.params.crash_cancel_ask_threshold
@@ -2000,7 +2139,7 @@ class StrategyEngine:
                 )
                 if is_crash_ask:
                     reasons = [R_CRASH_CANCEL]
-                elif edge < self.manifest.min_edge - _EPS:
+                elif edge < req_buy_edge - _EPS:
                     reasons = [R_EDGE_LOST_CANCEL]
                 elif (
                     self.params.spread_inside_reprice_ticks > 0
@@ -2229,6 +2368,8 @@ class StrategyEngine:
             if self.params.enable_buy_no and not prob.is_impossible and "YES" not in held_sides:
                 no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
                 fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
+                req_taker_no_edge = self._required_no_edge(bucket.bucket_id, modal_bucket_ids, is_taker=True)
+                req_maker_no_edge = self._required_no_edge(bucket.bucket_id, modal_bucket_ids, is_taker=False)
                 taker_no = (
                     self._evaluate_taker_buy(
                         no_book,
@@ -2236,6 +2377,7 @@ class StrategyEngine:
                         event,
                         min_price=self.params.min_buy_no_price,
                         max_price=self.params.max_buy_no_price,
+                        min_net_edge=req_taker_no_edge,
                     )
                     if (not in_blackout and not speci_triggered)
                     else None
@@ -2276,7 +2418,7 @@ class StrategyEngine:
                                 }
                         else:
                             edge_no = calculate_net_edge(fair_no, limit_no, side="BUY", is_maker=True, event=event)
-                            if edge_no >= self.manifest.min_edge - _EPS:
+                            if edge_no >= req_maker_no_edge - _EPS:
                                 bucket_cands.append(
                                     _Candidate(
                                         bucket_id=bucket.bucket_id,
@@ -2289,6 +2431,19 @@ class StrategyEngine:
                                         model_version=prob.model_version,
                                     )
                                 )
+                            elif (
+                                bucket.bucket_id in modal_bucket_ids
+                                and edge_no >= self.manifest.min_edge - _EPS
+                                and not bucket_cands
+                                and skip_reason is None
+                            ):
+                                skip_reason = R_MODAL_NO_GUARD
+                                skip_detail = {
+                                    "edge_no": edge_no,
+                                    "required_modal_edge": req_maker_no_edge,
+                                    "limit_no": limit_no,
+                                    "fair_no": fair_no,
+                                }
 
             if bucket_cands:
                 best_cand = max(bucket_cands, key=self._candidate_score)
@@ -2342,7 +2497,22 @@ class StrategyEngine:
                 if self.params.enable_multi_kelly
                 else None
             )
-            await self._try_entry(event, cand, phase, now, result, kelly_usd_override=override_usd)
+            size_mult = (
+                max(0.0, min(1.0, self.params.modal_no_kelly_multiplier))
+                if (cand.outcome_side == "NO" and cand.bucket_id in modal_bucket_ids)
+                else 1.0
+            )
+            if override_usd is not None and size_mult < 1.0 - _EPS:
+                override_usd *= size_mult
+            await self._try_entry(
+                event,
+                cand,
+                phase,
+                now,
+                result,
+                kelly_usd_override=override_usd,
+                kelly_multiplier=size_mult,
+            )
         return result
 
     async def _try_entry(
@@ -2354,6 +2524,7 @@ class StrategyEngine:
         result: TickResult,
         *,
         kelly_usd_override: float | None = None,
+        kelly_multiplier: float = 1.0,
     ) -> None:
         m = self.manifest
         resting = [
@@ -2388,7 +2559,7 @@ class StrategyEngine:
         kelly_target_usd = (
             kelly_usd_override
             if kelly_usd_override is not None
-            else m.kelly_fraction * f_star * m.reference_bankroll
+            else (m.kelly_fraction * f_star * m.reference_bankroll * max(0.0, min(1.0, kelly_multiplier)))
         )
         caps = {
             R_KELLY_SMALL: kelly_target_usd,
@@ -2618,12 +2789,21 @@ class StrategyEngine:
             if tp_limit is not None:
                 reasons = [R_DYNAMIC_TAKE_PROFIT]
                 exit_limit = tp_limit
-        elif (
-            residual <= self.params.convergence_edge + _EPS
-            and passive_sell > pos.avg_entry_price + max(0.0, self.params.profit_take_min_profit) + _EPS
-        ):
-            reasons = [R_PROFIT_TAKE]
-            exit_limit = passive_sell
+        else:
+            fee_per_share = (
+                await self.store.entry_fee_per_share(
+                    pos.event_id, pos.bucket_id, outcome_side=pos.outcome_side
+                )
+                if self.params.account_entry_fee_in_profit_take
+                else 0.0
+            )
+            min_sell_floor = pos.avg_entry_price + fee_per_share + max(0.0, self.params.profit_take_min_profit)
+            if (
+                residual <= self.params.convergence_edge + _EPS
+                and passive_sell > min_sell_floor + _EPS
+            ):
+                reasons = [R_PROFIT_TAKE]
+                exit_limit = passive_sell
 
         if self.params.cancel_stale_exit_orders and is_zeroed and pos.outcome_side == "NO":
             existing_no_sells = [
