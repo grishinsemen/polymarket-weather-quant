@@ -1054,6 +1054,12 @@ export function ExperimentLabPanel({
                                           >
                                             {fmtEdgeCents(diag.strategy.maker_clv_30m)}
                                           </strong>
+                                          {diag.strategy.maker_clv_sample_count != null &&
+                                            diag.strategy.maker_clv_sample_count > 0 && (
+                                              <span className="ml-1 text-slate-500">
+                                                (n={diag.strategy.maker_clv_sample_count})
+                                              </span>
+                                            )}
                                         </span>
                                       )}
                                       {diag.strategy.taker_midpoint_drift_30m != null && (
@@ -1068,6 +1074,12 @@ export function ExperimentLabPanel({
                                           >
                                             {fmtEdgeCents(diag.strategy.taker_midpoint_drift_30m)}
                                           </strong>
+                                          {diag.strategy.taker_clv_sample_count != null &&
+                                            diag.strategy.taker_clv_sample_count > 0 && (
+                                              <span className="ml-1 text-slate-500">
+                                                (n={diag.strategy.taker_clv_sample_count})
+                                              </span>
+                                            )}
                                         </span>
                                       )}
                                     </div>

@@ -702,9 +702,9 @@ async def _execute_replay_isolated(
         latest_probs: dict[str, EventProbabilitySnapshot] = {}
         last_prob_input_stamp: dict[str, tuple[datetime | None, int]] = {}
         premarket_eval: dict[str, ForecastEvalObservation] = {}
-        earliest_eval: dict[str, ForecastEvalObservation] = {}
         premarket_model_only: dict[str, ForecastEvalObservation] = {}
         decision_entry_evals: list[ForecastEvalObservation] = []
+        seen_entry_order_ids: set[str] = set()
         decision_order_evals: list[ForecastEvalObservation] = []
         event_tz_by_id: dict[str, Any] = {}
         for ev in events_sorted:
@@ -948,32 +948,34 @@ async def _execute_replay_isolated(
                             and not m.raw_report.strip().upper().startswith("SPECI")
                             and _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == event.local_date
                         )
-                        if local_day_metars == 0 and event.event_id not in premarket_model_only:
-                            premarket_model_only[event.event_id] = ForecastEvalObservation(
+                        if local_day_metars == 0:
+                            obs = ForecastEvalObservation(
                                 event=event,
                                 prob_snapshot=event_prob,
                                 books=dict(event_books),
                                 captured_at_utc=tick_time,
                                 metar_count_local_day=0,
                             )
-                        need_pre = local_day_metars == 0 and event.event_id not in premarket_eval
-                        need_earliest = event.event_id not in earliest_eval
-                        if (need_pre or need_earliest) and extract_market_probs(event, event_books) is not None:
-                            obs = ForecastEvalObservation(
-                                event=event,
-                                prob_snapshot=event_prob,
-                                books=dict(event_books),
-                                captured_at_utc=tick_time,
-                                metar_count_local_day=local_day_metars,
-                            )
-                            if need_pre:
+                            premarket_model_only[event.event_id] = obs
+                            if (
+                                extract_market_probs(
+                                    event,
+                                    event_books,
+                                    reference_utc=tick_time,
+                                    max_book_age_seconds=3600.0,
+                                )
+                                is not None
+                            ):
                                 premarket_eval[event.event_id] = obs
-                            if need_earliest:
-                                earliest_eval[event.event_id] = obs
                     latest_routine = station_metars[-1] if station_metars else None
                     tick_res = await engine.tick_event(event, event_prob, event_books, latest_routine)
                     buy_fills_now = [f for f in tick_res.fills if f.side == "BUY"]
-                    if buy_fills_now:
+                    new_entry_order_ids: list[str] = []
+                    for f in buy_fills_now:
+                        if f.order_id not in seen_entry_order_ids:
+                            seen_entry_order_ids.add(f.order_id)
+                            new_entry_order_ids.append(f.order_id)
+                    if new_entry_order_ids:
                         ev_tz = event_tz_by_id[event.event_id]
                         local_day_metars = sum(
                             1
@@ -983,7 +985,7 @@ async def _execute_replay_isolated(
                             and _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == event.local_date
                         )
                         book_copy = dict(event_books)
-                        for _ in buy_fills_now:
+                        for _ in new_entry_order_ids:
                             decision_entry_evals.append(
                                 ForecastEvalObservation(
                                     event=event,
@@ -1115,8 +1117,7 @@ async def _execute_replay_isolated(
         )
         sharpe_ratio = compute_equity_sharpe(equity_curve)
 
-        submitted_orders = [o for o in orders_chron if o.status != "CANCELLED" or o.order_id in filled_order_ids]
-        denom_orders = len(submitted_orders) if submitted_orders else len(orders_chron)
+        denom_orders = len(orders_chron)
         fill_rate = round(len(filled_order_ids) / denom_orders, 6) if denom_orders > 0 else 0.0
 
         avg_clv = round(sum(c.clv for c in clvs) / len(clvs), 6) if clvs else 0.0
@@ -1152,14 +1153,39 @@ async def _execute_replay_isolated(
             if win_idx is not None:
                 winning_idx_by_event[event.event_id] = win_idx
 
-        # Honest Premarket slice (0 local-day METARs preferred, else earliest pre-close snapshot)
+        entry_winning_idx_by_event: dict[str, int] = dict(winning_idx_by_event)
+        if prior_metars:
+            seen_metar_keys: set[tuple[str, datetime, str]] = set()
+            all_metars_for_entry: list[MetarObservation] = []
+            for m in (*prior_metars, *metars_sorted):
+                mk = (m.station_icao.strip().upper(), _ensure_utc(m.observed_at_utc), m.raw_report)
+                if mk not in seen_metar_keys:
+                    seen_metar_keys.add(mk)
+                    all_metars_for_entry.append(m)
+            for event in events_sorted:
+                if event.event_id in entry_winning_idx_by_event:
+                    continue
+                if end_utc < close_by_event[event.event_id]:
+                    continue
+                ev_tz = event_tz_by_id[event.event_id]
+                icao_up = event.station.icao.strip().upper()
+                day_routine_count = sum(
+                    1
+                    for m in all_metars_for_entry
+                    if m.is_routine
+                    and not m.raw_report.strip().upper().startswith("SPECI")
+                    and m.station_icao.strip().upper() == icao_up
+                    and _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == event.local_date
+                )
+                if day_routine_count >= 6:
+                    win_idx = _resolve_winning_bucket_index(event, all_metars_for_entry, end_utc)
+                    if win_idx is not None:
+                        entry_winning_idx_by_event[event.event_id] = win_idx
+
+        # Honest Premarket slice (only 0 local-day METARs observations; never leaks intraday)
         premarket_obs_list: list[ForecastEvalObservation] = []
         for event in events_sorted:
-            obs = (
-                premarket_eval.get(event.event_id)
-                or earliest_eval.get(event.event_id)
-                or premarket_model_only.get(event.event_id)
-            )
+            obs = premarket_eval.get(event.event_id) or premarket_model_only.get(event.event_id)
             if obs is not None:
                 premarket_obs_list.append(obs)
 
@@ -1185,7 +1211,7 @@ async def _execute_replay_isolated(
         decision_metrics = compute_brain_slice_metrics(
             label="decision_entry",
             observations=decision_obs_list,
-            winning_idx_by_event=winning_idx_by_event,
+            winning_idx_by_event=entry_winning_idx_by_event,
             train_end_utc=model_rec.train_end_utc,
         )
 
@@ -1204,7 +1230,7 @@ async def _execute_replay_isolated(
             compute_brain_slice_metrics(
                 label="ml_covered_decision_entry",
                 observations=decision_obs_list,
-                winning_idx_by_event=winning_idx_by_event,
+                winning_idx_by_event=entry_winning_idx_by_event,
                 train_end_utc=model_rec.train_end_utc,
                 allowed_stations=covered_stations,
             )
@@ -1256,6 +1282,7 @@ async def _execute_replay_isolated(
             strategy=strategy_metrics,
             fill_rate=fill_rate,
             trade_count=len(fills_chron),
+            min_sub_markout_samples=3,
         )
         diagnostics = ReplayDiagnostics(
             primary_brain_slice=primary_slice_name,

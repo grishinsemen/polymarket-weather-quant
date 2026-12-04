@@ -124,7 +124,9 @@ class StrategyContourMetrics(BaseModel):
     markouts: list[MarkoutHorizonSummary] = Field(default_factory=list)
     primary_clv_30m: float | None = None
     maker_clv_30m: float | None = None
+    maker_clv_sample_count: int = 0
     taker_clv_30m: float | None = None
+    taker_clv_sample_count: int = 0
     taker_midpoint_drift_30m: float | None = None
     midpoint_drift_30m: float | None = None
     volume_weighted_clv: float | None = None
@@ -196,6 +198,8 @@ def extract_market_probs(
     max_one_sided_tail_ask: float = 0.12,
     min_mid_sum: float = 0.75,
     max_mid_sum: float = 1.35,
+    reference_utc: datetime | None = None,
+    max_book_age_seconds: float | None = None,
 ) -> list[float] | None:
     """Extract normalized market implied probability vector aligned with ordered event buckets.
 
@@ -214,6 +218,10 @@ def extract_market_probs(
         book = books.get(bucket.bucket_id)
         if book is None or book.is_stale:
             return None
+        if reference_utc is not None and max_book_age_seconds is not None:
+            age_sec = (_ensure_utc(reference_utc) - _ensure_utc(book.ingested_at_utc)).total_seconds()
+            if age_sec > max_book_age_seconds + _EPS:
+                return None
 
         bid = book.best_bid
         ask = book.best_ask
@@ -272,6 +280,7 @@ def compute_brain_slice_metrics(
     winning_idx_by_event: Mapping[str, int],
     train_end_utc: datetime | None = None,
     allowed_stations: set[str] | None = None,
+    max_book_age_seconds: float | None = 3600.0,
 ) -> BrainSliceMetrics:
     """Evaluate Contour 1 probabilistic metrics vs Market Baseline over a set of observations."""
     train_end_date = _ensure_utc(train_end_utc).date() if train_end_utc is not None else None
@@ -380,7 +389,12 @@ def compute_brain_slice_metrics(
                 tail_sq_errors.append((p_i - y_i) ** 2)
                 tail_bin_pairs["85-99%"].append((p_i, y_i))
 
-        raw_q = extract_market_probs(obs.event, obs.books)
+        raw_q = extract_market_probs(
+            obs.event,
+            obs.books,
+            reference_utc=obs.captured_at_utc,
+            max_book_age_seconds=max_book_age_seconds,
+        )
         if raw_q is not None and len(raw_q) == len(p):
             q = _clip_and_normalize(raw_q, eps=_PROB_CLIP_EPS)
             q_brier = sum((q_i - (1.0 if i == ordered_win_idx else 0.0)) ** 2 for i, q_i in enumerate(q))
@@ -497,19 +511,19 @@ def _horizon_label(horizon_minutes: int) -> str:
     return f"{horizon_minutes}m"
 
 
-def _pick_preferred_horizon_metric(
+def _pick_preferred_horizon_metric_with_count(
     clvs: Sequence[ClvSnapshot],
     fill_usd_by_id: Mapping[str, float],
     value_fn: Callable[[ClvSnapshot], float | None],
-) -> float | None:
-    """Compute $-weighted markout across the preferred horizon (30m -> 60m -> 5m -> Pre-Close)."""
+) -> tuple[float | None, int]:
+    """Compute $-weighted markout and sample count across the preferred horizon (30m -> 60m -> 5m -> Pre-Close)."""
     by_horizon: dict[int, list[tuple[ClvSnapshot, float]]] = {}
     for c in clvs:
         val = value_fn(c)
         if val is not None:
             by_horizon.setdefault(int(c.horizon_minutes), []).append((c, val))
     if not by_horizon:
-        return None
+        return None, 0
     chosen_h: int | None = None
     for preferred_h in (30, 60, 5, -1):
         if preferred_h in by_horizon:
@@ -520,8 +534,20 @@ def _pick_preferred_horizon_metric(
     items = by_horizon[chosen_h]
     w_sum = sum(fill_usd_by_id.get(c.fill_id, 0.0) for c, _ in items)
     if w_sum > _EPS:
-        return round(sum(val * fill_usd_by_id.get(c.fill_id, 0.0) for c, val in items) / w_sum, 6)
-    return round(sum(val for _, val in items) / len(items), 6)
+        val_out = round(sum(val * fill_usd_by_id.get(c.fill_id, 0.0) for c, val in items) / w_sum, 6)
+    else:
+        val_out = round(sum(val for _, val in items) / len(items), 6)
+    return val_out, len(items)
+
+
+def _pick_preferred_horizon_metric(
+    clvs: Sequence[ClvSnapshot],
+    fill_usd_by_id: Mapping[str, float],
+    value_fn: Callable[[ClvSnapshot], float | None],
+) -> float | None:
+    """Compute $-weighted markout across the preferred horizon (30m -> 60m -> 5m -> Pre-Close)."""
+    val_out, _ = _pick_preferred_horizon_metric_with_count(clvs, fill_usd_by_id, value_fn)
+    return val_out
 
 
 def compute_strategy_contour_metrics(
@@ -587,9 +613,16 @@ def compute_strategy_contour_metrics(
             return None
         return snap.benchmark_midpoint - fill.entry_midpoint
 
-    maker_clv_30m = _pick_preferred_horizon_metric(maker_clvs, fill_usd_by_id, lambda c: c.clv)
-    taker_clv_30m = _pick_preferred_horizon_metric(taker_clvs, fill_usd_by_id, lambda c: c.clv)
-    taker_midpoint_drift_30m = _pick_preferred_horizon_metric(taker_clvs, fill_usd_by_id, _drift_fn)
+    maker_clv_30m, maker_clv_sample_count = _pick_preferred_horizon_metric_with_count(
+        maker_clvs, fill_usd_by_id, lambda c: c.clv
+    )
+    taker_clv_30m, taker_clv_cnt = _pick_preferred_horizon_metric_with_count(
+        taker_clvs, fill_usd_by_id, lambda c: c.clv
+    )
+    taker_midpoint_drift_30m, taker_drift_cnt = _pick_preferred_horizon_metric_with_count(
+        taker_clvs, fill_usd_by_id, _drift_fn
+    )
+    taker_clv_sample_count = taker_drift_cnt if taker_midpoint_drift_30m is not None else taker_clv_cnt
     midpoint_drift_30m = _pick_preferred_horizon_metric(clvs, fill_usd_by_id, _drift_fn)
 
     # One CLV per fill (picking the longest/closing available horizon per fill) weighted by fill_usd
@@ -713,7 +746,9 @@ def compute_strategy_contour_metrics(
         markouts=markouts,
         primary_clv_30m=round(primary_clv_30m, 6) if primary_clv_30m is not None else None,
         maker_clv_30m=maker_clv_30m,
+        maker_clv_sample_count=maker_clv_sample_count,
         taker_clv_30m=taker_clv_30m,
+        taker_clv_sample_count=taker_clv_sample_count,
         taker_midpoint_drift_30m=taker_midpoint_drift_30m,
         midpoint_drift_30m=midpoint_drift_30m,
         volume_weighted_clv=overall_vw_clv,
@@ -737,6 +772,7 @@ def evaluate_replay_gates(
     strategy: StrategyContourMetrics,
     fill_rate: float,
     trade_count: int,
+    min_sub_markout_samples: int = 1,
 ) -> GateEvaluation:
     """Evaluate Contour 1 & Contour 2 hard pass/fail promotion gates."""
     reasons: list[str] = []
@@ -764,9 +800,23 @@ def evaluate_replay_gates(
     if taker_metric is not None:
         taker_drift_ok = taker_metric >= _MIN_GATE_MARKOUT - _EPS
 
+    eligible_checks: list[bool] = []
+    if maker_markout_ok is not None and (
+        strategy.maker_clv_sample_count >= min_sub_markout_samples
+        or (strategy.maker_clv_sample_count == 0 and min_sub_markout_samples <= 1)
+    ):
+        eligible_checks.append(maker_markout_ok)
+    if taker_drift_ok is not None and (
+        strategy.taker_clv_sample_count >= min_sub_markout_samples
+        or (strategy.taker_clv_sample_count == 0 and min_sub_markout_samples <= 1)
+    ):
+        eligible_checks.append(taker_drift_ok)
+
     markout_ok: bool | None = None
     sub_checks = [x for x in (maker_markout_ok, taker_drift_ok) if x is not None]
-    if sub_checks:
+    if eligible_checks:
+        markout_ok = all(eligible_checks)
+    elif sub_checks:
         markout_ok = all(sub_checks)
     elif strategy.primary_clv_30m is not None:
         markout_ok = strategy.primary_clv_30m >= _MIN_GATE_MARKOUT - _EPS

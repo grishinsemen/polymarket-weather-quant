@@ -270,7 +270,9 @@ export interface StrategyContourMetrics {
   markouts: MarkoutHorizonSummary[];
   primary_clv_30m: number | null;
   maker_clv_30m?: number | null;
+  maker_clv_sample_count?: number;
   taker_clv_30m?: number | null;
+  taker_clv_sample_count?: number;
   taker_midpoint_drift_30m?: number | null;
   midpoint_drift_30m?: number | null;
   volume_weighted_clv: number | null;

@@ -478,6 +478,10 @@ class PaperExecutor:
                     continue
                 if now_utc < filled_utc + timedelta(minutes=horizon):
                     continue
+                max_capture_utc = filled_utc + timedelta(minutes=horizon + max(horizon, 30))
+                if now_utc > max_capture_utc:
+                    self._captured_clv_keys.add(cache_key)
+                    continue
                 snap = ClvSnapshot(
                     clv_id=f"clv-{fill.fill_id}-{horizon}",
                     fill_id=fill.fill_id,
