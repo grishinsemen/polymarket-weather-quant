@@ -51,6 +51,7 @@ from weather_quant.strategy.engine import (
     v6_1_1_multi_kelly_strict_manifest,
     v6_1_2_multi_kelly_strict_manifest,
     v6_2_multi_kelly_strict_manifest,
+    v6_3_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -108,6 +109,7 @@ __all__ = [
     "v6_1_1_multi_kelly_strict_manifest",
     "v6_1_2_multi_kelly_strict_manifest",
     "v6_2_multi_kelly_strict_manifest",
+    "v6_3_multi_kelly_strict_manifest",
     "v6_1_multi_kelly_strict_manifest",
     "v6_multi_kelly_strict_manifest",
 ]

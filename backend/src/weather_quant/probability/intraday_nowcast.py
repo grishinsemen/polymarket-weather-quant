@@ -13,8 +13,11 @@ import numpy as np
 from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, Polarity, Station
 from weather_quant.probability.student_t_emos import (
     AI_SHADOW_MODELS,
+    CONVECTIVE_HIGHRES_MODELS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
     HIGHRES_SHADOW_MODELS,
+    MOS_SHADOW_MODELS,
+    SYNOPTIC_SHADOW_MODELS,
     region_polarity_key,
 )
 
@@ -138,12 +141,16 @@ def build_intraday_prior_curve(
     ensemble: EnsembleSnapshot,
     decision_time: datetime,
     bias_c: float,
-    family_weights: tuple[float, float, float] | None = None,
+    family_weights: tuple[float, ...] | None = None,
     model_weights: Mapping[str, float] | None = None,
     max_shadow_age_hours: float = _MAX_SHADOW_AGE_HOURS,
     apply_minutely_15: bool = True,
     hr_bias_c: float | None = None,
     ai_bias_c: float | None = None,
+    mos_bias_c: float | None = None,
+    per_model_biases_c: Mapping[str, float] | None = None,
+    use_clean_shadow_pools: bool = False,
+    include_icon_eu_in_highres: bool = False,
     old3_anchor_remove_c: float = 0.0,
     post_blend_shift_c: float = 0.0,
 ) -> IntradayPriorCurve:
@@ -177,6 +184,7 @@ def build_intraday_prior_curve(
     if isinstance(shadow, dict) and shadow_fresh:
         eff_hr_bias = hr_bias_c if hr_bias_c is not None else bias_c
         eff_ai_bias = ai_bias_c if ai_bias_c is not None else bias_c
+        eff_mos_bias = mos_bias_c if mos_bias_c is not None else 0.0
         curves_by_model: dict[str, list[float]] = {}
         hr_dict = shadow.get("highres")
         hr_ts = shadow.get("highres_timestamps_utc")
@@ -190,9 +198,21 @@ def build_intraday_prior_curve(
                     series_vals=payload.get("hourly_c"),
                 )
                 if aligned is not None:
-                    # Shift shadow curve by station/family EMOS bias without double-counting family delta.
-                    curves_by_model[str(m_name)] = [v + eff_hr_bias for v in aligned]
-                    used_models.append(str(m_name))
+                    m_key = str(m_name)
+                    if use_clean_shadow_pools:
+                        if per_model_biases_c is not None and m_key in per_model_biases_c:
+                            m_bias = float(per_model_biases_c[m_key])
+                        elif m_key in AI_SHADOW_MODELS:
+                            m_bias = eff_ai_bias
+                        elif m_key in MOS_SHADOW_MODELS:
+                            m_bias = eff_mos_bias
+                        else:
+                            m_bias = eff_hr_bias
+                    else:
+                        # Legacy behavior: shift shadow curve by family/station bias
+                        m_bias = eff_hr_bias
+                    curves_by_model[m_key] = [v + m_bias for v in aligned]
+                    used_models.append(m_key)
 
         ens_dict = shadow.get("ensembles")
         ens_ts = shadow.get("ensemble_timestamps_utc")
@@ -202,7 +222,7 @@ def build_intraday_prior_curve(
                 if not isinstance(payload, dict):
                     continue
                 target_name = alias.get(str(m_name), str(m_name))
-                if target_name in curves_by_model:
+                if not use_clean_shadow_pools and target_name in curves_by_model:
                     continue
                 aligned = _align_shadow_curve_to_day(
                     day_timestamps=day_timestamps,
@@ -210,24 +230,55 @@ def build_intraday_prior_curve(
                     series_vals=payload.get("hourly_mean_c"),
                 )
                 if aligned is not None:
-                    curves_by_model[target_name] = [v + eff_ai_bias for v in aligned]
-                    used_models.append(target_name)
+                    ai_m_bias = (
+                        float(per_model_biases_c[target_name])
+                        if (use_clean_shadow_pools and per_model_biases_c is not None and target_name in per_model_biases_c)
+                        else eff_ai_bias
+                    )
+                    shifted_ens = [v + ai_m_bias for v in aligned]
+                    if use_clean_shadow_pools and target_name in curves_by_model:
+                        det_curve = curves_by_model[target_name]
+                        curves_by_model[target_name] = [
+                            0.5 * det_curve[h] + 0.5 * shifted_ens[h] for h in range(n_hours)
+                        ]
+                    else:
+                        curves_by_model[target_name] = shifted_ens
+                        used_models.append(target_name)
 
         w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
-        hr_curve = _blend_weighted_curves(curves_by_model, HIGHRES_SHADOW_MODELS, w_map, n_hours)
-        ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
-        if hr_curve is not None or ai_curve is not None:
-            w_old3, w_hr, w_ai = family_weights or (0.50, 0.25, 0.25)
+        if use_clean_shadow_pools:
+            hr_pool = (*CONVECTIVE_HIGHRES_MODELS, "icon_eu") if include_icon_eu_in_highres else CONVECTIVE_HIGHRES_MODELS
+            hr_curve = _blend_weighted_curves(curves_by_model, hr_pool, w_map, n_hours)
+            if hr_curve is None:
+                syn_pool = tuple(
+                    m for m in SYNOPTIC_SHADOW_MODELS if not (include_icon_eu_in_highres and m == "icon_eu")
+                )
+                hr_curve = _blend_weighted_curves(curves_by_model, syn_pool, w_map, n_hours)
+            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
+            mos_curve = _blend_weighted_curves(curves_by_model, MOS_SHADOW_MODELS, w_map, n_hours)
+        else:
+            hr_curve = _blend_weighted_curves(curves_by_model, HIGHRES_SHADOW_MODELS, w_map, n_hours)
+            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
+            mos_curve = None
+
+        w_old3 = float(family_weights[0]) if family_weights else 0.50
+        w_hr = float(family_weights[1]) if family_weights else 0.25
+        w_ai = float(family_weights[2]) if family_weights else 0.25
+        w_mos = float(family_weights[3]) if (use_clean_shadow_pools and family_weights and len(family_weights) >= 4) else 0.0
+        has_shadow_family = hr_curve is not None or ai_curve is not None or (mos_curve is not None and w_mos > _EPS)
+        if has_shadow_family:
             old3_base = (
                 [v - old3_anchor_remove_c for v in old3_mean]
                 if abs(old3_anchor_remove_c) > _EPS
                 else old3_mean
             )
-            fam_terms: list[tuple[list[float], float]] = [(old3_base, max(0.0, float(w_old3)))]
+            fam_terms: list[tuple[list[float], float]] = [(old3_base, max(0.0, w_old3))]
             if hr_curve is not None:
-                fam_terms.append((hr_curve, max(0.0, float(w_hr))))
+                fam_terms.append((hr_curve, max(0.0, w_hr)))
             if ai_curve is not None:
-                fam_terms.append((ai_curve, max(0.0, float(w_ai))))
+                fam_terms.append((ai_curve, max(0.0, w_ai)))
+            if mos_curve is not None and w_mos > _EPS:
+                fam_terms.append((mos_curve, max(0.0, w_mos)))
             w_sum = sum(w for _, w in fam_terms)
             if w_sum > _EPS:
                 mean_curve = [
@@ -576,17 +627,20 @@ def compute_kalman_nowcast_weight(
     latest_obs_utc: datetime,
     polarity: Polarity,
     soft_early_ramp: bool = False,
+    max_pre_close_weight: float = 1.0,
 ) -> float:
     """Compute smooth inverse-variance Kalman transition weight in [0, 1] from Premarket Prior to Nowcast."""
+    has_future_hours = bool(day_timestamps) and _ensure_utc(latest_obs_utc) < _ensure_utc(day_timestamps[-1])
+    eff_cap = max(0.05, min(1.0, float(max_pre_close_weight))) if has_future_hours else 1.0
     if lock_probability >= 0.99 or obs_count <= 0:
-        return 1.0 if lock_probability >= 0.99 else 0.0
+        return eff_cap if lock_probability >= 0.99 else 0.0
 
     arr = np.asarray(simulated_extremes_c, dtype=np.float64)
     ext_idx = int(np.argmax(prior_mean_curve_c)) if polarity == Polarity.HIGHEST else int(np.argmin(prior_mean_curve_c))
     eff_prior = max(0.35, float(prior_std_curve_c[ext_idx]) if ext_idx < len(prior_std_curve_c) else 0.35)
     sigma_nowcast = float(np.std(arr)) if len(arr) > 0 else eff_prior
     if sigma_nowcast < 0.05:
-        return 1.0
+        return eff_cap
 
     resolved_var_share = max(0.0, min(1.0, 1.0 - (sigma_nowcast / eff_prior) ** 2))
 
@@ -597,14 +651,14 @@ def compute_kalman_nowcast_weight(
     diurnal_progress = max(0.0, min(1.0, 1.0 - (hours_left / total_to_peak)))
 
     obs_ramp = min(1.0, obs_count / 4.0)
-    # Morning (~1 obs far before peak): w ~ 0.05..0.15 (Prior keeps 85-95%); peak/post-peak: w -> 0.78..1.00
+    # Morning (~1 obs far before peak): w ~ 0.05..0.15 (Prior keeps 85-95%); peak/post-peak: w -> 0.78..eff_cap
     structural_ramp = obs_ramp * (0.12 + 0.78 * (diurnal_progress ** 1.5))
     if soft_early_ramp and hours_left > 6.0 and lock_probability < 0.85:
         eff_resolved = resolved_var_share * diurnal_progress
         early_cap = 0.15 if hours_left >= 10.0 else (0.15 + 0.30 * (10.0 - hours_left) / 4.0)
         raw_w = max(eff_resolved, structural_ramp, float(lock_probability))
-        return max(0.05, min(early_cap, raw_w))
-    return max(0.05, min(1.0, max(resolved_var_share, structural_ramp, float(lock_probability))))
+        return max(0.05, min(eff_cap, early_cap, raw_w))
+    return max(0.05, min(eff_cap, max(resolved_var_share, structural_ramp, float(lock_probability))))
 
 
 def blend_prior_and_nowcast_probs(

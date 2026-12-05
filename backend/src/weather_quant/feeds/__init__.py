@@ -12,8 +12,10 @@ from weather_quant.feeds.noaa_text import (
 from weather_quant.feeds.nws_point import NwsPointForecastClient, parse_nws_forecast_periods
 from weather_quant.feeds.previous_runs import PreviousRunsArchiveFetcher
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
+from weather_quant.feeds.taf import AviationWeatherTafClient, parse_taf_payload
 
 __all__ = [
+    "AviationWeatherTafClient",
     "DwdMosmixClient",
     "ExternalMosFeedHub",
     "ExternalMosForecast",
@@ -27,4 +29,5 @@ __all__ = [
     "parse_nbm_nbp_bulletin",
     "parse_noaa_text_bulletin",
     "parse_nws_forecast_periods",
+    "parse_taf_payload",
 ]

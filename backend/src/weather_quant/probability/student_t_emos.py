@@ -334,6 +334,7 @@ def extract_phys_ai_family_means(
     raw_extremes_c: Sequence[float],
     nwp_weights: tuple[float, float, float],
     model_weights: Mapping[str, float] | None = None,
+    extra_highres_models: Sequence[str] = (),
 ) -> tuple[float, float | None, float | None, float, float]:
     """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
@@ -353,7 +354,8 @@ def extract_phys_ai_family_means(
         return mu_old3, None, None, im_var, raw_mean
 
     w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
-    mu_hr = _weighted_shadow_family_mean(shadow_extremes, HIGHRES_SHADOW_MODELS, w_map)
+    hr_pool = (*HIGHRES_SHADOW_MODELS, *extra_highres_models) if extra_highres_models else HIGHRES_SHADOW_MODELS
+    mu_hr = _weighted_shadow_family_mean(shadow_extremes, hr_pool, w_map)
     mu_ai = _weighted_shadow_family_mean(shadow_extremes, AI_SHADOW_MODELS, w_map)
     return mu_old3, mu_hr, mu_ai, im_var, raw_mean
 
@@ -369,6 +371,7 @@ def compute_phys_ai_mean_and_var(
     nwp_weights: tuple[float, float, float],
     family_weights: tuple[float, float, float],
     model_weights: Mapping[str, float] | None = None,
+    extra_highres_models: Sequence[str] = (),
 ) -> tuple[float, float, float, bool]:
     """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
     mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
@@ -380,6 +383,7 @@ def compute_phys_ai_mean_and_var(
         raw_extremes_c=raw_extremes_c,
         nwp_weights=nwp_weights,
         model_weights=model_weights,
+        extra_highres_models=extra_highres_models,
     )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
@@ -638,7 +642,7 @@ def compute_debiased_family_details(
 
 @dataclass(frozen=True)
 class PerModelDebiasResult:
-    """Result of v4.3 per-model EWMA debiasing with clean convective HighRes and MOS separation."""
+    """Result of v4.3/v4.4 per-model EWMA debiasing with clean convective HighRes and MOS separation."""
 
     debiased_mean_c: float
     fam_var: float | None
@@ -651,6 +655,51 @@ class PerModelDebiasResult:
     debiased_ai_c: float | None
     debiased_syn_c: float | None = None
     debiased_mos_c: float | None = None
+    mos_bias_c: float | None = None
+    model_biases_c: dict[str, float] | None = None
+
+
+def compute_horizon_adjusted_family_weights(
+    base_weights: Sequence[float],
+    hours_to_peak: float | None,
+    *,
+    has_mos: bool = False,
+) -> tuple[float, ...]:
+    """Shift family weight smoothly toward fresh mesoscale HighRes + MOS as lead time drops below 24h."""
+    raw = [max(0.0, float(x)) for x in base_weights[:4]]
+    if len(raw) < 3:
+        raw = [0.50, 0.25, 0.25]
+    tot0 = sum(raw)
+    norm = [x / tot0 for x in raw] if tot0 > _EPS else ([0.40, 0.25, 0.25, 0.10] if len(raw) == 4 else [0.50, 0.25, 0.25])
+    if hours_to_peak is None or float(hours_to_peak) >= 24.0:
+        return tuple(norm)
+
+    urgency = max(0.0, min(1.0, (24.0 - float(hours_to_peak)) / 18.0))
+    w_old3 = norm[0]
+    w_hr = norm[1]
+    w_ai = norm[2]
+    has_4th = len(norm) >= 4
+    w_mos = norm[3] if has_4th else 0.0
+
+    hr_boost = 0.12 * urgency
+    mos_boost = 0.08 * urgency if (has_4th and has_mos) else 0.0
+    total_boost = hr_boost + mos_boost
+    slow_sum = w_old3 + w_ai
+    if slow_sum > _EPS:
+        scale_slow = max(0.25, (slow_sum - total_boost) / slow_sum)
+        w_old3_new = max(0.02, w_old3 * scale_slow)
+        w_ai_new = max(0.02, w_ai * scale_slow)
+    else:
+        w_old3_new = w_old3
+        w_ai_new = w_ai
+    w_hr_new = w_hr + hr_boost
+    if has_4th:
+        w_mos_new = w_mos + mos_boost
+        adj = [w_old3_new, w_hr_new, w_ai_new, w_mos_new]
+    else:
+        adj = [w_old3_new, w_hr_new, w_ai_new]
+    adj_sum = sum(adj)
+    return tuple(x / adj_sum for x in adj)
 
 
 def _ewma_shadow_model_bias(
@@ -716,6 +765,7 @@ def compute_debiased_per_model_details(
     strict_temporal: bool = False,
     use_robust_t_location: bool = True,
     location_nu: float = 6.0,
+    extra_highres_models: Sequence[str] = (),
 ) -> PerModelDebiasResult:
     """Debias each physical/AI model independently before clean family aggregation.
 
@@ -761,6 +811,8 @@ def compute_debiased_per_model_details(
     )
     d_old3 = float(mu_old3) + b_old3
 
+    model_biases_c: dict[str, float] = {}
+
     def _agg_pool(pool_models: Sequence[str]) -> tuple[float | None, float | None, float | None]:
         raw_num = 0.0
         deb_num = 0.0
@@ -780,6 +832,7 @@ def compute_debiased_per_model_details(
                 use_robust_t_location=use_robust_t_location,
                 location_nu=location_nu,
             )
+            model_biases_c[str(m_name)] = b_m
             fval = float(val)
             raw_num += w * fval
             deb_num += w * (fval + b_m)
@@ -790,17 +843,25 @@ def compute_debiased_per_model_details(
         deb_m = deb_num / den
         return raw_m, deb_m, (deb_m - raw_m)
 
-    raw_hr, d_hr, b_hr = _agg_pool(CONVECTIVE_HIGHRES_MODELS)
+    seen_hr: set[str] = set()
+    hr_pool: list[str] = []
+    for m_name in (*CONVECTIVE_HIGHRES_MODELS, *extra_highres_models):
+        if m_name not in seen_hr:
+            seen_hr.add(m_name)
+            hr_pool.append(m_name)
+    raw_hr, d_hr, b_hr = _agg_pool(hr_pool)
     raw_ai, d_ai, b_ai = _agg_pool(AI_SHADOW_MODELS)
     raw_mos: float | None = None
     d_mos: float | None = None
+    b_mos: float | None = None
     if w_mos > _EPS:
-        raw_mos, d_mos, _ = _agg_pool(MOS_SHADOW_MODELS)
+        raw_mos, d_mos, b_mos = _agg_pool(MOS_SHADOW_MODELS)
     raw_syn: float | None = None
     d_syn: float | None = None
     b_syn: float | None = None
     if d_hr is None and d_mos is None:
-        raw_syn, d_syn, b_syn = _agg_pool(SYNOPTIC_SHADOW_MODELS)
+        syn_pool = tuple(m for m in SYNOPTIC_SHADOW_MODELS if m not in seen_hr)
+        raw_syn, d_syn, b_syn = _agg_pool(syn_pool)
 
     # Protect against coarse-grid terrain outliers in Old3 (e.g., Alpine/coastal cells like LIMC)
     # when both HighRes and AI agree closely against an extreme Old3 excursion.
@@ -869,6 +930,8 @@ def compute_debiased_per_model_details(
         debiased_ai_c=d_ai,
         debiased_syn_c=d_syn,
         debiased_mos_c=d_mos,
+        mos_bias_c=b_mos,
+        model_biases_c=model_biases_c or None,
     )
 
 
@@ -1363,27 +1426,51 @@ def compute_external_mos_posterior(
     mos_anchor_weight: float = 0.30,
     sigma_shrink_strength: float = 0.0,
     skip_nbm_anchor: bool = False,
+    local_date: date | None = None,
+    use_lamp_taf_anchors: bool = False,
+    hours_to_close: float | None = None,
+    region: str | None = None,
 ) -> tuple[float, float]:
-    """Blend external $0 MOS anchors and contract sigma_c smoothly on MOS/EMOS agreement.
+    """Blend external $0 MOS/TAF/LAMP anchors and contract sigma_c smoothly on agreement.
 
     Returns ``(anchor_shift_c, sigma_scale_factor)``.
     """
     if mos_anchor_weight <= 0.0 or not isinstance(ensemble.metadata, dict):
         return 0.0, 1.0
     meta = ensemble.metadata
+    by_date = meta.get("mos_anchors_by_date")
+    if local_date is not None and isinstance(by_date, dict) and by_date:
+        day_meta = by_date.get(local_date.isoformat())
+        if not isinstance(day_meta, dict) or not day_meta:
+            return 0.0, 1.0
+        src_meta = day_meta
+    else:
+        src_meta = meta
+
     pol_tag = "high" if polarity == Polarity.HIGHEST else "low"
     suffix = f"{pol_tag}_c"
     nbm_candidates = ("nbp",) if skip_nbm_anchor else ("nbp", "nbm")
-    prefix_groups: tuple[tuple[str, ...], ...] = (("mosmix",), nbm_candidates, ("nws_point",))
+    if use_lamp_taf_anchors:
+        prefix_list: list[tuple[str, ...]] = [("mosmix",), nbm_candidates]
+        if hours_to_close is None or float(hours_to_close) <= 30.0:
+            prefix_list.append(("lamp",))
+        prefix_list.append(("taf",))
+        prefix_list.append(("nws_point",))
+        prefix_groups: tuple[tuple[str, ...], ...] = tuple(prefix_list)
+    else:
+        prefix_groups = (("mosmix",), nbm_candidates, ("nws_point",))
 
-    entries: list[tuple[float, float | None]] = []
+    default_unc_by_pref: dict[str, float] = (
+        {"lamp": 0.85, "taf": 0.90, "nws_point": 1.25} if use_lamp_taf_anchors else {}
+    )
+    entries: list[tuple[str, float, float | None]] = []
     for group in prefix_groups:
         for pref in group:
-            raw_v = meta.get(f"{pref}_{pol_tag}_p50_c") if pref == "nbp" else None
+            raw_v = src_meta.get(f"{pref}_{pol_tag}_p50_c") if pref == "nbp" else None
             if raw_v is None:
-                raw_v = meta.get(f"{pref}_{suffix}")
+                raw_v = src_meta.get(f"{pref}_{suffix}")
             if raw_v is None and polarity == Polarity.HIGHEST:
-                raw_v = meta.get(f"{pref}_extreme_c")
+                raw_v = src_meta.get(f"{pref}_extreme_c")
             if raw_v is None:
                 continue
             try:
@@ -1395,8 +1482,8 @@ def compute_external_mos_posterior(
 
             unc_val: float | None = None
             if pref == "nbp":
-                raw_p10 = meta.get(f"nbp_{pol_tag}_p10_c")
-                raw_p90 = meta.get(f"nbp_{pol_tag}_p90_c")
+                raw_p10 = src_meta.get(f"nbp_{pol_tag}_p10_c")
+                raw_p90 = src_meta.get(f"nbp_{pol_tag}_p90_c")
                 if raw_p10 is not None and raw_p90 is not None:
                     try:
                         p10_f, p90_f = float(raw_p10), float(raw_p90)
@@ -1406,7 +1493,7 @@ def compute_external_mos_posterior(
                     except (TypeError, ValueError):
                         unc_val = None
             if unc_val is None:
-                raw_unc = meta.get(f"{pref}_uncertainty_c")
+                raw_unc = src_meta.get(f"{pref}_uncertainty_c")
                 if raw_unc is not None:
                     try:
                         u = float(raw_unc)
@@ -1414,16 +1501,18 @@ def compute_external_mos_posterior(
                             unc_val = u
                     except (TypeError, ValueError):
                         unc_val = None
-            entries.append((val, unc_val))
+            if unc_val is None and pref in default_unc_by_pref:
+                unc_val = default_unc_by_pref[pref]
+            entries.append((pref, val, unc_val))
             break
 
     if not entries:
         return 0.0, 1.0
 
     eff_emos_std = max(0.35, float(emos_std_c)) if emos_std_c is not None else 1.0
-    has_uncertainty = any(u is not None for _, u in entries)
+    has_uncertainty = any(u is not None for _, _, u in entries)
     if not has_uncertainty:
-        anchor_mean = sum(v for v, _ in entries) / len(entries)
+        anchor_mean = sum(v for _, v, _ in entries) / len(entries)
         eff_weight = mos_anchor_weight
     else:
         emos_var = eff_emos_std * eff_emos_std
@@ -1432,9 +1521,9 @@ def compute_external_mos_posterior(
 
         prec_sum = 0.0
         weighted_val_sum = 0.0
-        for val, unc in entries:
-            # Inflate reported E_TTT by 1.4x to account for shared NWP forecast error correlation
-            var_k = ((max(0.35, unc) * 1.4) ** 2) if unc is not None else fallback_mos_var
+        for pref, val, unc in entries:
+            corr_inf = 1.15 if (use_lamp_taf_anchors and region == "EU" and pref == "mosmix") else 1.4
+            var_k = ((max(0.35, unc) * corr_inf) ** 2) if unc is not None else fallback_mos_var
             prec_k = 1.0 / max(0.05, var_k)
             prec_sum += prec_k
             weighted_val_sum += prec_k * val

@@ -40,12 +40,14 @@ from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
+    MOS_SHADOW_MODELS,
     compute_debiased_family_details,
     compute_debiased_family_var,
     compute_debiased_per_model_details,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
     compute_external_mos_posterior,
+    compute_horizon_adjusted_family_weights,
     compute_horizon_sigma_multiplier,
     compute_phys_ai_mean_and_var,
     compute_weighted_nwp_mean_and_var,
@@ -55,6 +57,7 @@ from weather_quant.probability.student_t_emos import (
     extract_shadow_model_extremes_c,
     has_weighted_nwp_means,
     map_student_t_cdf_to_probabilities,
+    region_of_station,
     region_polarity_key,
 )
 
@@ -115,6 +118,8 @@ class PremarketLayer2State:
     old3_bias_c: float | None = None
     hr_bias_c: float | None = None
     ai_bias_c: float | None = None
+    mos_bias_c: float | None = None
+    model_biases_c: dict[str, float] | None = None
     post_blend_shift_c: float = 0.0
 
     def pit(self, actual_extreme_c: float) -> float:
@@ -452,6 +457,11 @@ class EnsembleProbabilityEngine:
         align_cloud_cover_to_day: bool = False,
         use_per_model_debias: bool = False,
         use_diurnal_censored_max: bool = False,
+        use_v4_4_calibration: bool = False,
+        include_icon_eu_in_eu_highres: bool = False,
+        use_horizon_family_weights: bool = False,
+        use_lamp_taf_anchors: bool = False,
+        max_pre_close_nowcast_weight: float = 1.0,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -486,6 +496,11 @@ class EnsembleProbabilityEngine:
         self.align_cloud_cover_to_day = bool(align_cloud_cover_to_day)
         self.use_per_model_debias = bool(use_per_model_debias)
         self.use_diurnal_censored_max = bool(use_diurnal_censored_max)
+        self.use_v4_4_calibration = bool(use_v4_4_calibration)
+        self.include_icon_eu_in_eu_highres = bool(include_icon_eu_in_eu_highres)
+        self.use_horizon_family_weights = bool(use_horizon_family_weights)
+        self.use_lamp_taf_anchors = bool(use_lamp_taf_anchors)
+        self.max_pre_close_nowcast_weight = max(0.50, min(1.0, float(max_pre_close_nowcast_weight)))
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -579,6 +594,11 @@ class EnsembleProbabilityEngine:
             align_cloud_cover_to_day=bool(cfg.get("align_cloud_cover_to_day", False)),
             use_per_model_debias=bool(cfg.get("use_per_model_debias", False)),
             use_diurnal_censored_max=bool(cfg.get("use_diurnal_censored_max", False)),
+            use_v4_4_calibration=bool(cfg.get("use_v4_4_calibration", False)),
+            include_icon_eu_in_eu_highres=bool(cfg.get("include_icon_eu_in_eu_highres", False)),
+            use_horizon_family_weights=bool(cfg.get("use_horizon_family_weights", False)),
+            use_lamp_taf_anchors=bool(cfg.get("use_lamp_taf_anchors", False)),
+            max_pre_close_nowcast_weight=float(cfg.get("max_pre_close_nowcast_weight", 1.0)),
         )
 
     def _merge_warmstart_bias(
@@ -1030,12 +1050,14 @@ class EnsembleProbabilityEngine:
                 curve_bias = eff_old3_bias
                 hr_curve_bias = layer2.hr_bias_c if layer2.hr_bias_c is not None else layer2.bias_c
                 ai_curve_bias = layer2.ai_bias_c if layer2.ai_bias_c is not None else layer2.bias_c
+                mos_curve_bias = layer2.mos_bias_c if layer2.mos_bias_c is not None else 0.0
                 old3_anchor_remove_c = (layer2.mu_c - layer2.raw_mean_c) - eff_old3_bias
                 post_blend_shift_c = layer2.post_blend_shift_c
             else:
                 curve_bias = (layer2.mu_c - layer2.raw_mean_c) if layer2 is not None else 0.0
                 hr_curve_bias = None
                 ai_curve_bias = None
+                mos_curve_bias = None
                 old3_anchor_remove_c = 0.0
                 post_blend_shift_c = 0.0
             prior_curve = build_intraday_prior_curve(
@@ -1047,11 +1069,17 @@ class EnsembleProbabilityEngine:
                 ensemble=ensemble,
                 decision_time=decision_time,
                 bias_c=curve_bias,
-                family_weights=fam_w,
+                family_weights=fam_w_full if self.use_v4_4_calibration else fam_w,
                 model_weights=self.shadow_model_weights,
                 apply_minutely_15=(not self.use_premarket_minutely_15) and (not self.use_per_model_debias),
                 hr_bias_c=hr_curve_bias,
                 ai_bias_c=ai_curve_bias,
+                mos_bias_c=mos_curve_bias,
+                per_model_biases_c=layer2.model_biases_c if (self.use_v4_4_calibration and layer2 is not None) else None,
+                use_clean_shadow_pools=self.use_v4_4_calibration,
+                include_icon_eu_in_highres=(
+                    self.include_icon_eu_in_eu_highres and region_of_station(station) == "EU"
+                ),
                 old3_anchor_remove_c=old3_anchor_remove_c,
                 post_blend_shift_c=post_blend_shift_c,
             )
@@ -1140,6 +1168,7 @@ class EnsembleProbabilityEngine:
                     latest_obs_utc=latest_obs_utc,
                     polarity=event.polarity,
                     soft_early_ramp=self.use_v4_1_censored_max,
+                    max_pre_close_weight=self.max_pre_close_nowcast_weight,
                 )
                 blended_probs = blend_prior_and_nowcast_probs(
                     prior_probs=layer2.bias_probs,
@@ -1242,6 +1271,34 @@ class EnsembleProbabilityEngine:
 
         if self.distribution_mode == "student_t_cdf":
             rp_key = region_polarity_key(station, event.polarity)
+            station_region = region_of_station(station)
+            extra_hr: tuple[str, ...] = (
+                ("icon_eu",) if (self.include_icon_eu_in_eu_highres and station_region == "EU") else ()
+            )
+            hours_to_peak: float | None = None
+            hours_to_close: float | None = None
+            if day_trajectories and day_indices:
+                n_h = len(day_indices)
+                mean_curve = [
+                    sum(traj[h] for traj in day_trajectories) / len(day_trajectories)
+                    for h in range(n_h)
+                ]
+                ext_pos = (
+                    int(np.argmax(mean_curve))
+                    if event.polarity == Polarity.HIGHEST
+                    else int(np.argmin(mean_curve))
+                )
+                raw_peak_ts = ensemble.hourly_timestamps_utc[day_indices[ext_pos]]
+                peak_utc = (
+                    raw_peak_ts if raw_peak_ts.tzinfo else raw_peak_ts.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                hours_to_peak = max(0.0, (peak_utc - decision_time).total_seconds() / 3600.0)
+                raw_end_ts = ensemble.hourly_timestamps_utc[day_indices[-1]]
+                end_day_utc = (
+                    raw_end_ts if raw_end_ts.tzinfo else raw_end_ts.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                hours_to_close = max(0.0, (end_day_utc - decision_time).total_seconds() / 3600.0)
+
             nwp_w = self.regional_nwp_weights.get(rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
             weighted_active = self.use_regional_nwp_weights and has_weighted_nwp_means(
                 ensemble, day_indices, event.polarity
@@ -1260,6 +1317,7 @@ class EnsembleProbabilityEngine:
                     nwp_weights=nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
                     family_weights=fam_w,
                     model_weights=self.shadow_model_weights,
+                    extra_highres_models=extra_hr,
                 )
             elif self.use_regional_nwp_weights:
                 w_mean_c, im_var_c, raw_mean_c = compute_weighted_nwp_mean_and_var(
@@ -1294,6 +1352,8 @@ class EnsembleProbabilityEngine:
             old3_bias_c: float | None = None
             hr_bias_c: float | None = None
             ai_bias_c: float | None = None
+            mos_bias_c: float | None = None
+            model_biases_c: dict[str, float] | None = None
             mos_shadow_used = False
             if self.use_shadow_phys_ai and shadow_active and (
                 self.use_family_variance or self.use_per_family_debias or self.use_per_model_debias
@@ -1308,15 +1368,21 @@ class EnsembleProbabilityEngine:
                     raw_extremes_c=raw_extremes_c,
                     nwp_weights=eff_nwp_w,
                     model_weights=self.shadow_model_weights,
+                    extra_highres_models=extra_hr,
                 )
                 if self.use_per_model_debias:
-                    fam_w_pm = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
+                    fam_w_pm: Sequence[float] = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
                     shadow_ext_map = extract_shadow_model_extremes_c(
                         ensemble=ensemble,
                         local_date=event.local_date,
                         station_timezone=station.timezone,
                         polarity=event.polarity,
                     )
+                    if self.use_horizon_family_weights:
+                        has_mos_shadow = any(m in shadow_ext_map for m in MOS_SHADOW_MODELS)
+                        fam_w_pm = compute_horizon_adjusted_family_weights(
+                            fam_w_pm, hours_to_peak, has_mos=has_mos_shadow
+                        )
                     pm_res = compute_debiased_per_model_details(
                         mu_old3=mu_old3_f,
                         shadow_extremes=shadow_ext_map,
@@ -1332,12 +1398,15 @@ class EnsembleProbabilityEngine:
                         strict_temporal=strict_temporal,
                         use_robust_t_location=self.use_robust_t_bias,
                         location_nu=self.student_t_df,
+                        extra_highres_models=extra_hr,
                     )
                     per_family_mu_c = pm_res.debiased_mean_c
                     per_family_bias_c = pm_res.effective_bias_c
                     old3_bias_c = pm_res.old3_bias_c
                     hr_bias_c = pm_res.hr_bias_c
                     ai_bias_c = pm_res.ai_bias_c
+                    mos_bias_c = pm_res.mos_bias_c
+                    model_biases_c = pm_res.model_biases_c
                     mos_shadow_used = pm_res.debiased_mos_c is not None
                     if self.use_family_variance:
                         fam_var = pm_res.fam_var
@@ -1436,22 +1505,7 @@ class EnsembleProbabilityEngine:
                 obs_field=obs_field,
             )
             horizon_mult = 1.0
-            if self.use_horizon_sigma_scaling and day_trajectories and day_indices:
-                n_h = len(day_indices)
-                mean_curve = [
-                    sum(traj[h] for traj in day_trajectories) / len(day_trajectories)
-                    for h in range(n_h)
-                ]
-                ext_pos = (
-                    int(np.argmax(mean_curve))
-                    if event.polarity == Polarity.HIGHEST
-                    else int(np.argmin(mean_curve))
-                )
-                raw_peak_ts = ensemble.hourly_timestamps_utc[day_indices[ext_pos]]
-                peak_utc = (
-                    raw_peak_ts if raw_peak_ts.tzinfo else raw_peak_ts.replace(tzinfo=timezone.utc)
-                ).astimezone(timezone.utc)
-                hours_to_peak = max(0.0, (peak_utc - decision_time).total_seconds() / 3600.0)
+            if self.use_horizon_sigma_scaling and hours_to_peak is not None:
                 horizon_mult = compute_horizon_sigma_multiplier(
                     hours_to_peak,
                     ref_hours=self.horizon_sigma_ref_hours,
@@ -1479,6 +1533,10 @@ class EnsembleProbabilityEngine:
                 mos_anchor_weight=self.mos_anchor_weight,
                 sigma_shrink_strength=self.mos_sigma_shrink_strength,
                 skip_nbm_anchor=mos_shadow_used,
+                local_date=event.local_date if self.use_v4_4_calibration else None,
+                use_lamp_taf_anchors=self.use_lamp_taf_anchors,
+                hours_to_close=hours_to_close,
+                region=station_region,
             )
             mu_c = base_mu_c + anchor_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale)
@@ -1527,6 +1585,8 @@ class EnsembleProbabilityEngine:
                 old3_bias_c=old3_bias_c,
                 hr_bias_c=hr_bias_c,
                 ai_bias_c=ai_bias_c,
+                mos_bias_c=mos_bias_c,
+                model_biases_c=model_biases_c,
                 post_blend_shift_c=premarket_m15_delta_c + anchor_shift_c,
             )
 

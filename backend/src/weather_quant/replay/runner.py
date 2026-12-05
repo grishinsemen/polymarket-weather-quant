@@ -78,6 +78,7 @@ from weather_quant.strategy.engine import (
     v6_1_1_multi_kelly_strict_manifest,
     v6_1_2_multi_kelly_strict_manifest,
     v6_2_multi_kelly_strict_manifest,
+    v6_3_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -698,10 +699,40 @@ async def _execute_replay_isolated(
         metars_by_station: dict[str, list[MetarObservation]] = {}
         ens_history_by_station: dict[str, list[EnsembleSnapshot]] = {}
         metar_history_by_station: dict[str, list[MetarObservation]] = {}
-        for pe in prior_ensembles:
-            ens_history_by_station.setdefault(pe.station_icao.strip().upper(), []).append(pe)
-        for pm in prior_metars:
-            metar_history_by_station.setdefault(pm.station_icao.strip().upper(), []).append(pm)
+        prior_ens_sorted = sorted(
+            (pe for pe in prior_ensembles if _ensure_utc(pe.ingested_at_utc) <= start_utc),
+            key=lambda e: (_ensure_utc(e.ingested_at_utc), e.event_id),
+        )
+        for pe in prior_ens_sorted:
+            icao_pe = pe.station_icao.strip().upper()
+            ens_history_by_station.setdefault(icao_pe, []).append(pe)
+            if pe.event_id:
+                latest_ensembles[pe.event_id] = pe
+            latest_ensembles_by_station[icao_pe] = pe
+
+        prior_met_sorted = sorted(
+            (pm for pm in prior_metars if _metar_available_at_utc(pm) <= start_utc),
+            key=_metar_available_at_utc,
+        )
+        seed_cutoff_utc = start_utc - timedelta(hours=48)
+        seen_live_metar_keys: set[tuple[str, datetime, str]] = set()
+        for pm in prior_met_sorted:
+            icao_pm = pm.station_icao.strip().upper()
+            metar_history_by_station.setdefault(icao_pm, []).append(pm)
+            if _metar_available_at_utc(pm) >= seed_cutoff_utc:
+                mk = (icao_pm, _ensure_utc(pm.observed_at_utc), pm.raw_report)
+                if mk not in seen_live_metar_keys:
+                    seen_live_metar_keys.add(mk)
+                    metars_by_station.setdefault(icao_pm, []).append(pm)
+
+        seen_settle_metar_keys: set[tuple[str, datetime, str]] = set()
+        all_metars_for_settlement: list[MetarObservation] = []
+        for sm in (*prior_met_sorted, *metars_sorted):
+            mk = (sm.station_icao.strip().upper(), _ensure_utc(sm.observed_at_utc), sm.raw_report)
+            if mk not in seen_settle_metar_keys:
+                seen_settle_metar_keys.add(mk)
+                all_metars_for_settlement.append(sm)
+        all_metars_for_settlement.sort(key=_metar_available_at_utc)
         rolling_bias_cache: dict[tuple[str, Any, Any], list[DailyBiasObservation]] = {}
         station_by_icao: dict[str, Any] = {
             ev.station.icao.strip().upper(): ev.station for ev in events_sorted
@@ -791,8 +822,11 @@ async def _execute_replay_isolated(
                 if strict_temporal:
                     assert_before_decision(m.observed_at_utc, tick_time, label="metar_observed")
                 icao_m = m.station_icao.upper()
-                metars_by_station.setdefault(icao_m, []).append(m)
-                metar_history_by_station.setdefault(icao_m, []).append(m)
+                mk = (icao_m, _ensure_utc(m.observed_at_utc), m.raw_report)
+                if mk not in seen_live_metar_keys:
+                    seen_live_metar_keys.add(mk)
+                    metars_by_station.setdefault(icao_m, []).append(m)
+                    metar_history_by_station.setdefault(icao_m, []).append(m)
                 for ev_id in events_by_icao.get(icao_m, ()):
                     dirty_events.add(ev_id)
                 metar_arrived = True
@@ -974,7 +1008,14 @@ async def _execute_replay_isolated(
                                 is not None
                             ):
                                 premarket_eval[event.event_id] = obs
-                    latest_routine = station_metars[-1] if station_metars else None
+                    latest_routine = next(
+                        (
+                            m
+                            for m in reversed(station_metars)
+                            if m.is_routine and not m.raw_report.strip().upper().startswith("SPECI")
+                        ),
+                        None,
+                    )
                     tick_res = await engine.tick_event(event, event_prob, event_books, latest_routine)
                     buy_fills_now = [f for f in tick_res.fills if f.side == "BUY"]
                     new_entry_order_ids: list[str] = []
@@ -1022,7 +1063,7 @@ async def _execute_replay_isolated(
                         )
 
             if metar_arrived or newly_expired:
-                await _settle_expired_events(store, events_sorted, metars_sorted, tick_time)
+                await _settle_expired_events(store, events_sorted, all_metars_for_settlement, tick_time)
 
             portfolio = await engine.portfolio(model_version=model_rec.model_version)
             peak_equity = max(peak_equity, portfolio.equity_usd)
@@ -1059,7 +1100,7 @@ async def _execute_replay_isolated(
 
         # Final settlement check at dataset_end_utc
         clock.set(end_utc)
-        await _settle_expired_events(store, events_sorted, metars_sorted, end_utc)
+        await _settle_expired_events(store, events_sorted, all_metars_for_settlement, end_utc)
 
         final_portfolio = await engine.portfolio(model_version=model_rec.model_version)
         peak_equity = max(peak_equity, final_portfolio.equity_usd)
@@ -1128,8 +1169,8 @@ async def _execute_replay_isolated(
         fill_rate = round(len(filled_order_ids) / denom_orders, 6) if denom_orders > 0 else 0.0
 
         avg_clv = round(sum(c.clv for c in clvs) / len(clvs), 6) if clvs else 0.0
-        legacy_brier = _compute_brier_score(events_sorted, latest_probs, metars_sorted, end_utc)
-        legacy_log_loss = _compute_log_loss(events_sorted, latest_probs, metars_sorted, end_utc)
+        legacy_brier = _compute_brier_score(events_sorted, latest_probs, all_metars_for_settlement, end_utc)
+        legacy_log_loss = _compute_log_loss(events_sorted, latest_probs, all_metars_for_settlement, end_utc)
 
         net_pnl = round(final_portfolio.equity_usd - strategy_rec.reference_bankroll, 6)
         net_return_pct = (
@@ -1417,13 +1458,36 @@ def load_replay_archive_inputs(
             dedupe_by="station_day",
             keep="latest" if use_freshest_premarket else "earliest",
         )
+        recent_ens_start = max(prior_start, resolved_start - timedelta(hours=36))
+        recent_prior_ens = archive_store.read_ensemble_snapshots(
+            start_utc=recent_ens_start,
+            end_utc=prior_end,
+            dedupe_by_station_fetch=True,
+        )
         prior_met = archive_store.read_metar_observations(
             start_utc=prior_start,
             end_utc=prior_end,
         )
         if icaos:
             prior_ens = [e for e in prior_ens if e.station_icao.upper() in icaos]
+            recent_prior_ens = [e for e in recent_prior_ens if e.station_icao.upper() in icaos]
             prior_met = [m for m in prior_met if m.station_icao.upper() in icaos]
+        merged_prior_ens: dict[tuple[str, datetime, datetime], EnsembleSnapshot] = {}
+        for e in prior_ens:
+            ek = (
+                e.station_icao.strip().upper(),
+                _ensure_utc(e.fetched_at_utc),
+                _ensure_utc(e.ingested_at_utc),
+            )
+            merged_prior_ens[ek] = e
+        for e in recent_prior_ens:
+            ek = (
+                e.station_icao.strip().upper(),
+                _ensure_utc(e.fetched_at_utc),
+                _ensure_utc(e.ingested_at_utc),
+            )
+            merged_prior_ens[ek] = e
+        prior_ens = sorted(merged_prior_ens.values(), key=lambda e: _ensure_utc(e.ingested_at_utc))
 
     return book_scan, all_ensembles, all_metars, prior_ens, prior_met, resolved_start, resolved_end
 
@@ -1661,6 +1725,7 @@ async def run_experiment_replay(
                 v6_1_1_multi_kelly_strict_manifest(),
                 v6_1_2_multi_kelly_strict_manifest(),
                 v6_2_multi_kelly_strict_manifest(),
+                v6_3_multi_kelly_strict_manifest(),
             )
         }
         strategy_rec = builtin_strategies.get(strategy_version)

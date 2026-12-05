@@ -39,6 +39,7 @@ from weather_quant.domain.models import (
     MetarObservation,
     OrderBookSnapshot,
     OrderLevel,
+    Polarity,
     PortfolioSummary,
     PositionRecord,
     SignalCard,
@@ -313,6 +314,11 @@ class StrategyParams(BaseModel):
     # V6.2 P2 fixes: prevent taker anti-selection on distorted books & account taker fees in Kelly
     require_valid_market_shrinkage_for_taker: bool = False
     account_fees_in_kelly: bool = False
+    # V6.3 P3 Maker-First & anti-Winner's-Curse concentration controls
+    taker_forbid_premarket_highest: bool = False
+    market_shrinkage_premarket_highest: float | None = None
+    max_trades_per_event: int | None = None
+    max_event_exposure_usd: float | None = None
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -612,6 +618,40 @@ def v6_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> 
             "taker_max_spread": 0.05,
             "require_valid_market_shrinkage_for_taker": True,
             "account_fees_in_kelly": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3 ``kelly-multi-strict-v6.3``: Maker-First & anti-Winner's-Curse guards (Phase P3)."""
+    v6_2_cfg = dict(v6_2_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3",
+        description=(
+            "V6.3 Phase P3: Maker-First execution (forbids IOC taker on Premarket HIGHEST, sniper taker "
+            "net_edge>=0.11 & spread<=0.04), anti-anomaly 0.18, Premarket HIGHEST shrinkage=0.30, "
+            "max_trades_per_event=2, max_event_exposure_usd=$6.0"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_2_cfg,
+            "taker_min_net_edge": 0.11,
+            "taker_max_spread": 0.04,
+            "taker_forbid_premarket_highest": True,
+            "max_anomaly_divergence": 0.18,
+            "market_shrinkage_premarket_highest": 0.30,
+            "max_trades_per_event": 2,
+            "max_event_exposure_usd": 6.0,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -1590,6 +1630,39 @@ class StrategyStore:
             as_of_utc=now,
         )
 
+    async def count_event_buy_entries(
+        self,
+        event_id: str,
+        *,
+        model_version: str | None = None,
+        strategy_version: str | None = None,
+    ) -> int:
+        """Count distinct BUY entry order IDs (filled + currently resting) on *event_id*."""
+        clauses_f = ["event_id = ?", "side = 'BUY'"]
+        params_f: list[Any] = [event_id]
+        clauses_o = ["event_id = ?", "side = 'BUY'", "status IN ('OPEN', 'PARTIALLY_FILLED')"]
+        params_o: list[Any] = [event_id]
+        if model_version is not None:
+            clauses_f.append("model_version = ?")
+            params_f.append(model_version)
+            clauses_o.append("model_version = ?")
+            params_o.append(model_version)
+        if strategy_version is not None:
+            clauses_f.append("strategy_version = ?")
+            params_f.append(strategy_version)
+            clauses_o.append("strategy_version = ?")
+            params_o.append(strategy_version)
+        sql = (
+            "SELECT COUNT(DISTINCT oid) AS c FROM ("
+            f"SELECT order_id AS oid FROM fills WHERE {' AND '.join(clauses_f)} "
+            "UNION "
+            f"SELECT order_id AS oid FROM orders WHERE {' AND '.join(clauses_o)}"
+            ")"
+        )
+        async with self.db.conn.execute(sql, (*params_f, *params_o)) as cur:
+            row = await cur.fetchone()
+        return int(row["c"]) if row is not None and row["c"] is not None else 0
+
 
 # --------------------------------------------------------------------------------------------
 # Engine
@@ -2033,6 +2106,7 @@ class StrategyEngine:
         }
         label_by_bucket = {b.bucket_id: b.label for b in event.buckets}
         bucket_by_id = {b.bucket_id: b for b in event.buckets}
+        intraday = self._is_intraday(event, latest_metar, now)
 
         # Optional V2 Bayesian shrinkage toward de-vigged two-sided CLOB midpoints
         market_shrinkage_valid = True
@@ -2049,6 +2123,12 @@ class StrategyEngine:
                 if event.station.country.strip().upper() == "US"
                 else self.params.market_shrinkage_intl
             )
+            if (
+                not intraday
+                and event.polarity == Polarity.HIGHEST
+                and self.params.market_shrinkage_premarket_highest is not None
+            ):
+                lam = max(lam, self.params.market_shrinkage_premarket_highest)
             valid_shrink_idx = [
                 i
                 for i in range(len(event.buckets))
@@ -2078,7 +2158,6 @@ class StrategyEngine:
         close_at = settlement_close_utc(event)
         in_cutoff = now >= close_at - timedelta(minutes=self.manifest.cutoff_minutes_before_settlement)
         paused = await self.store.is_paused()
-        intraday = self._is_intraday(event, latest_metar, now)
         speci_triggered = (
             speci_alert is not None
             and speci_alert.station_icao.strip().upper() == event.station.icao.strip().upper()
@@ -2360,6 +2439,11 @@ class StrategyEngine:
                 or not self.params.require_valid_market_shrinkage_for_taker
                 or not self.params.enable_market_shrinkage
             )
+            taker_phase_ok = not (
+                self.params.taker_forbid_premarket_highest
+                and not intraday
+                and event.polarity == Polarity.HIGHEST
+            )
             if self.params.enable_buy_yes:
                 allow_taker_yes = (
                     "NO" not in held_sides
@@ -2367,6 +2451,7 @@ class StrategyEngine:
                     and not speci_triggered
                     and not self.params.taker_no_only
                     and taker_shrinkage_ok
+                    and taker_phase_ok
                 )
                 taker_yes = (
                     self._evaluate_taker_buy(
@@ -2446,7 +2531,7 @@ class StrategyEngine:
                         max_price=self.params.max_buy_no_price,
                         min_net_edge=req_taker_no_edge,
                     )
-                    if (not in_blackout and not speci_triggered and taker_shrinkage_ok)
+                    if (not in_blackout and not speci_triggered and taker_shrinkage_ok and taker_phase_ok)
                     else None
                 )
                 if taker_no is not None:
@@ -2612,6 +2697,26 @@ class StrategyEngine:
             await self._skip(result, event, cand.bucket_id, [R_RESTING], cand.model_version)
             return
 
+        if self.params.max_trades_per_event is not None:
+            event_buy_count = await self.store.count_event_buy_entries(
+                event.event_id,
+                model_version=cand.model_version,
+                strategy_version=m.strategy_version,
+            )
+            if event_buy_count >= self.params.max_trades_per_event:
+                await self._skip(
+                    result,
+                    event,
+                    cand.bucket_id,
+                    [R_CITY_CAP],
+                    cand.model_version,
+                    {
+                        "event_trades": event_buy_count,
+                        "max_trades_per_event": self.params.max_trades_per_event,
+                    },
+                )
+                return
+
         per_bucket, total = await self.store.commitments(
             model_version=cand.model_version,
             strategy_version=m.strategy_version,
@@ -2634,10 +2739,15 @@ class StrategyEngine:
             if kelly_usd_override is not None
             else (m.kelly_fraction * f_star * m.reference_bankroll * max(0.0, min(1.0, kelly_multiplier)))
         )
+        eff_event_cap_usd = (
+            min(m.max_city_exposure_usd, self.params.max_event_exposure_usd)
+            if self.params.max_event_exposure_usd is not None
+            else m.max_city_exposure_usd
+        )
         caps = {
             R_KELLY_SMALL: kelly_target_usd,
             R_BUCKET_CAP: m.max_bucket_usd - bucket_committed,
-            R_CITY_CAP: m.max_city_exposure_usd - city_committed,
+            R_CITY_CAP: eff_event_cap_usd - city_committed,
         }
         if phase == PHASE_PREMARKET:
             caps[R_RESERVE] = cash - reserve

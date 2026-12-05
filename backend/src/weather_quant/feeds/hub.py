@@ -15,6 +15,7 @@ from weather_quant.feeds.models import ExternalMosForecast
 from weather_quant.feeds.mosmix import DwdMosmixClient
 from weather_quant.feeds.noaa_text import NoaaTextMosClient
 from weather_quant.feeds.nws_point import NwsPointForecastClient
+from weather_quant.feeds.taf import AviationWeatherTafClient
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class ExternalMosFeedHub:
         self._nws = NwsPointForecastClient(client=client, clock=self._clock, timeout_seconds=10.0)
         self._iem = IemMosClient(client=client, clock=self._clock, timeout_seconds=15.0)
         self._noaa = NoaaTextMosClient(client=client, clock=self._clock, timeout_seconds=25.0)
+        self._taf = AviationWeatherTafClient(client=client, clock=self._clock, timeout_seconds=10.0)
         self._cache: dict[tuple[str, date], tuple[datetime, dict[str, float]]] = {}
 
     async def get_anchors(
@@ -94,6 +96,11 @@ class ExternalMosFeedHub:
                 prefix="mosmix",
                 coro=self._mosmix.fetch_forecast(station, local_date),
             )
+        await self._collect_source(
+            anchors,
+            prefix="taf",
+            coro=self._taf.fetch_forecast(station, local_date),
+        )
 
         self._cache[key] = (now_utc, dict(anchors))
         return anchors
@@ -187,18 +194,17 @@ class ExternalMosFeedHub:
 
 
 def apply_date_mos_anchors(ensemble: EnsembleSnapshot, local_date: date) -> EnsembleSnapshot:
-    """Project date-specific ``mos_anchors_by_date`` onto top-level ``ensemble.metadata``."""
+    """Project date-specific ``mos_anchors_by_date`` onto top-level ``ensemble.metadata`` without cross-date leaks."""
     meta = ensemble.metadata or {}
     by_date = meta.get("mos_anchors_by_date")
-    if not isinstance(by_date, dict):
-        return ensemble
-    anchors = by_date.get(local_date.isoformat())
-    if not isinstance(anchors, dict) or not anchors:
+    if not isinstance(by_date, dict) or not by_date:
         return ensemble
     merged = {
         k: v
         for k, v in meta.items()
-        if not k.startswith(("mosmix_", "nbm_", "nws_point_", "lamp_", "nbp_"))
+        if not k.startswith(("mosmix_", "nbm_", "nws_point_", "lamp_", "nbp_", "taf_"))
     }
-    merged.update(anchors)
+    anchors = by_date.get(local_date.isoformat())
+    if isinstance(anchors, dict) and anchors:
+        merged.update(anchors)
     return ensemble.model_copy(update={"metadata": merged})

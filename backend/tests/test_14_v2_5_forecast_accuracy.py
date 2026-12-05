@@ -135,9 +135,11 @@ async def test_external_mos_feed_hub_caches_and_isolates_upstream_errors() -> No
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         hub = ExternalMosFeedHub(clock=clock, client=client, refresh_minutes=60, enabled=True)
         a1 = await hub.get_anchors(eddm, date(2026, 11, 26))
+        calls_after_first = calls
         a2 = await hub.get_anchors(eddm, date(2026, 11, 26))
 
-    assert calls == 1  # second call served from cache
+    assert calls_after_first == 2  # mosmix + taf attempted once; upstream taf error isolated
+    assert calls == calls_after_first  # second call served strictly from cache
     assert a1["mosmix_high_c"] == pytest.approx(14.0, abs=0.05)
     assert a2 == a1
 
