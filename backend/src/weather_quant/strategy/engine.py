@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
-from weather_quant.clob.fees import calculate_net_edge
+from weather_quant.clob.fees import calculate_net_edge, calculate_order_fee_usd
 from weather_quant.domain.clock import Clock, ensure_utc
 from weather_quant.metar.parser import SpeciCancelAlert
 from weather_quant.strategy.kelly import (
@@ -310,6 +310,9 @@ class StrategyParams(BaseModel):
     modal_no_kelly_multiplier: float = 1.0
     modal_no_include_neighbors: bool = False
     account_entry_fee_in_profit_take: bool = False
+    # V6.2 P2 fixes: prevent taker anti-selection on distorted books & account taker fees in Kelly
+    require_valid_market_shrinkage_for_taker: bool = False
+    account_fees_in_kelly: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -572,6 +575,43 @@ def v6_1_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
             "modal_no_kelly_multiplier": 0.5,
             "profit_take_min_profit": 0.04,
             "account_entry_fee_in_profit_take": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.2 ``kelly-multi-strict-v6.2``: Phase P2 fixes (S1 anti-selection, S3 NO band, S4 Kelly fee pricing)."""
+    v6_1_2_cfg = dict(v6_1_2_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.2",
+        description=(
+            "V6.2 Phase P2: restores positive-CLV NO band [0.58, 0.86], fixes US taker anti-selection "
+            "(require_valid_market_shrinkage_for_taker + aligned shrinkage=0.25/anomaly=0.24/taker_edge=0.09/"
+            "taker_max_spread=0.05), accounts taker fees in Multi-Outcome Kelly, modal NO guard 0.12 / 0.35x"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_1_2_cfg,
+            "min_buy_no_price": 0.58,
+            "max_buy_no_price": 0.86,
+            "modal_no_min_edge": 0.12,
+            "modal_no_kelly_multiplier": 0.35,
+            "market_shrinkage_us": 0.25,
+            "max_anomaly_divergence": 0.24,
+            "taker_min_net_edge": 0.09,
+            "taker_max_spread": 0.05,
+            "require_valid_market_shrinkage_for_taker": True,
+            "account_fees_in_kelly": True,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -1995,6 +2035,7 @@ class StrategyEngine:
         bucket_by_id = {b.bucket_id: b for b in event.buckets}
 
         # Optional V2 Bayesian shrinkage toward de-vigged two-sided CLOB midpoints
+        market_shrinkage_valid = True
         if self.params.enable_market_shrinkage and event.buckets:
             raw_probs = [
                 0.0 if (prob_by_bucket.get(b.bucket_id) is None or prob_by_bucket[b.bucket_id].is_impossible)
@@ -2008,6 +2049,21 @@ class StrategyEngine:
                 if event.station.country.strip().upper() == "US"
                 else self.params.market_shrinkage_intl
             )
+            valid_shrink_idx = [
+                i
+                for i in range(len(event.buckets))
+                if mids[i] is not None
+                and spreads[i] is not None
+                and float(spreads[i]) <= 0.06 + _EPS  # type: ignore[arg-type]
+                and float(mids[i]) >= 0.0  # type: ignore[arg-type]
+            ]
+            valid_mid_sum = sum(float(mids[i]) for i in valid_shrink_idx)  # type: ignore[arg-type]
+            if len(valid_shrink_idx) < 2 or valid_mid_sum <= _EPS:
+                market_shrinkage_valid = False
+            elif len(valid_shrink_idx) == len(event.buckets) and (
+                valid_mid_sum < 0.95 or valid_mid_sum > 1.08
+            ):
+                market_shrinkage_valid = False
             shrunk = shrink_probabilities_to_market(raw_probs, mids, spreads, lambda_mkt=lam)
             for idx, b in enumerate(event.buckets):
                 if b.bucket_id in prob_by_bucket and not prob_by_bucket[b.bucket_id].is_impossible:
@@ -2299,12 +2355,18 @@ class StrategyEngine:
                     {"raw_fair": raw_fair_yes, "shrunk_fair": fair_yes, "midpoint": book.midpoint},
                 )
                 continue
+            taker_shrinkage_ok = (
+                market_shrinkage_valid
+                or not self.params.require_valid_market_shrinkage_for_taker
+                or not self.params.enable_market_shrinkage
+            )
             if self.params.enable_buy_yes:
                 allow_taker_yes = (
                     "NO" not in held_sides
                     and not in_blackout
                     and not speci_triggered
                     and not self.params.taker_no_only
+                    and taker_shrinkage_ok
                 )
                 taker_yes = (
                     self._evaluate_taker_buy(
@@ -2384,7 +2446,7 @@ class StrategyEngine:
                         max_price=self.params.max_buy_no_price,
                         min_net_edge=req_taker_no_edge,
                     )
-                    if (not in_blackout and not speci_triggered)
+                    if (not in_blackout and not speci_triggered and taker_shrinkage_ok)
                     else None
                 )
                 if taker_no is not None:
@@ -2476,10 +2538,16 @@ class StrategyEngine:
             for c in candidates:
                 pos_i = b_idx_map.get(c.bucket_id)
                 if pos_i is not None:
+                    eff_kelly_px = c.limit
+                    if self.params.account_fees_in_kelly and not c.post_only:
+                        fee_per_sh = calculate_order_fee_usd(
+                            c.limit, 1.0, is_maker=False, event=event
+                        )
+                        eff_kelly_px = min(0.99, c.limit + fee_per_sh)
                     if c.outcome_side == "YES":
-                        yes_px[pos_i] = c.limit
+                        yes_px[pos_i] = eff_kelly_px
                     else:
-                        no_px[pos_i] = c.limit
+                        no_px[pos_i] = eff_kelly_px
             yes_fracs, no_fracs = solve_multi_outcome_kelly(
                 post_probs,
                 yes_px,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -56,6 +57,28 @@ DEFAULT_REGIONAL_FAMILY_HET_VAR: dict[str, tuple[float, float, float]] = {
 }
 
 AI_SHADOW_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
+# Pure 1.3-3km convection-allowing physical NWP models (never mixed with statistical MOS or 10-55km globals)
+CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
+    "gfs_hrrr",
+    "gem_hrdps_continental",
+    "ukmo_uk_deterministic_2km",
+    "icon_d2",
+    "meteofrance_arome_france",
+    "knmi_harmonie_arome_europe",
+    "jma_msm",
+)
+# Statistical MOS models present in shadow_models (handled separately via MOS pool to avoid double counting)
+MOS_SHADOW_MODELS: tuple[str, ...] = ("ncep_nbm_conus",)
+# Coarser 10-55km regional/global synoptic models (used only as fallback when no convective HighRes exists)
+SYNOPTIC_SHADOW_MODELS: tuple[str, ...] = (
+    "icon_eu",
+    "meteofrance_arpege_europe",
+    "ukmo_global_deterministic_10km",
+    "gem_global",
+    "kma_gdps",
+    "meteofrance_arpege_world",
+    "jma_gsm",
+)
 HIGHRES_SHADOW_MODELS: tuple[str, ...] = (
     "gfs_hrrr",
     "ncep_nbm_conus",
@@ -613,6 +636,242 @@ def compute_debiased_family_details(
     return debiased_mean, fam_var, (debiased_mean - raw_blended), b_old3, b_hr, b_ai
 
 
+@dataclass(frozen=True)
+class PerModelDebiasResult:
+    """Result of v4.3 per-model EWMA debiasing with clean convective HighRes and MOS separation."""
+
+    debiased_mean_c: float
+    fam_var: float | None
+    effective_bias_c: float
+    old3_bias_c: float
+    hr_bias_c: float | None
+    ai_bias_c: float | None
+    debiased_old3_c: float
+    debiased_hr_c: float | None
+    debiased_ai_c: float | None
+    debiased_syn_c: float | None = None
+    debiased_mos_c: float | None = None
+
+
+def _ewma_shadow_model_bias(
+    station_valid: Sequence[Any],
+    global_valid: Sequence[Any],
+    *,
+    model_name: str,
+    event_local_date: date,
+    half_life_days: float,
+    shrinkage_days: float,
+    use_robust_t_location: bool = True,
+    location_nu: float = 6.0,
+) -> float:
+    """Compute per-model EWMA station bias from ``obs.shadow_extremes_c[model_name]``."""
+    hl = max(1.0, float(half_life_days))
+    g_errs: list[float] = []
+    for obs in global_valid:
+        sm = getattr(obs, "shadow_extremes_c", None)
+        if not isinstance(sm, Mapping) or model_name not in sm:
+            continue
+        val = sm[model_name]
+        if val is None or not math.isfinite(float(val)):
+            continue
+        g_errs.append(float(obs.observed_extreme_c) - float(val))
+    prior_bias = sorted(g_errs)[len(g_errs) // 2] if len(g_errs) >= 5 else 0.0
+
+    s_errs: list[float] = []
+    s_w: list[float] = []
+    for obs in station_valid:
+        sm = getattr(obs, "shadow_extremes_c", None)
+        if not isinstance(sm, Mapping) or model_name not in sm:
+            continue
+        val = sm[model_name]
+        if val is None or not math.isfinite(float(val)):
+            continue
+        age = (event_local_date - obs.local_date).days
+        s_errs.append(float(obs.observed_extreme_c) - float(val))
+        s_w.append(0.5 ** ((age - 1) / hl))
+    if not s_errs:
+        return prior_bias
+    w_sum = sum(s_w)
+    if use_robust_t_location and len(s_errs) >= 3:
+        raw_b = solve_weighted_t_mle_location(s_errs, s_w, nu=location_nu)
+    else:
+        raw_b = sum(w * e for w, e in zip(s_w, s_errs)) / max(w_sum, _EPS)
+    n_eff = (w_sum * w_sum) / max(sum(w * w for w in s_w), _EPS)
+    return (n_eff * raw_b + shrinkage_days * prior_bias) / (n_eff + shrinkage_days)
+
+
+def compute_debiased_per_model_details(
+    *,
+    mu_old3: float,
+    shadow_extremes: Mapping[str, float],
+    family_weights: Sequence[float],
+    model_weights: Mapping[str, float] | None,
+    recent_bias_obs: Sequence[Any],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    half_life_days: float = 10.0,
+    shrinkage_days: float = 6.0,
+    strict_temporal: bool = False,
+    use_robust_t_location: bool = True,
+    location_nu: float = 6.0,
+) -> PerModelDebiasResult:
+    """Debias each physical/AI model independently before clean family aggregation.
+
+    - Convective HighRes (1.3-3km) is strictly isolated from statistical MOS (``ncep_nbm_conus``)
+      and coarser 10-55km synoptic models (``arpege_europe``, ``ukmo_10km``, ``jma_gsm``).
+    - Coarser synoptic shadow models only act as a half-weight fallback when zero convective
+      models cover the station.
+    """
+    s_valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="per_model_bias_observation",
+        dedupe_by_date=True,
+    )
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="global_per_model_bias_observation",
+        dedupe_by_date=False,
+    )
+    w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
+    w_old3 = float(family_weights[0])
+    w_hr = float(family_weights[1])
+    w_ai = float(family_weights[2])
+    w_mos = float(family_weights[3]) if len(family_weights) >= 4 else 0.0
+
+    b_old3 = _ewma_family_bias(
+        s_valid,
+        g_valid,
+        field_name="old3_extreme_c",
+        event_local_date=event_local_date,
+        half_life_days=half_life_days,
+        shrinkage_days=shrinkage_days,
+        use_robust_t_location=use_robust_t_location,
+        location_nu=location_nu,
+        use_n_eff=True,
+    )
+    d_old3 = float(mu_old3) + b_old3
+
+    def _agg_pool(pool_models: Sequence[str]) -> tuple[float | None, float | None, float | None]:
+        raw_num = 0.0
+        deb_num = 0.0
+        den = 0.0
+        for m_name in pool_models:
+            val = shadow_extremes.get(m_name)
+            if val is None or not math.isfinite(float(val)):
+                continue
+            w = max(0.05, float(w_map.get(m_name, 0.30)))
+            b_m = _ewma_shadow_model_bias(
+                s_valid,
+                g_valid,
+                model_name=m_name,
+                event_local_date=event_local_date,
+                half_life_days=half_life_days,
+                shrinkage_days=shrinkage_days,
+                use_robust_t_location=use_robust_t_location,
+                location_nu=location_nu,
+            )
+            fval = float(val)
+            raw_num += w * fval
+            deb_num += w * (fval + b_m)
+            den += w
+        if den <= _EPS:
+            return None, None, None
+        raw_m = raw_num / den
+        deb_m = deb_num / den
+        return raw_m, deb_m, (deb_m - raw_m)
+
+    raw_hr, d_hr, b_hr = _agg_pool(CONVECTIVE_HIGHRES_MODELS)
+    raw_ai, d_ai, b_ai = _agg_pool(AI_SHADOW_MODELS)
+    raw_mos: float | None = None
+    d_mos: float | None = None
+    if w_mos > _EPS:
+        raw_mos, d_mos, _ = _agg_pool(MOS_SHADOW_MODELS)
+    raw_syn: float | None = None
+    d_syn: float | None = None
+    b_syn: float | None = None
+    if d_hr is None and d_mos is None:
+        raw_syn, d_syn, b_syn = _agg_pool(SYNOPTIC_SHADOW_MODELS)
+
+    # Protect against coarse-grid terrain outliers in Old3 (e.g., Alpine/coastal cells like LIMC)
+    # when both HighRes and AI agree closely against an extreme Old3 excursion.
+    eff_w_old3 = max(0.0, float(w_old3))
+    if d_hr is not None and d_ai is not None:
+        hr_ai_gap = abs(d_hr - d_ai)
+        hr_ai_mid = 0.5 * (d_hr + d_ai)
+        old3_gap = abs(d_old3 - hr_ai_mid)
+        if hr_ai_gap <= 1.5 and old3_gap > 2.2:
+            eff_w_old3 *= max(0.15, (2.2 / old3_gap) ** 2)
+
+    raw_terms: list[tuple[float, float]] = [(float(mu_old3), eff_w_old3)]
+    deb_terms: list[tuple[float, float]] = [(d_old3, eff_w_old3)]
+    fam_vals: list[float] = []
+    if d_hr is not None and raw_hr is not None:
+        raw_terms.append((raw_hr, max(0.0, float(w_hr))))
+        deb_terms.append((d_hr, max(0.0, float(w_hr))))
+        fam_vals.append(d_hr)
+    elif d_syn is not None and raw_syn is not None:
+        syn_w = 0.5 * max(0.0, float(w_hr))
+        raw_terms.append((raw_syn, syn_w))
+        deb_terms.append((d_syn, syn_w))
+        fam_vals.append(d_syn)
+    if d_ai is not None and raw_ai is not None:
+        raw_terms.append((raw_ai, max(0.0, float(w_ai))))
+        deb_terms.append((d_ai, max(0.0, float(w_ai))))
+        fam_vals.append(d_ai)
+    if d_mos is not None and raw_mos is not None and w_mos > _EPS:
+        raw_terms.append((raw_mos, max(0.0, float(w_mos))))
+        deb_terms.append((d_mos, max(0.0, float(w_mos))))
+        fam_vals.append(d_mos)
+
+    # Include Old3 in family dispersion with winsorized excursion so a coarse-grid terrain bug
+    # cannot explode sigma to 3.2C when HighRes and AI agree closely.
+    if len(fam_vals) >= 2:
+        anchor_mid = sum(fam_vals) / len(fam_vals)
+        capped_old3 = anchor_mid + max(-2.0, min(2.0, d_old3 - anchor_mid))
+        fam_vals_for_var = [capped_old3, *fam_vals]
+    else:
+        fam_vals_for_var = [d_old3, *fam_vals]
+
+    w_tot = sum(w for _, w in deb_terms)
+    if w_tot <= _EPS:
+        debiased_mean = d_old3
+        raw_blended = float(mu_old3)
+    else:
+        debiased_mean = sum(v * w for v, w in deb_terms) / w_tot
+        raw_blended = sum(v * w for v, w in raw_terms) / w_tot
+
+    if len(fam_vals_for_var) < 2:
+        fam_var: float | None = None
+    else:
+        mean_v = sum(fam_vals_for_var) / len(fam_vals_for_var)
+        var_v = sum((v - mean_v) ** 2 for v in fam_vals_for_var) / len(fam_vals_for_var)
+        fam_var = max(0.0, min(9.0, float(var_v)))
+
+    return PerModelDebiasResult(
+        debiased_mean_c=debiased_mean,
+        fam_var=fam_var,
+        effective_bias_c=(debiased_mean - raw_blended),
+        old3_bias_c=b_old3,
+        hr_bias_c=b_hr if b_hr is not None else b_syn,
+        ai_bias_c=b_ai,
+        debiased_old3_c=d_old3,
+        debiased_hr_c=d_hr,
+        debiased_ai_c=d_ai,
+        debiased_syn_c=d_syn,
+        debiased_mos_c=d_mos,
+    )
+
+
 def compute_debiased_family_means_and_var(
     *,
     mu_old3: float,
@@ -984,11 +1243,15 @@ def compute_ewma_t_mle_scale(
                 if strict_temporal:
                     raise
                 continue
-        ref_s = (
-            float(obs.forecast_std_c)
-            if (obs.forecast_std_c is not None and obs.forecast_std_c > 0.25)
-            else fallback_std
-        )
+        if obs_field == "raw_forecast_extreme_c":
+            raw_s = getattr(obs, "raw_forecast_std_c", None)
+            ref_s = float(raw_s) if (raw_s is not None and float(raw_s) > 0.25) else fallback_std
+        else:
+            ref_s = (
+                float(obs.forecast_std_c)
+                if (obs.forecast_std_c is not None and obs.forecast_std_c > 0.25)
+                else fallback_std
+            )
         g_errs.append((age, float(obs.observed_extreme_c) - _obs_forecast_extreme_c(obs, obs_field), ref_s))
 
     if len(g_errs) >= 15:
@@ -1018,11 +1281,15 @@ def compute_ewma_t_mle_scale(
     s_w: list[float] = []
     for obs in s_valid:
         age = (event_local_date - obs.local_date).days
-        ref_s = (
-            float(obs.forecast_std_c)
-            if (obs.forecast_std_c is not None and obs.forecast_std_c > 0.25)
-            else fallback_std
-        )
+        if obs_field == "raw_forecast_extreme_c":
+            raw_s = getattr(obs, "raw_forecast_std_c", None)
+            ref_s = float(raw_s) if (raw_s is not None and float(raw_s) > 0.25) else fallback_std
+        else:
+            ref_s = (
+                float(obs.forecast_std_c)
+                if (obs.forecast_std_c is not None and obs.forecast_std_c > 0.25)
+                else fallback_std
+            )
         res = (float(obs.observed_extreme_c) - _obs_forecast_extreme_c(obs, obs_field)) - station_bias_c
         s_z.append(res / ref_s)
         s_w.append(0.5 ** ((age - 1) / hl))
@@ -1095,6 +1362,7 @@ def compute_external_mos_posterior(
     emos_std_c: float | None = None,
     mos_anchor_weight: float = 0.30,
     sigma_shrink_strength: float = 0.0,
+    skip_nbm_anchor: bool = False,
 ) -> tuple[float, float]:
     """Blend external $0 MOS anchors and contract sigma_c smoothly on MOS/EMOS agreement.
 
@@ -1103,14 +1371,17 @@ def compute_external_mos_posterior(
     if mos_anchor_weight <= 0.0 or not isinstance(ensemble.metadata, dict):
         return 0.0, 1.0
     meta = ensemble.metadata
-    suffix = "high_c" if polarity == Polarity.HIGHEST else "low_c"
-    nbm_candidates = ("nbp", "nbm")
+    pol_tag = "high" if polarity == Polarity.HIGHEST else "low"
+    suffix = f"{pol_tag}_c"
+    nbm_candidates = ("nbp",) if skip_nbm_anchor else ("nbp", "nbm")
     prefix_groups: tuple[tuple[str, ...], ...] = (("mosmix",), nbm_candidates, ("nws_point",))
 
     entries: list[tuple[float, float | None]] = []
     for group in prefix_groups:
         for pref in group:
-            raw_v = meta.get(f"{pref}_{suffix}")
+            raw_v = meta.get(f"{pref}_{pol_tag}_p50_c") if pref == "nbp" else None
+            if raw_v is None:
+                raw_v = meta.get(f"{pref}_{suffix}")
             if raw_v is None and polarity == Polarity.HIGHEST:
                 raw_v = meta.get(f"{pref}_extreme_c")
             if raw_v is None:
@@ -1123,14 +1394,26 @@ def compute_external_mos_posterior(
                 continue
 
             unc_val: float | None = None
-            raw_unc = meta.get(f"{pref}_uncertainty_c")
-            if raw_unc is not None:
-                try:
-                    u = float(raw_unc)
-                    if math.isfinite(u) and u > 0.1:
-                        unc_val = u
-                except (TypeError, ValueError):
-                    unc_val = None
+            if pref == "nbp":
+                raw_p10 = meta.get(f"nbp_{pol_tag}_p10_c")
+                raw_p90 = meta.get(f"nbp_{pol_tag}_p90_c")
+                if raw_p10 is not None and raw_p90 is not None:
+                    try:
+                        p10_f, p90_f = float(raw_p10), float(raw_p90)
+                        if math.isfinite(p10_f) and math.isfinite(p90_f) and p90_f > p10_f + 0.1:
+                            # Normal 10th-90th span = 2 * 1.28155 * sigma
+                            unc_val = (p90_f - p10_f) / (2.0 * 1.2815515655446004)
+                    except (TypeError, ValueError):
+                        unc_val = None
+            if unc_val is None:
+                raw_unc = meta.get(f"{pref}_uncertainty_c")
+                if raw_unc is not None:
+                    try:
+                        u = float(raw_unc)
+                        if math.isfinite(u) and u > 0.1:
+                            unc_val = u
+                    except (TypeError, ValueError):
+                        unc_val = None
             entries.append((val, unc_val))
             break
 

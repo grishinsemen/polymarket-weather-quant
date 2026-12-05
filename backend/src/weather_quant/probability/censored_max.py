@@ -60,11 +60,38 @@ def _build_covariance_matrix(
     *,
     phi: float,
     synoptic_share: float,
+    diurnal_decoupling: bool = False,
 ) -> np.ndarray:
-    """Construct latent diurnal error covariance: Sigma_ij = syn_i*syn_j + u_i*u_j*phi^|t_i-t_j|."""
+    """Construct latent diurnal error covariance matrix.
+
+    When ``diurnal_decoupling=True``, separates nocturnal radiative boundary-layer
+    errors (00:00-07:00 local) from daytime convective peak errors (11:00-18:00 local)
+    via orthogonal smooth regime loadings plus a small shared synoptic base and short-lag
+    AR(1) persistence, guaranteeing a valid PSD correlation matrix with exact variances.
+    """
+    lag_matrix = np.abs(hours[:, None] - hours[None, :])
+    if diurnal_decoupling:
+        h_mod = np.mod(hours, 24.0)
+        day_loading = np.clip(
+            1.0 / (1.0 + np.exp(-0.85 * (h_mod - 8.5)))
+            - 1.0 / (1.0 + np.exp(-0.85 * (h_mod - 19.5))),
+            0.0,
+            1.0,
+        )
+        night_loading = 1.0 - day_loading
+        phi_eff = min(float(phi), 0.75)
+        raw_k = (
+            0.08
+            + 0.44 * np.outer(day_loading, day_loading)
+            + 0.44 * np.outer(night_loading, night_loading)
+            + 0.48 * (phi_eff ** lag_matrix)
+        )
+        diag_sqrt = np.sqrt(np.maximum(np.diag(raw_k), 1e-9))
+        corr = raw_k / np.outer(diag_sqrt, diag_sqrt)
+        return np.outer(stds, stds) * corr
+
     syn_scale = np.sqrt(max(0.0, min(1.0, synoptic_share))) * stds
     meso_scale = np.sqrt(max(0.0, 1.0 - max(0.0, min(1.0, synoptic_share)))) * stds
-    lag_matrix = np.abs(hours[:, None] - hours[None, :])
     return np.outer(syn_scale, syn_scale) + np.outer(meso_scale, meso_scale) * (phi ** lag_matrix)
 
 
@@ -96,6 +123,7 @@ def simulate_censored_extreme(
     student_t_df: float | None = None,
     future_step_minutes: int = 60,
     future_obs_noise_scale: float = 0.5,
+    diurnal_decoupling: bool = False,
 ) -> CensoredMaxResult:
     """Simulate conditional daily extreme T_max = max(M_t, R_t) (or min for LOWEST).
 
@@ -160,6 +188,7 @@ def simulate_censored_extreme(
         all_stds,
         phi=phi,
         synoptic_share=synoptic_share,
+        diurnal_decoupling=diurnal_decoupling,
     )
 
     n_o = len(obs_hours)

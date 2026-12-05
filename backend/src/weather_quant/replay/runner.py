@@ -77,6 +77,7 @@ from weather_quant.strategy.engine import (
     v5_multi_kelly_strict_manifest,
     v6_1_1_multi_kelly_strict_manifest,
     v6_1_2_multi_kelly_strict_manifest,
+    v6_2_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
 )
@@ -1659,6 +1660,7 @@ async def run_experiment_replay(
                 v6_1_multi_kelly_strict_manifest(),
                 v6_1_1_multi_kelly_strict_manifest(),
                 v6_1_2_multi_kelly_strict_manifest(),
+                v6_2_multi_kelly_strict_manifest(),
             )
         }
         strategy_rec = builtin_strategies.get(strategy_version)
