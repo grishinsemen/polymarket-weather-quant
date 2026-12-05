@@ -39,6 +39,7 @@ from weather_quant.replay.runner import execute_replay_isolated
 from weather_quant.storage.database import Database
 from weather_quant.strategy.engine import (
     R_CITY_CAP,
+    R_NO_PRICE_BOUNDS,
     StrategyEngine,
     StrategyStore,
     default_strategy_manifest,
@@ -688,5 +689,89 @@ async def test_p3_3_v6_3_max_trades_per_event_caps_additional_entries() -> None:
             R_CITY_CAP in codes
             for codes in res.skipped.values()
         )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_p3_3_v6_3_1_restores_safe_no_band_with_maker_first_guards() -> None:
+    """v6.3.1 preserves V6.3 Maker-First & event caps while rejecting expensive BUY NO > 0.70."""
+    from weather_quant.strategy.engine import v6_3_1_multi_kelly_strict_manifest
+
+    t_now = datetime(2026, 12, 4, 14, 0, tzinfo=timezone.utc)
+    m631 = v6_3_1_multi_kelly_strict_manifest(t_now)
+    assert m631.strategy_version == "kelly-multi-strict-v6.3.1"
+    assert m631.config_json["min_buy_no_price"] == 0.45
+    assert m631.config_json["max_buy_no_price"] == 0.70
+    assert m631.config_json["taker_forbid_premarket_highest"] is True
+    assert m631.config_json["taker_min_net_edge"] == 0.11
+    assert m631.config_json["taker_max_spread"] == 0.04
+    assert m631.config_json["max_anomaly_divergence"] == 0.18
+    assert m631.config_json["max_trades_per_event"] == 2
+    assert m631.config_json["max_event_exposure_usd"] == 6.0
+
+    station = get_station("KLGA")
+    assert station is not None
+    event = _make_us_event_buckets_lowest(date(2026, 12, 5), station).model_copy(
+        update={"polarity": Polarity.HIGHEST}
+    )
+
+    db = Database(":memory:")
+    await db.initialize()
+    try:
+        clock = VirtualClock(t_now)
+        store = StrategyStore(db)
+        executor = PaperExecutor(db=db, store=store, clock=clock, strict_maker_fills=True)
+        engine = StrategyEngine(db=db, executor=executor, clock=clock, manifest=m631, store=store)
+        await engine.initialize()
+
+        # Expensive NO candidate on b1 (NO limit ~ 0.78 > 0.70) must be rejected with R_NO_PRICE_BOUNDS,
+        # while safe-band NO candidate on b2 (NO limit ~ 0.62 in [0.45, 0.70]) places passively (post_only=True).
+        probs = [0.71, 0.05, 0.24]
+        y_mids = [0.40, 0.22, 0.38]
+        snap = EventProbabilitySnapshot(
+            event_id=event.event_id,
+            station_icao=station.icao,
+            local_date=event.local_date,
+            model_version="emos-phys-ai-v4.4",
+            computed_at_utc=t_now,
+            p10_c=4.0,
+            p50_c=5.5,
+            p90_c=7.0,
+            buckets=[
+                BucketFairProbability(
+                    event_id=event.event_id,
+                    bucket_id=b.bucket_id,
+                    label=b.label,
+                    raw_probability=p,
+                    bias_corrected_probability=p,
+                    fair_probability=p,
+                    is_impossible=False,
+                    model_version="emos-phys-ai-v4.4",
+                )
+                for b, p in zip(event.buckets, probs)
+            ],
+        )
+        books = {
+            b.bucket_id: OrderBookSnapshot(
+                event_id=event.event_id,
+                bucket_id=b.bucket_id,
+                token_id=b.token_id,
+                bids=[OrderLevel(price=round(ym - 0.01, 2), size=100.0)],
+                asks=[OrderLevel(price=round(ym + 0.01, 2), size=100.0)],
+                best_bid=round(ym - 0.01, 2),
+                best_ask=round(ym + 0.01, 2),
+                midpoint=ym,
+                spread=0.02,
+                tick_size=0.01,
+                ingested_at_utc=t_now,
+                is_stale=False,
+            )
+            for b, ym in zip(event.buckets, y_mids)
+        }
+        res = await engine.tick_event(event, snap, books, latest_metar=None)
+        assert R_NO_PRICE_BOUNDS in res.skipped.get("b1", [])
+        assert all(o.bucket_id != "b1" for o in res.placed)
+        assert any(o.bucket_id == "b2" and o.outcome_side == "NO" and o.post_only for o in res.placed)
     finally:
         await db.close()

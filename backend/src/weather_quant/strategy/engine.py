@@ -658,6 +658,34 @@ def v6_3_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> 
     )
 
 
+def v6_3_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.1 ``kelly-multi-strict-v6.3.1``: V6.3 Maker-First & DD guards + safe NO band [0.45, 0.70]."""
+    v6_3_cfg = dict(v6_3_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.1",
+        description=(
+            "V6.3.1 Patch: V6.3 Maker-First, sniper taker >=11c, anti-anomaly 0.18, max 2 trades/$6 per event "
+            "+ safe NO band [0.45, 0.70] matching V6.1.2 tail risk symmetry"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_cfg,
+            "min_buy_no_price": 0.45,
+            "max_buy_no_price": 0.70,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import sys
 import time
@@ -19,6 +20,7 @@ from weather_quant.storage.database import Database
 from weather_quant.strategy.engine import (
     v6_1_2_multi_kelly_strict_manifest,
     v6_2_multi_kelly_strict_manifest,
+    v6_3_1_multi_kelly_strict_manifest,
     v6_3_multi_kelly_strict_manifest,
 )
 
@@ -30,6 +32,14 @@ def _fmt(v: float | None, d: int = 4, signed: bool = False) -> str:
 
 
 async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--v44-strategies-only",
+        action="store_true",
+        help="Run fast 48h comparison on emos-phys-ai-v4.4 across v6.1.2 vs v6.3 vs v6.3.1",
+    )
+    args = parser.parse_args()
+
     t0 = time.perf_counter()
     db = Database(str(ROOT / "data" / "weather_quant.db"))
     await db.initialize()
@@ -43,6 +53,7 @@ async def main() -> None:
         "kelly-multi-strict-v6.1.2": v6_1_2_multi_kelly_strict_manifest(now),
         "kelly-multi-strict-v6.2": v6_2_multi_kelly_strict_manifest(now),
         "kelly-multi-strict-v6.3": v6_3_multi_kelly_strict_manifest(now),
+        "kelly-multi-strict-v6.3.1": v6_3_1_multi_kelly_strict_manifest(now),
     }
 
     archive = ParquetArchiveStore(ROOT / "data" / "archive")
@@ -70,13 +81,21 @@ async def main() -> None:
     )
 
     prob_caches: dict[str, dict[tuple[Any, ...], EventProbabilitySnapshot]] = {}
-    matrix = [
-        ("v4.2 + v6.1.2", "emos-phys-ai-v4.2", "kelly-multi-strict-v6.1.2"),
-        ("v4.3 + v6.1.2", "emos-phys-ai-v4.3", "kelly-multi-strict-v6.1.2"),
-        ("v4.3 + v6.2", "emos-phys-ai-v4.3", "kelly-multi-strict-v6.2"),
-        ("v4.4 + v6.1.2", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.1.2"),
-        ("v4.4 + v6.3", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.3"),
-    ]
+    if args.v44_strategies_only:
+        matrix = [
+            ("v4.4 + v6.1.2", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.1.2"),
+            ("v4.4 + v6.3", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.3"),
+            ("v4.4 + v6.3.1", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.3.1"),
+        ]
+    else:
+        matrix = [
+            ("v4.2 + v6.1.2", "emos-phys-ai-v4.2", "kelly-multi-strict-v6.1.2"),
+            ("v4.3 + v6.1.2", "emos-phys-ai-v4.3", "kelly-multi-strict-v6.1.2"),
+            ("v4.3 + v6.2", "emos-phys-ai-v4.3", "kelly-multi-strict-v6.2"),
+            ("v4.4 + v6.1.2", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.1.2"),
+            ("v4.4 + v6.3", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.3"),
+            ("v4.4 + v6.3.1", "emos-phys-ai-v4.4", "kelly-multi-strict-v6.3.1"),
+        ]
 
     summary_rows: list[str] = []
     for label, mv, sv in matrix:
@@ -122,22 +141,22 @@ async def main() -> None:
         en = d.get("decision_entry") or {}
         st = d.get("strategy") or {}
         g = d.get("gates") or {}
-        clv30 = next((h for h in st.get("clv_horizons") or [] if h.get("horizon_minutes") == 30), {})
         makers = sum(1 for t in res.trade_log if t.side == "BUY" and t.is_maker)
         takers = sum(1 for t in res.trade_log if t.side == "BUY" and not t.is_maker)
         line = (
             f"{label:15s} | PM({pm.get('market_sample_count',0):2d}/{pm.get('sample_count',0):2d}) "
             f"LL={_fmt(pm.get('model_log_loss'))} vs {_fmt(pm.get('market_log_loss'))} "
-            f"(dLL={_fmt(pm.get('delta_log_loss_vs_market'), signed=True)}) | "
+            f"(dLL={_fmt(pm.get('delta_log_loss'), signed=True)}) | "
             f"EN({en.get('market_sample_count',0):2d}) LL={_fmt(en.get('model_log_loss'))} "
-            f"(dLL={_fmt(en.get('delta_log_loss_vs_market'), signed=True)}) | "
+            f"(dLL={_fmt(en.get('delta_log_loss'), signed=True)}) | "
             f"Trades={s.trade_count:2d} (M={makers}/T={takers}) FillR={_fmt(s.fill_rate, 3)} | "
             f"PnL={_fmt(s.net_pnl_usd, 2, signed=True)} DD={_fmt(st.get('max_drawdown_pct'), 2)}% | "
-            f"CLV30={_fmt(clv30.get('mean_clv'), 4, signed=True)} "
-            f"Maker={_fmt(clv30.get('maker_mean_clv'), 4, signed=True)} "
-            f"Taker={_fmt(clv30.get('taker_mean_clv'), 4, signed=True)} "
-            f"Drift30={_fmt(st.get('primary_mid_drift'), 4, signed=True)} | "
-            f"Pass={g.get('all_passed')} ({dt:.1f}s)"
+            f"CLV30={_fmt(st.get('primary_clv_30m'), 4, signed=True)} "
+            f"Maker={_fmt(st.get('maker_clv_30m'), 4, signed=True)} "
+            f"Taker={_fmt(st.get('taker_clv_30m'), 4, signed=True)} "
+            f"Drift30={_fmt(st.get('midpoint_drift_30m'), 4, signed=True)} | "
+            f"Best={st.get('best_station')} Worst={st.get('worst_station')} | "
+            f"Pass={g.get('overall_pass')} ({dt:.1f}s)"
         )
         print("  -> " + line, flush=True)
         summary_rows.append(line)
