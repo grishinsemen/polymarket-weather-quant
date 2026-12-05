@@ -799,16 +799,17 @@ class ParquetArchiveStore:
             if max_date is not None and dt_str > max_date:
                 continue
             for file_path in sorted(part_dir.glob("*.parquet")):
-                meta = pq.read_table(
-                    file_path,
-                    columns=["event_id", "station_icao", "fetched_at_utc", "ingested_at_utc"],
-                )
+                cols = ["event_id", "station_icao", "fetched_at_utc", "ingested_at_utc"]
+                if dedupe_by_station_fetch:
+                    cols.append("metadata_json")
+                meta = pq.read_table(file_path, columns=cols)
                 if meta.num_rows == 0:
                     continue
                 ev_col = meta.column("event_id").to_pylist()
                 st_col = meta.column("station_icao").to_pylist()
                 ft_col = meta.column("fetched_at_utc").to_pylist()
                 in_col = meta.column("ingested_at_utc").to_pylist()
+                meta_col = meta.column("metadata_json").to_pylist() if dedupe_by_station_fetch else None
                 matched_indices: list[int] = []
                 for idx in range(meta.num_rows):
                     ingested = _ensure_utc(in_col[idx])
@@ -824,7 +825,17 @@ class ParquetArchiveStore:
                     if target_icao is not None and icao_val != target_icao:
                         continue
                     if dedupe_by_station_fetch:
-                        dkey = (icao_val, _ensure_utc(ft_col[idx]).isoformat())
+                        shadow_tag = ""
+                        raw_meta = meta_col[idx] if meta_col is not None else None
+                        if isinstance(raw_meta, str) and "shadow_models" in raw_meta:
+                            try:
+                                parsed_m = json.loads(raw_meta)
+                                sh = parsed_m.get("shadow_models") if isinstance(parsed_m, dict) else None
+                                if isinstance(sh, dict):
+                                    shadow_tag = str(sh.get("fetched_at_utc") or "1")
+                            except Exception:
+                                shadow_tag = "1"
+                        dkey = (icao_val, _ensure_utc(ft_col[idx]).isoformat(), shadow_tag)
                         if dkey in seen_keys:
                             continue
                         seen_keys.add(dkey)
@@ -862,7 +873,7 @@ class ParquetArchiveStore:
         max_date = end_norm.date().isoformat() if end_norm is not None else None
 
         # key -> (rank_ts, file_path, row_idx)
-        winners: dict[tuple[str, ...], tuple[datetime, Path, int]] = {}
+        winners: dict[tuple[str, ...], tuple[tuple[datetime, datetime], Path, int]] = {}
 
         for part_dir in sorted(kind_dir.glob("dt=*")):
             dt_str = part_dir.name.removeprefix("dt=")
@@ -888,12 +899,14 @@ class ParquetArchiveStore:
                         continue
                     icao = str(st_col[idx]).upper()
                     fetched = _ensure_utc(ft_col[idx])
-                    key: tuple[str, ...] = (
-                        (icao,)
-                        if dedupe_by == "station"
-                        else (icao, ingested.date().isoformat())
-                    )
-                    rank_ts = fetched if keep == "latest" else ingested
+                    if dedupe_by == "station":
+                        key: tuple[str, ...] = (icao,)
+                    elif keep == "latest":
+                        # 6-hour UTC buckets preserve premarket snapshots for all IANA timezones (UTC-8..UTC+13)
+                        key = (icao, ingested.date().isoformat(), str(ingested.hour // 6))
+                    else:
+                        key = (icao, ingested.date().isoformat())
+                    rank_ts = (fetched, ingested) if keep == "latest" else (ingested, fetched)
                     prev = winners.get(key)
                     if prev is None:
                         winners[key] = (rank_ts, file_path, idx)

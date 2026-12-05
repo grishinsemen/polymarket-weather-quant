@@ -617,15 +617,19 @@ def _make_demo_ensemble(
     spread_c: float = 1.6,
     n_members: int = 36,
 ) -> EnsembleSnapshot:
-    base_dt = datetime(
+    try:
+        station_tz: Any = ZoneInfo(event.station.timezone)
+    except ZoneInfoNotFoundError:
+        station_tz = timezone.utc
+    base_local = datetime(
         event.local_date.year,
         event.local_date.month,
         event.local_date.day,
         0,
         0,
-        tzinfo=timezone.utc,
+        tzinfo=station_tz,
     )
-    timestamps = [base_dt + timedelta(hours=h) for h in range(24)]
+    timestamps = [(base_local + timedelta(hours=h)).astimezone(timezone.utc) for h in range(24)]
     trajectories: list[list[float]] = []
     for m in range(n_members):
         z = (m - (n_members - 1) / 2.0) / max(n_members / 2.0, 1.0)

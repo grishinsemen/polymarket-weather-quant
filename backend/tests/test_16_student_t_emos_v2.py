@@ -413,8 +413,14 @@ def test_align_warmstart_bias_basis_uses_raw_basis_without_model_hourly_means(tm
     assert station is not None
     hist_day = date(2026, 11, 24)
     target_day = date(2026, 11, 26)
-    ts_hist = [datetime(hist_day.year, hist_day.month, hist_day.day, h, 0, tzinfo=timezone.utc) for h in range(24)]
-    ts_target = [datetime(target_day.year, target_day.month, target_day.day, h, 0, tzinfo=timezone.utc) for h in range(24)]
+    ts_hist = [
+        datetime(hist_day.year, hist_day.month, hist_day.day, 5, 0, tzinfo=timezone.utc) + timedelta(hours=h)
+        for h in range(24)
+    ]
+    ts_target = [
+        datetime(target_day.year, target_day.month, target_day.day, 5, 0, tzinfo=timezone.utc) + timedelta(hours=h)
+        for h in range(24)
+    ]
 
     # Equal-weight mean = (10 + 16 + 16)/3 = 14.0C; US HIGHEST weighted mean weights ICON heavily (~15.5C).
     hist_ens = EnsembleSnapshot(

@@ -555,7 +555,7 @@ class ShadowModelFeedHub:
             "elevation": station.elevation_m,
             "hourly": "temperature_2m",
             "past_days": 1,
-            "forecast_days": 3,
+            "forecast_days": 5,
             "timezone": "UTC",
         }
 

@@ -277,6 +277,7 @@ class PaperExecutor:
 
     async def on_book(self, book: OrderBookSnapshot) -> list[FillRecord]:
         """Evaluate resting orders and post-fill CLV horizons against a live Book snapshot."""
+        prev_book = self._books_by_bucket.get((book.event_id, book.bucket_id))
         self._latest_books[book.token_id] = book
         self._books_by_bucket[(book.event_id, book.bucket_id)] = book
         now = self.clock.now()
@@ -288,7 +289,7 @@ class PaperExecutor:
             for o in await self.store.list_resting_orders(book.event_id)
             if o.token_id == book.token_id or o.bucket_id == book.bucket_id
         ]
-        fills = await self._evaluate_orders_against_book(resting, book, now)
+        fills = await self._evaluate_orders_against_book(resting, book, now, prev_book=prev_book)
         await self._capture_horizon_clv(book, now)
         return fills
 
@@ -298,18 +299,19 @@ class PaperExecutor:
         """Batch-evaluate all Bucket books for one event with O(1) SQL roundtrips."""
         now = self.clock.now()
         book_list = list(books)
-        fresh: list[OrderBookSnapshot] = []
+        fresh: list[tuple[OrderBookSnapshot, OrderBookSnapshot | None]] = []
         for book in book_list:
+            prev_book = self._books_by_bucket.get((book.event_id, book.bucket_id))
             self._latest_books[book.token_id] = book
             self._books_by_bucket[(book.event_id, book.bucket_id)] = book
             if not self._is_book_stale(book, now):
-                fresh.append(book)
+                fresh.append((book, prev_book))
         if not fresh:
             return []
         resting_all = await self.store.list_resting_orders(event_id)
         created_fills: list[FillRecord] = []
         if resting_all:
-            for book in fresh:
+            for book, prev_book in fresh:
                 matching = [
                     o
                     for o in resting_all
@@ -317,7 +319,9 @@ class PaperExecutor:
                 ]
                 if matching:
                     created_fills.extend(
-                        await self._evaluate_orders_against_book(matching, book, now)
+                        await self._evaluate_orders_against_book(
+                            matching, book, now, prev_book=prev_book
+                        )
                     )
 
         buy_fills_all = await self.store.list_fills(
@@ -328,7 +332,7 @@ class PaperExecutor:
             for fill in buy_fills_all:
                 fills_by_bucket.setdefault(fill.bucket_id, []).append(fill)
             now_utc = _ensure_utc(now)
-            for book in fresh:
+            for book, _ in fresh:
                 bucket_fills = fills_by_bucket.get(book.bucket_id)
                 if bucket_fills:
                     await self._capture_fills_clv_for_book(bucket_fills, book, now_utc)
@@ -340,6 +344,8 @@ class PaperExecutor:
         orders: list[MakerOrder],
         book: OrderBookSnapshot,
         now: datetime,
+        *,
+        prev_book: OrderBookSnapshot | None = None,
     ) -> list[FillRecord]:
         if not orders:
             return []
@@ -415,6 +421,15 @@ class PaperExecutor:
                 )
 
             eff_mid = _book_midpoint(eff_book)
+            if is_maker and prev_book is not None:
+                prev_eff_book = (
+                    derive_no_book(prev_book, no_token_id=order.token_id)
+                    if order.outcome_side == "NO" and prev_book.token_id != order.token_id
+                    else prev_book
+                )
+                pre_mid = _book_midpoint(prev_eff_book)
+                if pre_mid is not None:
+                    eff_mid = pre_mid
             fill = FillRecord(
                 fill_id=f"fill-{uuid.uuid4().hex[:12]}",
                 order_id=order.order_id,

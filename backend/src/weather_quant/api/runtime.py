@@ -39,15 +39,10 @@ logger = logging.getLogger(__name__)
 
 
 def _ensemble_covers_event_date(snap: EnsembleSnapshot, event: WeatherEvent) -> bool:
-    """Return True if *snap* contains at least one hourly timestamp on *event.local_date*."""
-    try:
-        station_tz = ZoneInfo(event.station.timezone)
-    except ZoneInfoNotFoundError:
-        return True
-    return any(
-        ensure_utc(ts).astimezone(station_tz).date() == event.local_date
-        for ts in snap.hourly_timestamps_utc
-    )
+    """Return True if *snap* covers a full local day (>= 23h) on *event.local_date*."""
+    from weather_quant.probability.engine import ensemble_covers_local_date
+
+    return ensemble_covers_local_date(snap, event.local_date, event.station.timezone)
 
 
 class AutonomousRuntime:
@@ -385,6 +380,11 @@ class AutonomousRuntime:
                     self._ensemble_cache[icao] = event_snap
                 new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 shadow_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
+                if shadow_updated:
+                    event_snap = event_snap.model_copy(
+                        update={"ingested_at_utc": ensure_utc(now_utc)}
+                    )
+                    self._ensemble_cache[icao] = event_snap
                 arch_key = (icao, ensure_utc(event_snap.fetched_at_utc).isoformat())
                 if arch_key not in self._archived_ensemble_keys or shadow_updated:
                     self._archived_ensemble_keys.add(arch_key)
@@ -416,10 +416,16 @@ class AutonomousRuntime:
                     self._ensemble_cache[icao] = fallback
                 new_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 if new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts:
+                    fallback = fallback.model_copy(
+                        update={"ingested_at_utc": ensure_utc(now_utc)}
+                    )
+                    self._ensemble_cache[icao] = fallback
                     arch_key = (icao, ensure_utc(fallback.fetched_at_utc).isoformat())
                     self._archived_ensemble_keys.add(arch_key)
                     await archive.awrite_ensemble_snapshots([fallback])
-            return apply_date_mos_anchors(fallback, event.local_date) if fallback is not None else None
+            if fallback is None or not _ensemble_covers_event_date(fallback, event):
+                return None
+            return apply_date_mos_anchors(fallback, event.local_date)
 
         try:
             if inter_fetch_delay_seconds > 0.0:
@@ -444,6 +450,8 @@ class AutonomousRuntime:
                 (icao, ensure_utc(snap.fetched_at_utc).isoformat())
             )
             await archive.awrite_ensemble_snapshots([snap])
+            if not _ensemble_covers_event_date(snap, event):
+                return None
             return apply_date_mos_anchors(snap, event.local_date)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 429:
@@ -463,16 +471,20 @@ class AutonomousRuntime:
                 )
             else:
                 logger.exception("Ensemble fetch failed for %s", event.event_id)
+            if cached is None or not _ensemble_covers_event_date(cached, event):
+                return None
             return (
                 cached.model_copy(update={"event_id": event.event_id})
-                if cached is not None and cached.event_id != event.event_id
+                if cached.event_id != event.event_id
                 else cached
             )
         except Exception:
             logger.exception("Ensemble fetch failed for %s", event.event_id)
+            if cached is None or not _ensemble_covers_event_date(cached, event):
+                return None
             return (
                 cached.model_copy(update={"event_id": event.event_id})
-                if cached is not None and cached.event_id != event.event_id
+                if cached.event_id != event.event_id
                 else cached
             )
 
@@ -1005,7 +1017,7 @@ class AutonomousRuntime:
                     hist_ensembles = await archive.aread_latest_ensemble_snapshots(
                         start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
                         dedupe_by="station_day",
-                        keep="earliest",
+                        keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
                     )
                     self._hist_ensembles_cache = hist_ensembles
                 except Exception:

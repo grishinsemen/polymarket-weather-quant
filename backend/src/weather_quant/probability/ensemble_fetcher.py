@@ -241,7 +241,7 @@ class OpenMeteoEnsembleFetcher:
             params["end_date"] = (local_date + timedelta(days=1)).isoformat()
         else:
             params["past_days"] = 1
-            params["forecast_days"] = 3
+            params["forecast_days"] = 5
 
         client, owns_client = await self._get_client()
         try:

@@ -672,12 +672,14 @@ async def load_local_calibration_samples(
                 ).astimezone(timezone.utc)
                 if s_ingested > premarket_cutoff_utc:
                     continue
-                if any(
-                    (
-                        ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-                    ).astimezone(tz).date()
-                    == d
-                    for ts in s.hourly_timestamps_utc
+                if (
+                    sum(
+                        1
+                        for ts in s.hourly_timestamps_utc
+                        if (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
+                        == d
+                    )
+                    >= 23
                 ):
                     matched_snap = apply_date_mos_anchors(s, d)
                     break

@@ -1842,10 +1842,15 @@ class StrategyEngine:
     ) -> tuple[float, float] | None:
         """Return ``(limit_price, net_edge_taker)`` when ask liquidity clears ``taker_min_net_edge``."""
         req_taker_edge = self.params.taker_min_net_edge if min_net_edge is None else min_net_edge
-        if not self.params.enable_selective_taker or book.best_ask is None:
+        if (
+            not self.params.enable_selective_taker
+            or book.best_ask is None
+            or book.best_bid is None
+            or book.best_bid <= 0.0
+        ):
             return None
         tick = resolve_tick_size(book, self.params.tick_size)
-        if book.best_bid is not None and (book.best_ask - book.best_bid) > self.params.taker_max_spread + _EPS:
+        if (book.best_ask - book.best_bid) > self.params.taker_max_spread + _EPS:
             return None
         asks = sorted(
             (lvl for lvl in book.asks if 0.0 < lvl.price < 1.0 and lvl.size > _EPS),

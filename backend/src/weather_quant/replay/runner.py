@@ -497,12 +497,17 @@ _settle_expired_events = settle_expired_events
 
 
 def _ensemble_covers_local_date(ens: EnsembleSnapshot, event: WeatherEvent, ev_tz: Any) -> bool:
+    """Return True if *ens* covers a full local day (>= 23h) on *event.local_date*."""
+    from weather_quant.probability.engine import MIN_FULL_LOCAL_DAY_HOURS
+
     if not ens.hourly_timestamps_utc:
-        return True
-    return any(
-        _ensure_utc(ts).astimezone(ev_tz).date() == event.local_date
+        return False
+    count = sum(
+        1
         for ts in ens.hourly_timestamps_utc
+        if _ensure_utc(ts).astimezone(ev_tz).date() == event.local_date
     )
+    return count >= MIN_FULL_LOCAL_DAY_HOURS
 
 
 def _select_freshest_ensemble(
@@ -511,7 +516,7 @@ def _select_freshest_ensemble(
     by_station: EnsembleSnapshot | None,
     ev_tz: Any,
 ) -> EnsembleSnapshot | None:
-    """Pick the freshest available ensemble covering *event.local_date* and project its date MOS anchors."""
+    """Pick the freshest available full-day ensemble covering *event.local_date* and project its date MOS anchors."""
     candidates: list[EnsembleSnapshot] = []
     if by_event is not None:
         candidates.append(by_event)
@@ -520,8 +525,9 @@ def _select_freshest_ensemble(
     if not candidates:
         return None
     covering = [c for c in candidates if _ensemble_covers_local_date(c, event, ev_tz)]
-    pool = covering if covering else candidates
-    chosen = max(pool, key=lambda c: _ensure_utc(c.ingested_at_utc))
+    if not covering:
+        return None
+    chosen = max(covering, key=lambda c: _ensure_utc(c.ingested_at_utc))
     return apply_date_mos_anchors(chosen, event.local_date)
 
 

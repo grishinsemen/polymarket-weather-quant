@@ -64,6 +64,30 @@ DEFAULT_SPREAD_INFLATION = 1.50
 DEFAULT_BIAS_SHRINKAGE_DAYS = 6.0
 DEFAULT_SCALE_SHRINKAGE_DAYS = 6.0
 Z_P90 = 1.2815515655446004
+MIN_FULL_LOCAL_DAY_HOURS = 23
+
+
+def ensemble_covers_local_date(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    *,
+    min_hours: int = MIN_FULL_LOCAL_DAY_HOURS,
+) -> bool:
+    """Return True if *ensemble* contains at least *min_hours* hourly timestamps on *local_date*."""
+    if not ensemble.hourly_timestamps_utc:
+        return False
+    try:
+        station_tz = ZoneInfo(station_timezone)
+    except Exception:
+        return True
+    count = sum(
+        1
+        for ts in ensemble.hourly_timestamps_utc
+        if (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(station_tz).date()
+        == local_date
+    )
+    return count >= min_hours
 
 
 @dataclass(frozen=True)
@@ -1944,9 +1968,12 @@ def build_daily_bias_observations_from_history(
             ).astimezone(timezone.utc)
             if decision_utc is not None and s_ingested >= decision_utc:
                 continue
+            day_counts: dict[date, int] = {}
+            for ts in snap.hourly_timestamps_utc:
+                d_ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
+                day_counts[d_ts] = day_counts.get(d_ts, 0) + 1
             covered_days = {
-                (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
-                for ts in snap.hourly_timestamps_utc
+                d_ts for d_ts, cnt in day_counts.items() if cnt >= MIN_FULL_LOCAL_DAY_HOURS
             }
             for d in covered_days:
                 if d in remaining and s_ingested <= day_cutoffs[d]:
@@ -1956,11 +1983,12 @@ def build_daily_bias_observations_from_history(
         for snap in sorted_ens:
             if not snap.hourly_timestamps_utc or not snap.member_temps_c:
                 continue
+            day_counts = {}
+            for ts in snap.hourly_timestamps_utc:
+                d_ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
+                day_counts[d_ts] = day_counts.get(d_ts, 0) + 1
             covered_days = {
-                (
-                    ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-                ).astimezone(tz).date()
-                for ts in snap.hourly_timestamps_utc
+                d_ts for d_ts, cnt in day_counts.items() if cnt >= MIN_FULL_LOCAL_DAY_HOURS
             }
             for d in covered_days:
                 if d in metars_by_day and d not in ens_by_day:

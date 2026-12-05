@@ -291,8 +291,11 @@ async def test_shadow_hub_past_days_cloud_cover_and_runtime_unfrozen() -> None:
             station_icao="KLGA",
             fetched_at_utc=t0,
             ingested_at_utc=t0,
-            hourly_timestamps_utc=[datetime(2026, 12, 2, h, 0, tzinfo=timezone.utc) for h in range(5, 24)],
-            member_temps_c=[[10.0] * 19],
+            hourly_timestamps_utc=[
+                datetime(2026, 12, 2, 5, 0, tzinfo=timezone.utc) + timedelta(hours=h)
+                for h in range(24)
+            ],
+            member_temps_c=[[10.0] * 24],
             model_names=["ecmwf_ifs025"],
         )
         enriched_1 = await hub.enrich_ensemble(snap, station)
