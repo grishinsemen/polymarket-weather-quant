@@ -406,7 +406,7 @@ export function ExperimentLabPanel({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 text-xs">
           <select
             aria-label="Replay Model Version"
             value={selectedModelVersion}
@@ -451,7 +451,7 @@ export function ExperimentLabPanel({
             data-testid="run-replay-btn"
             disabled={isRunningReplay}
             onClick={() => void onRunReplay(selectedModelVersion, selectedStrategyVersion)}
-            className="px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+            className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold text-xs whitespace-nowrap transition-colors"
           >
             {isRunningReplay ? "Running Replay..." : "Run Experiment Replay"}
           </button>
@@ -461,7 +461,7 @@ export function ExperimentLabPanel({
             disabled={isRunningReplay}
             title="Быстрый приближённый прогон (5m сетка + кэш вероятностей). Promote заблокирован."
             onClick={() => void onRunReplay(selectedModelVersion, selectedStrategyVersion, "fast")}
-            className="px-3 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+            className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-xs whitespace-nowrap transition-colors"
           >
             {isRunningReplay ? "Running..." : "⚡ Fast Replay"}
           </button>
@@ -471,7 +471,7 @@ export function ExperimentLabPanel({
             disabled={isRunningReplay}
             title="Мгновенная оценка только Мозга (Premarket + Intraday vs Polymarket, без симуляции сделок). Promote заблокирован."
             onClick={() => void onRunReplay(selectedModelVersion, selectedStrategyVersion, "brain_only")}
-            className="px-3 py-1 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+            className="px-2.5 py-1 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white font-semibold text-xs whitespace-nowrap transition-colors"
           >
             {isRunningReplay ? "Running..." : "⚡ Brain-Only"}
           </button>
@@ -481,7 +481,7 @@ export function ExperimentLabPanel({
               data-testid="activate-pair-btn"
               disabled={isActivatingPair || isSelectedPairActive}
               onClick={() => void onActivatePair(selectedModelVersion, selectedStrategyVersion)}
-              className="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+              className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold text-xs whitespace-nowrap transition-colors"
             >
               {isSelectedPairActive
                 ? "Active Live"
