@@ -717,26 +717,32 @@ def _ewma_shadow_model_bias(
     hl = max(1.0, float(half_life_days))
     g_errs: list[float] = []
     for obs in global_valid:
-        sm = getattr(obs, "shadow_extremes_c", None)
-        if not isinstance(sm, Mapping) or model_name not in sm:
+        sm = obs.shadow_extremes_c if hasattr(obs, "shadow_extremes_c") else None
+        if sm is None or not isinstance(sm, dict):
             continue
-        val = sm[model_name]
-        if val is None or not math.isfinite(float(val)):
+        val = sm.get(model_name)
+        if val is None:
             continue
-        g_errs.append(float(obs.observed_extreme_c) - float(val))
+        fval = float(val)
+        if not math.isfinite(fval):
+            continue
+        g_errs.append(float(obs.observed_extreme_c) - fval)
     prior_bias = sorted(g_errs)[len(g_errs) // 2] if len(g_errs) >= 5 else 0.0
 
     s_errs: list[float] = []
     s_w: list[float] = []
     for obs in station_valid:
-        sm = getattr(obs, "shadow_extremes_c", None)
-        if not isinstance(sm, Mapping) or model_name not in sm:
+        sm = obs.shadow_extremes_c if hasattr(obs, "shadow_extremes_c") else None
+        if sm is None or not isinstance(sm, dict):
             continue
-        val = sm[model_name]
-        if val is None or not math.isfinite(float(val)):
+        val = sm.get(model_name)
+        if val is None:
+            continue
+        fval = float(val)
+        if not math.isfinite(fval):
             continue
         age = (event_local_date - obs.local_date).days
-        s_errs.append(float(obs.observed_extreme_c) - float(val))
+        s_errs.append(float(obs.observed_extreme_c) - fval)
         s_w.append(0.5 ** ((age - 1) / hl))
     if not s_errs:
         return prior_bias
@@ -1163,18 +1169,23 @@ def _filter_valid_bias_obs(
 ) -> list[Any]:
     valid: list[Any] = []
     seen_dates: set[date] = set()
+    dec_utc = decision_time if decision_time.tzinfo is timezone.utc else (
+        decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
+    )
     for obs in obs_list:
         if not obs.is_routine:
             continue
         age_days = (event_local_date - obs.local_date).days
         if age_days <= 0 or age_days > window_days:
             continue
-        if obs.observed_at_utc is not None:
-            try:
-                assert_before_decision(obs.observed_at_utc, decision_time, label=label)
-            except TemporalIntegrityError:
+        obs_ts = obs.observed_at_utc
+        if obs_ts is not None:
+            obs_utc = obs_ts if obs_ts.tzinfo is timezone.utc else (
+                obs_ts.replace(tzinfo=timezone.utc) if obs_ts.tzinfo is None else obs_ts.astimezone(timezone.utc)
+            )
+            if obs_utc >= dec_utc:
                 if strict_temporal:
-                    raise
+                    assert_before_decision(obs_ts, decision_time, label=label)
                 continue
         if dedupe_by_date:
             if obs.local_date in seen_dates:
@@ -1290,6 +1301,9 @@ def compute_ewma_t_mle_scale(
     fallback_std = max(0.35, float(het_std_fallback_c))
 
     # Global standardized residual prior centered at 1.0
+    dec_utc = decision_time if decision_time.tzinfo is timezone.utc else (
+        decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
+    )
     g_z: list[float] = []
     g_w: list[float] = []
     g_errs: list[tuple[int, float, float]] = []
@@ -1299,12 +1313,14 @@ def compute_ewma_t_mle_scale(
         age = (event_local_date - obs.local_date).days
         if age <= 0 or age > window_days:
             continue
-        if obs.observed_at_utc is not None:
-            try:
-                assert_before_decision(obs.observed_at_utc, decision_time, label="global_bias_observation")
-            except TemporalIntegrityError:
+        obs_ts = obs.observed_at_utc
+        if obs_ts is not None:
+            obs_utc = obs_ts if obs_ts.tzinfo is timezone.utc else (
+                obs_ts.replace(tzinfo=timezone.utc) if obs_ts.tzinfo is None else obs_ts.astimezone(timezone.utc)
+            )
+            if obs_utc >= dec_utc:
                 if strict_temporal:
-                    raise
+                    assert_before_decision(obs_ts, decision_time, label="global_bias_observation")
                 continue
         if obs_field == "raw_forecast_extreme_c":
             raw_s = getattr(obs, "raw_forecast_std_c", None)

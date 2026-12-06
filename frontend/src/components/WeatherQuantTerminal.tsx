@@ -9,6 +9,7 @@ import type {
   CalibrationEvaluationReport,
   ExitModeComparisonResult,
   ExperimentRunSummary,
+  ReplayMode,
   ReplayProgressStatus,
   TerminalSnapshotResponse,
 } from "@/types/terminal";
@@ -40,7 +41,11 @@ interface WeatherQuantTerminalProps {
   onTogglePause: () => Promise<void>;
   onSync: () => Promise<void>;
   onSeedDemo: () => Promise<void>;
-  onRunReplay: (modelVersion: string, strategyVersion: string) => Promise<void>;
+  onRunReplay: (
+    modelVersion: string,
+    strategyVersion: string,
+    mode?: ReplayMode,
+  ) => Promise<void>;
   onCompareExitModes?: (
     modelVersion: string,
     strategyVersion: string,

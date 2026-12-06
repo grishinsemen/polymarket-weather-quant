@@ -44,6 +44,8 @@ class VirtualClock:
 
 
 def ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is timezone.utc:
+        return ts
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)

@@ -202,6 +202,9 @@ class ReplayRunRequest(BaseModel):
     dataset_end_utc: datetime | None = None
     event_ids: list[str] | None = None
     lookback_hours: float | None = Field(default=None, gt=0)
+    replay_mode: Literal["full", "fast", "brain_only"] = "full"
+    fast: bool = False
+    brain_only: bool = False
 
 
 class ReplayRunResponse(BaseModel):
@@ -1532,6 +1535,13 @@ async def trigger_replay_run(
         with lock:
             state.update(update)
 
+    resolved_mode: Literal["full", "fast", "brain_only"] = req.replay_mode
+    if resolved_mode == "full":
+        if req.brain_only:
+            resolved_mode = "brain_only"
+        elif req.fast:
+            resolved_mode = "fast"
+
     try:
         if db.db_path != ":memory:":
             res = await run_replay_subprocess(
@@ -1543,6 +1553,7 @@ async def trigger_replay_run(
                 dataset_end_utc=dataset_end_utc,
                 event_ids=req.event_ids,
                 progress_cb=_on_progress,
+                replay_mode=resolved_mode,
             )
             await save_experiment_run(db, res.summary)
         else:
@@ -1557,6 +1568,7 @@ async def trigger_replay_run(
                 mos_model=mos_model,
                 persist=True,
                 progress_cb=_on_progress,
+                replay_mode=resolved_mode,
             )
     except TemporalIntegrityError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1713,6 +1725,8 @@ async def promote_experiment_pair(
             strategy_version=body.strategy_version,
             run_id=body.run_id,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

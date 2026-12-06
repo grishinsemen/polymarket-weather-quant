@@ -7,6 +7,7 @@ import type {
   ExitModeComparisonResult,
   ExperimentRunSummary,
   ModelVersionRecord,
+  ReplayMode,
   ReplayProgressStatus,
   StrategyVersionRecord,
 } from "@/types/terminal";
@@ -102,7 +103,11 @@ interface ExperimentLabPanelProps {
   onSelectModelVersion: (mv: string) => void;
   onSelectStrategyVersion: (sv: string) => void;
   onSelectReplayWindow?: (hours: number | null) => void;
-  onRunReplay: (modelVersion: string, strategyVersion: string) => Promise<void>;
+  onRunReplay: (
+    modelVersion: string,
+    strategyVersion: string,
+    mode?: ReplayMode,
+  ) => Promise<void>;
   onCompareExitModes?: (
     modelVersion: string,
     strategyVersion: string,
@@ -450,6 +455,26 @@ export function ExperimentLabPanel({
           >
             {isRunningReplay ? "Running Replay..." : "Run Experiment Replay"}
           </button>
+          <button
+            type="button"
+            data-testid="run-fast-replay-btn"
+            disabled={isRunningReplay}
+            title="Быстрый приближённый прогон (5m сетка + кэш вероятностей). Promote заблокирован."
+            onClick={() => void onRunReplay(selectedModelVersion, selectedStrategyVersion, "fast")}
+            className="px-3 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+          >
+            {isRunningReplay ? "Running..." : "⚡ Fast Replay"}
+          </button>
+          <button
+            type="button"
+            data-testid="run-brain-replay-btn"
+            disabled={isRunningReplay}
+            title="Мгновенная оценка только Мозга (Premarket + Intraday vs Polymarket, без симуляции сделок). Promote заблокирован."
+            onClick={() => void onRunReplay(selectedModelVersion, selectedStrategyVersion, "brain_only")}
+            className="px-3 py-1 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors"
+          >
+            {isRunningReplay ? "Running..." : "⚡ Brain-Only"}
+          </button>
           {onActivatePair && (
             <button
               type="button"
@@ -618,8 +643,9 @@ export function ExperimentLabPanel({
                 const deltaLl = getHeadlineDeltaLogLoss(run);
                 const bss = getHeadlineBss(run);
                 const headlineClv = getHeadlineClv(run);
-                const ddGateFail = diag ? !diag.gates.max_dd_ok : run.max_drawdown_usd > 20.0;
-                const brainSlices: Array<{ title: string; slice: BrainSliceMetrics }> = diag
+                const ddGateFail = diag?.gates ? !diag.gates.max_dd_ok : run.max_drawdown_usd > 20.0;
+                const brainSlices: Array<{ title: string; slice: BrainSliceMetrics }> =
+                  diag?.premarket && diag?.decision_entry
                   ? [
                       { title: "Premarket (до METAR)", slice: diag.premarket },
                       { title: "Decision / Entry", slice: diag.decision_entry },
@@ -660,7 +686,27 @@ export function ExperimentLabPanel({
                         </div>
                       </td>
                       <td className="px-2.5 py-2 font-mono-tabular text-slate-300 whitespace-nowrap">
-                        {run.run_id}
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{run.run_id}</span>
+                          {diag?.replay_mode === "fast" && (
+                            <span
+                              data-testid={`mode-badge-${run.run_id}`}
+                              title="Fast Replay (5m сетка + кэш вероятностей)"
+                              className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-700/70"
+                            >
+                              FAST
+                            </span>
+                          )}
+                          {diag?.replay_mode === "brain_only" && (
+                            <span
+                              data-testid={`mode-badge-${run.run_id}`}
+                              title="Brain-Only оценка (только Контур 1, без сделок)"
+                              className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-violet-950/80 text-violet-300 border border-violet-700/70"
+                            >
+                              BRAIN
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-2.5 py-2 font-mono-tabular text-sky-300 whitespace-nowrap">
                         {run.model_version}
@@ -771,15 +817,26 @@ export function ExperimentLabPanel({
                               PROMOTED
                             </span>
                           ) : (
-                            <button
-                              type="button"
-                              data-testid={`promote-run-${run.run_id}`}
-                              disabled={promotingRunId === run.run_id}
-                              onClick={() => void onPromoteRun(run)}
-                              className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors"
-                            >
-                              {promotingRunId === run.run_id ? "Promoting..." : "Promote"}
-                            </button>
+                            (() => {
+                              const isApproxRun =
+                                diag?.replay_mode === "fast" || diag?.replay_mode === "brain_only";
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid={`promote-run-${run.run_id}`}
+                                  disabled={promotingRunId === run.run_id || isApproxRun}
+                                  title={
+                                    isApproxRun
+                                      ? "Приближённый прогон (FAST/BRAIN) — для вывода в прод подтвердите полным Experiment Replay"
+                                      : "Promote this model & strategy pair to active live execution"
+                                  }
+                                  onClick={() => void onPromoteRun(run)}
+                                  className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-[11px] transition-colors"
+                                >
+                                  {promotingRunId === run.run_id ? "Promoting..." : "Promote"}
+                                </button>
+                              );
+                            })()
                           )}
                         </div>
                       </td>

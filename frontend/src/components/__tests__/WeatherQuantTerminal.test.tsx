@@ -2061,4 +2061,95 @@ describe("WeatherQuantTerminal", () => {
     expect(faqBtn).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("xray-orderbook-faq-popover")).not.toBeInTheDocument();
   });
+
+  it("dispatches fast & brain_only replay modes, renders FAST/BRAIN badges, and blocks Promote on non-full runs", () => {
+    const onRunReplay = vi.fn(async () => {});
+    const onPromoteRun = vi.fn(async () => {});
+
+    const baseRun = FIXTURE_SNAPSHOT.experiment_runs[1];
+    const baseGates = {
+      brain_beats_market: true,
+      markout_positive: true,
+      max_dd_ok: true,
+      sample_sufficient: true,
+      overall_pass: true,
+      reasons: [] as string[],
+    };
+    const runsSnapshot: TerminalSnapshotResponse = {
+      ...FIXTURE_SNAPSHOT,
+      experiment_runs: [
+        {
+          ...baseRun,
+          run_id: "exp-full-1",
+          diagnostics: {
+            ...(baseRun.diagnostics ?? {}),
+            replay_mode: "full",
+            gates: baseGates,
+          } as unknown as TerminalSnapshotResponse["experiment_runs"][0]["diagnostics"],
+        },
+        {
+          ...baseRun,
+          run_id: "exp-fast-1",
+          diagnostics: {
+            ...(baseRun.diagnostics ?? {}),
+            replay_mode: "fast",
+            gates: baseGates,
+          } as unknown as TerminalSnapshotResponse["experiment_runs"][0]["diagnostics"],
+        },
+        {
+          ...baseRun,
+          run_id: "exp-brain-1",
+          diagnostics: {
+            ...(baseRun.diagnostics ?? {}),
+            replay_mode: "brain_only",
+            gates: baseGates,
+          } as unknown as TerminalSnapshotResponse["experiment_runs"][0]["diagnostics"],
+        },
+      ],
+    };
+
+    render(
+      <WeatherQuantTerminal
+        snapshot={runsSnapshot}
+        wsStatus="connected"
+        selectedEventId="evt-rksi"
+        activeTab="experiments"
+        selectedModelVersion="ensemble-3layer-v1"
+        selectedStrategyVersion="conservative-kelly-100-v1"
+        onSelectEvent={vi.fn()}
+        onSelectTab={vi.fn()}
+        onFilterModelVersion={vi.fn()}
+        onFilterStrategyVersion={vi.fn()}
+        onTogglePause={vi.fn(async () => {})}
+        onSync={vi.fn(async () => {})}
+        onSeedDemo={vi.fn(async () => {})}
+        onRunReplay={onRunReplay}
+        onPromoteRun={onPromoteRun}
+      />,
+    );
+
+    // Trigger Fast Replay and Brain-Only buttons
+    fireEvent.click(screen.getByTestId("run-fast-replay-btn"));
+    expect(onRunReplay).toHaveBeenCalledWith("ensemble-3layer-v1", "conservative-kelly-100-v1", "fast");
+
+    fireEvent.click(screen.getByTestId("run-brain-replay-btn"));
+    expect(onRunReplay).toHaveBeenCalledWith("ensemble-3layer-v1", "conservative-kelly-100-v1", "brain_only");
+
+    // FAST and BRAIN badges render on non-full runs, absent on full run
+    expect(screen.queryByTestId("mode-badge-exp-full-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mode-badge-exp-fast-1")).toHaveTextContent("FAST");
+    expect(screen.getByTestId("mode-badge-exp-brain-1")).toHaveTextContent("BRAIN");
+
+    // Promote is enabled for full, disabled for fast & brain_only
+    const fullPromote = screen.getByTestId("promote-run-exp-full-1");
+    const fastPromote = screen.getByTestId("promote-run-exp-fast-1");
+    const brainPromote = screen.getByTestId("promote-run-exp-brain-1");
+    expect(fullPromote).not.toBeDisabled();
+    expect(fastPromote).toBeDisabled();
+    expect(brainPromote).toBeDisabled();
+
+    fireEvent.click(fastPromote);
+    fireEvent.click(brainPromote);
+    expect(onPromoteRun).not.toHaveBeenCalled();
+  });
 });

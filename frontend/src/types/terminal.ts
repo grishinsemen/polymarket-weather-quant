@@ -289,8 +289,11 @@ export interface StrategyContourMetrics {
   worst_station: StationPnlSummary | null;
 }
 
+export type ReplayMode = "full" | "fast" | "brain_only";
+
 export interface ReplayDiagnostics {
   schema_version: number;
+  replay_mode?: ReplayMode;
   primary_brain_slice: "premarket" | "decision_entry";
   is_ml_model: boolean;
   train_end_utc: string | null;

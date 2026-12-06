@@ -147,6 +147,7 @@ class ReplayDiagnostics(BaseModel):
     """Full two-contour evaluation report persisted alongside ExperimentRunSummary."""
 
     schema_version: int = 1
+    replay_mode: Literal["full", "fast", "brain_only"] = "full"
     primary_brain_slice: Literal["premarket", "decision_entry"] = "premarket"
     is_ml_model: bool = False
     train_end_utc: datetime | None = None

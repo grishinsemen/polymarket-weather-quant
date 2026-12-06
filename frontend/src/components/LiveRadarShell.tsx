@@ -7,6 +7,7 @@ import type {
   CalibrationEvaluationReport,
   ExitModeComparisonResult,
   ExperimentRunSummary,
+  ReplayMode,
   ReplayProgressStatus,
   TerminalSnapshotResponse,
 } from "@/types/terminal";
@@ -262,7 +263,7 @@ export function LiveRadarShell() {
   }, [fetchSnapshot, selectedModelVersion, selectedStrategyVersion]);
 
   const handleRunReplay = useCallback(
-    async (mv: string, sv: string) => {
+    async (mv: string, sv: string, mode: ReplayMode = "full") => {
       setIsRunningReplay(true);
       try {
         const resp = await fetch(`${API_BASE}/api/replay/run`, {
@@ -271,6 +272,7 @@ export function LiveRadarShell() {
           body: JSON.stringify({
             model_version: mv,
             strategy_version: sv,
+            replay_mode: mode,
             ...(replayWindowHours !== null ? { lookback_hours: replayWindowHours } : {}),
           }),
         });

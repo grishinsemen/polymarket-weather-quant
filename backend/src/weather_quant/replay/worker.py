@@ -14,7 +14,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from weather_quant.archive.parquet_store import ParquetArchiveStore
 from weather_quant.domain.clock import TemporalIntegrityError
@@ -65,6 +65,12 @@ async def _handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             def _progress(update: dict[str, Any]) -> None:
                 _emit_line({"type": "progress", "data": update})
 
+            raw_mode = str(payload.get("replay_mode", "full"))
+            r_mode: Literal["full", "fast", "brain_only"] = (
+                "fast"
+                if raw_mode == "fast"
+                else ("brain_only" if raw_mode == "brain_only" else "full")
+            )
             result = await run_experiment_replay(
                 db=db,
                 archive_store=archive_store,
@@ -75,6 +81,7 @@ async def _handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 events=events,
                 persist=False,
                 progress_cb=_progress,
+                replay_mode=r_mode,
             )
             return result.model_dump(mode="json")
 
@@ -212,6 +219,7 @@ async def run_replay_subprocess(
     dataset_end_utc: datetime | None,
     event_ids: list[str] | None = None,
     progress_cb: ProgressCallback | None = None,
+    replay_mode: Literal["full", "fast", "brain_only"] = "full",
 ) -> ExperimentReplayResult:
     data = await run_lab_job_in_subprocess(
         {
@@ -223,6 +231,7 @@ async def run_replay_subprocess(
             "dataset_start_utc": dataset_start_utc.isoformat() if dataset_start_utc else None,
             "dataset_end_utc": dataset_end_utc.isoformat() if dataset_end_utc else None,
             "event_ids": event_ids,
+            "replay_mode": replay_mode,
         },
         progress_cb=progress_cb,
     )

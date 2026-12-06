@@ -8,9 +8,11 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
 
 from weather_quant.archive.parquet_store import (
@@ -62,6 +64,7 @@ from weather_quant.replay.metrics import (
     evaluate_replay_gates,
     extract_market_probs,
 )
+from weather_quant.replay.prob_cache import DEFAULT_PROB_CACHE_DIR, DiskProbabilityCache
 from weather_quant.storage.database import Database
 from weather_quant.strategy.engine import (
     R_TRADE_EDGE_REALIZED,
@@ -280,8 +283,9 @@ def _deterministic_run_id(
     metars: Sequence[MetarObservation],
     book_count: int | None = None,
     book_stamps_sha256: str | None = None,
+    replay_mode: Literal["full", "fast", "brain_only"] = "full",
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "model_version": model_version,
         "strategy_version": strategy_version,
         "start": _ensure_utc(dataset_start_utc).isoformat(),
@@ -302,6 +306,8 @@ def _deterministic_run_id(
             for m in metars
         ],
     }
+    if replay_mode != "full":
+        payload["replay_mode"] = replay_mode
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -312,22 +318,49 @@ def _build_prob_engine(model_rec: ModelVersionRecord) -> EnsembleProbabilityEngi
     return EnsembleProbabilityEngine.from_model_config(model_rec.config_json)
 
 
+_TZ_CACHE: dict[str, Any] = {}
+
+
+def _get_zoneinfo(tz_name: str) -> Any:
+    cached = _TZ_CACHE.get(tz_name)
+    if cached is not None:
+        return cached
+    try:
+        tz: Any = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+    _TZ_CACHE[tz_name] = tz
+    return tz
+
+
+def _group_routine_metars_by_station(
+    metars: Sequence[MetarObservation],
+) -> dict[str, list[MetarObservation]]:
+    grouped: dict[str, list[MetarObservation]] = {}
+    for obs in metars:
+        if not obs.is_routine or obs.raw_report.strip().upper().startswith("SPECI"):
+            continue
+        grouped.setdefault(obs.station_icao.strip().upper(), []).append(obs)
+    return grouped
+
+
 def _resolve_winning_bucket_index(
     event: WeatherEvent,
     metars: Sequence[MetarObservation],
     cutoff_utc: datetime,
+    *,
+    metars_by_station: Mapping[str, Sequence[MetarObservation]] | None = None,
 ) -> int | None:
     """Determine winning Bucket index for a settled event from Routine METARs."""
-    try:
-        station_tz = ZoneInfo(event.station.timezone)
-    except Exception:
-        station_tz = timezone.utc
+    station_tz = _get_zoneinfo(event.station.timezone)
+    icao_up = event.station.icao.strip().upper()
+    station_metars = metars_by_station.get(icao_up, ()) if metars_by_station is not None else metars
 
     day_temps_c: list[float] = []
-    for obs in metars:
+    for obs in station_metars:
         if not obs.is_routine or obs.raw_report.strip().upper().startswith("SPECI"):
             continue
-        if obs.station_icao.strip().upper() != event.station.icao.strip().upper():
+        if metars_by_station is None and obs.station_icao.strip().upper() != icao_up:
             continue
         obs_utc = _ensure_utc(obs.observed_at_utc)
         if obs_utc > cutoff_utc:
@@ -359,13 +392,16 @@ def _compute_brier_score(
     latest_probs: Mapping[str, EventProbabilitySnapshot],
     metars: Sequence[MetarObservation],
     dataset_end_utc: datetime,
+    *,
+    metars_by_station: Mapping[str, Sequence[MetarObservation]] | None = None,
 ) -> float:
+    by_st = metars_by_station if metars_by_station is not None else _group_routine_metars_by_station(metars)
     scores: list[float] = []
     for event in events:
         snap = latest_probs.get(event.event_id)
         if snap is None or not snap.buckets:
             continue
-        true_idx = _resolve_winning_bucket_index(event, metars, dataset_end_utc)
+        true_idx = _resolve_winning_bucket_index(event, metars, dataset_end_utc, metars_by_station=by_st)
         if true_idx is None:
             continue
         prob_by_bucket = {b.bucket_id: b.fair_probability for b in snap.buckets}
@@ -385,13 +421,16 @@ def _compute_log_loss(
     latest_probs: Mapping[str, EventProbabilitySnapshot],
     metars: Sequence[MetarObservation],
     dataset_end_utc: datetime,
+    *,
+    metars_by_station: Mapping[str, Sequence[MetarObservation]] | None = None,
 ) -> float | None:
+    by_st = metars_by_station if metars_by_station is not None else _group_routine_metars_by_station(metars)
     losses: list[float] = []
     for event in events:
         snap = latest_probs.get(event.event_id)
         if snap is None or not snap.buckets:
             continue
-        true_idx = _resolve_winning_bucket_index(event, metars, dataset_end_utc)
+        true_idx = _resolve_winning_bucket_index(event, metars, dataset_end_utc, metars_by_station=by_st)
         if true_idx is None or true_idx >= len(event.buckets):
             continue
         prob_by_bucket = {b.bucket_id: b.fair_probability for b in snap.buckets}
@@ -408,6 +447,8 @@ async def settle_expired_events(
     events: Sequence[WeatherEvent],
     metars: Sequence[MetarObservation],
     now: datetime,
+    *,
+    metars_by_station: Mapping[str, Sequence[MetarObservation]] | None = None,
 ) -> int:
     """Settle open positions and cancel leftover resting orders for closed events with METARs."""
     now_utc = _ensure_utc(now)
@@ -428,9 +469,9 @@ async def settle_expired_events(
     if not active_event_ids:
         return 0
 
-    metars_by_icao: dict[str, list[MetarObservation]] = {}
-    for m in metars:
-        metars_by_icao.setdefault(m.station_icao.upper(), []).append(m)
+    metars_by_icao: Mapping[str, Sequence[MetarObservation]] = (
+        metars_by_station if metars_by_station is not None else _group_routine_metars_by_station(metars)
+    )
 
     settled_count = 0
     for event in events:
@@ -439,8 +480,7 @@ async def settle_expired_events(
         close_utc = settlement_close_utc(event)
         if now_utc < close_utc:
             continue
-        station_metars = metars_by_icao.get(event.station.icao.upper(), ())
-        true_idx = _resolve_winning_bucket_index(event, station_metars, now_utc)
+        true_idx = _resolve_winning_bucket_index(event, metars, now_utc, metars_by_station=metars_by_icao)
         if true_idx is None:
             continue
         winning_bucket_id = event.buckets[true_idx].bucket_id
@@ -499,18 +539,35 @@ async def settle_expired_events(
 _settle_expired_events = settle_expired_events
 
 
-def _ensemble_covers_local_date(ens: EnsembleSnapshot, event: WeatherEvent, ev_tz: Any) -> bool:
+def _ensemble_covers_local_date(
+    ens: EnsembleSnapshot,
+    event: WeatherEvent,
+    ev_tz: Any,
+    *,
+    cover_cache: dict[tuple[int, Any, str], bool] | None = None,
+) -> bool:
     """Return True if *ens* covers a full local day (>= 23h) on *event.local_date*."""
     from weather_quant.probability.engine import MIN_FULL_LOCAL_DAY_HOURS
 
+    if cover_cache is not None:
+        ck = (id(ens), event.local_date, event.station.timezone)
+        cached = cover_cache.get(ck)
+        if cached is not None:
+            return cached
+
     if not ens.hourly_timestamps_utc:
-        return False
-    count = sum(
-        1
-        for ts in ens.hourly_timestamps_utc
-        if _ensure_utc(ts).astimezone(ev_tz).date() == event.local_date
-    )
-    return count >= MIN_FULL_LOCAL_DAY_HOURS
+        res = False
+    else:
+        count = sum(
+            1
+            for ts in ens.hourly_timestamps_utc
+            if _ensure_utc(ts).astimezone(ev_tz).date() == event.local_date
+        )
+        res = count >= MIN_FULL_LOCAL_DAY_HOURS
+
+    if cover_cache is not None:
+        cover_cache[(id(ens), event.local_date, event.station.timezone)] = res
+    return res
 
 
 def _select_freshest_ensemble(
@@ -518,6 +575,8 @@ def _select_freshest_ensemble(
     by_event: EnsembleSnapshot | None,
     by_station: EnsembleSnapshot | None,
     ev_tz: Any,
+    *,
+    cover_cache: dict[tuple[int, Any, str], bool] | None = None,
 ) -> EnsembleSnapshot | None:
     """Pick the freshest available full-day ensemble covering *event.local_date* and project its date MOS anchors."""
     candidates: list[EnsembleSnapshot] = []
@@ -527,11 +586,493 @@ def _select_freshest_ensemble(
         candidates.append(by_station)
     if not candidates:
         return None
-    covering = [c for c in candidates if _ensemble_covers_local_date(c, event, ev_tz)]
+    covering = [c for c in candidates if _ensemble_covers_local_date(c, event, ev_tz, cover_cache=cover_cache)]
     if not covering:
         return None
     chosen = max(covering, key=lambda c: _ensure_utc(c.ingested_at_utc))
     return apply_date_mos_anchors(chosen, event.local_date)
+
+
+async def _execute_brain_only_replay(
+    *,
+    events_sorted: list[WeatherEvent],
+    model_rec: ModelVersionRecord,
+    strategy_rec: StrategyVersionRecord,
+    books_sorted: list[OrderBookSnapshot],
+    ensembles_sorted: list[EnsembleSnapshot],
+    metars_sorted: list[MetarObservation],
+    prior_ensembles: Sequence[EnsembleSnapshot],
+    prior_metars: Sequence[MetarObservation],
+    start_utc: datetime,
+    end_utc: datetime,
+    strict_temporal: bool,
+    mos_model: QuantileMosModel | None,
+    recent_bias_by_station: Mapping[str, Sequence[DailyBiasObservation]] | None,
+    progress_cb: ReplayProgressCallback | None,
+    prob_cache: Any,
+    book_scan: OrderBookMetadataScan | None,
+    run_id: str,
+) -> ExperimentReplayResult:
+    """Fast Brain-Only evaluation: skips StrategyEngine/SQLite/JSON book decoding and evaluates Premarket + Intraday."""
+    if progress_cb is not None:
+        progress_cb(
+            {
+                "stage": "simulating",
+                "label": "Brain-Only: scanning scalar market books...",
+                "current": 0,
+                "total": max(1, len(events_sorted)),
+                "pct": 20,
+            }
+        )
+
+    base_prob_engine = _build_prob_engine(model_rec)
+    mos_provider = (
+        MosProbabilityProvider(mos_model=mos_model, baseline_engine=base_prob_engine)
+        if mos_model is not None
+        else None
+    )
+
+    prior_ens_sorted = sorted(
+        (pe for pe in prior_ensembles if _ensure_utc(pe.ingested_at_utc) <= start_utc),
+        key=lambda e: (_ensure_utc(e.ingested_at_utc), e.event_id),
+    )
+    prior_met_sorted = sorted(
+        (pm for pm in prior_metars if _metar_available_at_utc(pm) <= start_utc),
+        key=_metar_available_at_utc,
+    )
+    all_metars_dedup: list[MetarObservation] = []
+    seen_mk: set[tuple[str, datetime, str]] = set()
+    for m in (*prior_met_sorted, *metars_sorted):
+        mk = (m.station_icao.strip().upper(), _ensure_utc(m.observed_at_utc), m.raw_report)
+        if mk not in seen_mk:
+            seen_mk.add(mk)
+            all_metars_dedup.append(m)
+    all_metars_dedup.sort(key=_metar_available_at_utc)
+
+    metars_by_icao = _group_routine_metars_by_station(all_metars_dedup)
+    metars_win_by_icao = _group_routine_metars_by_station(metars_sorted)
+    ens_by_icao: dict[str, list[EnsembleSnapshot]] = {}
+    for e in (*prior_ens_sorted, *ensembles_sorted):
+        ens_by_icao.setdefault(e.station_icao.strip().upper(), []).append(e)
+    for lst in ens_by_icao.values():
+        lst.sort(key=lambda x: _ensure_utc(x.ingested_at_utc))
+
+    close_by_event = {e.event_id: settlement_close_utc(e) for e in events_sorted}
+    event_tz_by_id = {e.event_id: _get_zoneinfo(e.station.timezone) for e in events_sorted}
+
+    winning_idx_by_event: dict[str, int] = {}
+    entry_winning_idx_by_event: dict[str, int] = {}
+    target_events: list[WeatherEvent] = []
+    for ev in events_sorted:
+        close_utc = close_by_event[ev.event_id]
+        if end_utc < close_utc or start_utc > close_utc:
+            continue
+        ev_tz = event_tz_by_id[ev.event_id]
+        local_day_start_utc = datetime(
+            ev.local_date.year, ev.local_date.month, ev.local_date.day, 0, 0, tzinfo=ev_tz
+        ).astimezone(timezone.utc)
+        w_full = _resolve_winning_bucket_index(ev, all_metars_dedup, end_utc, metars_by_station=metars_by_icao)
+        if w_full is None:
+            continue
+        if start_utc <= local_day_start_utc + timedelta(hours=2):
+            w_pm = _resolve_winning_bucket_index(ev, metars_sorted, end_utc, metars_by_station=metars_win_by_icao)
+            if w_pm is not None:
+                winning_idx_by_event[ev.event_id] = w_pm
+        entry_winning_idx_by_event[ev.event_id] = w_full
+        target_events.append(ev)
+
+    # Read lightweight scalar book quotes via PyArrow pushdown (or in-memory books)
+    ob_rows_by_ev: dict[str, list[tuple[datetime, str, str, float | None, float | None, float | None, bool]]] = {}
+    target_eids = [e.event_id for e in target_events]
+    if target_eids:
+        if book_scan is not None and book_scan.file_ranges:
+            target_eid_set = set(target_eids)
+            for fpath, f_min, f_max in book_scan.file_ranges:
+                if f_max < start_utc or f_min > end_utc:
+                    continue
+                try:
+                    tbl = pq.read_table(
+                        fpath,
+                        columns=[
+                            "event_id",
+                            "bucket_id",
+                            "token_id",
+                            "best_bid",
+                            "best_ask",
+                            "midpoint",
+                            "ingested_at_utc",
+                            "is_stale",
+                        ],
+                        filters=[("event_id", "in", target_eids)],
+                    )
+                except Exception:
+                    continue
+                if tbl.num_rows == 0:
+                    continue
+                for eid, bid, tid, b_bid, b_ask, mid, ts, st in zip(
+                    tbl["event_id"].to_pylist(),
+                    tbl["bucket_id"].to_pylist(),
+                    tbl["token_id"].to_pylist(),
+                    tbl["best_bid"].to_pylist(),
+                    tbl["best_ask"].to_pylist(),
+                    tbl["midpoint"].to_pylist(),
+                    tbl["ingested_at_utc"].to_pylist(),
+                    tbl["is_stale"].to_pylist(),
+                ):
+                    if eid not in target_eid_set:
+                        continue
+                    ts_u = _ensure_utc(ts)
+                    if start_utc <= ts_u <= end_utc:
+                        ob_rows_by_ev.setdefault(str(eid), []).append(
+                            (ts_u, str(bid), str(tid), b_bid, b_ask, mid, bool(st))
+                        )
+        else:
+            target_eid_set = set(target_eids)
+            for b in books_sorted:
+                if b.event_id in target_eid_set:
+                    ts_u = _ensure_utc(b.ingested_at_utc)
+                    if start_utc <= ts_u <= end_utc:
+                        ob_rows_by_ev.setdefault(b.event_id, []).append(
+                            (ts_u, b.bucket_id, b.token_id, b.best_bid, b.best_ask, b.midpoint, bool(b.is_stale))
+                        )
+        for lst in ob_rows_by_ev.values():
+            lst.sort(key=lambda x: x[0])
+
+    ens_cover_cache: dict[tuple[int, Any, str], bool] = {}
+    rolling_bias_cache: dict[tuple[str, Any, Any, Any], list[DailyBiasObservation]] = {}
+    station_by_icao = {ev.station.icao.strip().upper(): ev.station for ev in events_sorted}
+    premarket_obs_list: list[ForecastEvalObservation] = []
+    decision_obs_list: list[ForecastEvalObservation] = []
+
+    def _make_light_books(
+        ev: WeatherEvent,
+        state: dict[str, tuple[datetime, str, float | None, float | None, float | None, bool]],
+    ) -> dict[str, OrderBookSnapshot]:
+        out: dict[str, OrderBookSnapshot] = {}
+        for bid_id, (ts_u, tid, b_bid, b_ask, mid, st) in state.items():
+            spread = round(b_ask - b_bid, 6) if (b_bid is not None and b_ask is not None) else None
+            out[bid_id] = OrderBookSnapshot(
+                event_id=ev.event_id,
+                bucket_id=bid_id,
+                token_id=tid,
+                bids=[],
+                asks=[],
+                best_bid=b_bid,
+                best_ask=b_ask,
+                midpoint=mid,
+                spread=spread,
+                tick_size=0.01,
+                ingested_at_utc=ts_u,
+                is_stale=st,
+            )
+        return out
+
+    def _compute_snap_for_time(
+        ev: WeatherEvent,
+        ev_tz: Any,
+        dec_time: datetime,
+    ) -> tuple[EventProbabilitySnapshot | None, int]:
+        icao_ev = ev.station.icao.strip().upper()
+        cands = [e for e in ens_by_icao.get(icao_ev, ()) if _ensure_utc(e.ingested_at_utc) < dec_time]
+        ens: EnsembleSnapshot | None = None
+        for cand in reversed(cands):
+            chosen = _select_freshest_ensemble(ev, cand, None, ev_tz, cover_cache=ens_cover_cache)
+            if chosen is not None:
+                ens = chosen
+                break
+        if ens is None:
+            return None, 0
+        station_metars = [
+            m for m in metars_by_icao.get(icao_ev, ()) if _metar_available_at_utc(m) < dec_time
+        ]
+        local_day_metars = sum(
+            1 for m in station_metars if _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == ev.local_date
+        )
+        tick_local_day = dec_time.astimezone(ev_tz).date()
+        shared_key = (model_rec.model_version, ev.event_id, _ensure_utc(ens.ingested_at_utc), len(station_metars), tick_local_day)
+        if prob_cache is not None and shared_key in prob_cache:
+            return prob_cache[shared_key].model_copy(update={"computed_at_utc": dec_time}), local_day_metars
+
+        if recent_bias_by_station is not None:
+            bias_obs: Sequence[DailyBiasObservation] = recent_bias_by_station.get(icao_ev, ())
+            global_bias_obs = [obs for lst in recent_bias_by_station.values() for obs in lst]
+        else:
+            ck = (icao_ev, ev.polarity.value, ev.local_date, tick_local_day)
+            if ck not in rolling_bias_cache:
+                rolling_bias_cache[ck] = build_daily_bias_observations_from_history(
+                    station=ev.station,
+                    polarity=ev.polarity,
+                    remark_tenths_enabled=ev.remark_tenths_enabled,
+                    ensembles=[e for e in ens_by_icao.get(icao_ev, ()) if _ensure_utc(e.ingested_at_utc) < dec_time],
+                    metars=station_metars,
+                    before_local_date=ev.local_date,
+                    window_days=base_prob_engine.bias_window_days,
+                    decision_time_utc=dec_time,
+                    use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
+                    regional_nwp_weights=base_prob_engine.regional_nwp_weights,
+                    use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
+                    regional_family_weights=base_prob_engine.regional_family_weights,
+                    shadow_model_weights=base_prob_engine.shadow_model_weights,
+                    use_family_variance=base_prob_engine.use_family_variance,
+                    regional_het_var=base_prob_engine.regional_het_var,
+                    regional_family_het_var=base_prob_engine.regional_family_het_var,
+                    select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                )
+            bias_obs = rolling_bias_cache[ck]
+            global_bias_obs = []
+            seen_gk: set[tuple[str, Any]] = set()
+            for other_icao, other_station in station_by_icao.items():
+                o_tz = _get_zoneinfo(other_station.timezone)
+                o_day = dec_time.astimezone(o_tz).date()
+                ok = (other_icao, ev.polarity.value, ev.local_date, o_day)
+                if ok not in rolling_bias_cache:
+                    rolling_bias_cache[ok] = build_daily_bias_observations_from_history(
+                        station=other_station,
+                        polarity=ev.polarity,
+                        remark_tenths_enabled=ev.remark_tenths_enabled,
+                        ensembles=[e for e in ens_by_icao.get(other_icao, ()) if _ensure_utc(e.ingested_at_utc) < dec_time],
+                        metars=[m for m in metars_by_icao.get(other_icao, ()) if _metar_available_at_utc(m) < dec_time],
+                        before_local_date=ev.local_date,
+                        window_days=base_prob_engine.bias_window_days,
+                        decision_time_utc=dec_time,
+                        use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
+                        regional_nwp_weights=base_prob_engine.regional_nwp_weights,
+                        use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
+                        regional_family_weights=base_prob_engine.regional_family_weights,
+                        shadow_model_weights=base_prob_engine.shadow_model_weights,
+                        use_family_variance=base_prob_engine.use_family_variance,
+                        regional_het_var=base_prob_engine.regional_het_var,
+                        regional_family_het_var=base_prob_engine.regional_family_het_var,
+                        select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                    )
+                for b_item in rolling_bias_cache[ok]:
+                    gk = (other_icao, b_item.local_date)
+                    if gk not in seen_gk:
+                        seen_gk.add(gk)
+                        global_bias_obs.append(b_item)
+
+        clock = VirtualClock(dec_time)
+        try:
+            if mos_provider is not None and mos_provider.is_station_covered(ev.station.icao):
+                snap = mos_provider.compute_probabilities(
+                    station=ev.station,
+                    event=ev,
+                    ensemble=ens,
+                    recent_bias_obs=bias_obs,
+                    intraday_metars=station_metars,
+                    clock=clock,
+                    strict_temporal=strict_temporal,
+                )
+            else:
+                snap = base_prob_engine.compute_probabilities(
+                    station=ev.station,
+                    event=ev,
+                    ensemble=ens,
+                    recent_bias_obs=bias_obs,
+                    intraday_metars=station_metars,
+                    clock=clock,
+                    model_version=model_rec.model_version,
+                    strict_temporal=strict_temporal,
+                    global_bias_obs=global_bias_obs,
+                )
+        except TemporalIntegrityError:
+            raise
+        except (ValueError, ZoneInfoNotFoundError):
+            return None, local_day_metars
+
+        if prob_cache is not None:
+            prob_cache[shared_key] = snap
+        return snap, local_day_metars
+
+    total_ev = max(1, len(target_events))
+    for idx_ev, ev in enumerate(target_events, start=1):
+        ev_tz = event_tz_by_id[ev.event_id]
+        icao_ev = ev.station.icao.strip().upper()
+        day_m = [
+            m
+            for m in metars_by_icao.get(icao_ev, ())
+            if _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == ev.local_date
+            and _metar_available_at_utc(m) <= end_utc
+        ]
+        if not day_m:
+            continue
+        first_m_ts = min(_metar_available_at_utc(m) for m in day_m)
+        midday_cutoff = datetime(
+            ev.local_date.year, ev.local_date.month, ev.local_date.day, 12, 30, tzinfo=ev_tz
+        ).astimezone(timezone.utc)
+
+        state: dict[str, tuple[datetime, str, float | None, float | None, float | None, bool]] = {}
+        pm_choice: tuple[datetime, dict[str, OrderBookSnapshot]] | None = None
+        intra_choice: tuple[datetime, dict[str, OrderBookSnapshot]] | None = None
+        n_b = len(ev.buckets)
+        for ts_u, bid_id, tid, b_bid, b_ask, mid, st in ob_rows_by_ev.get(ev.event_id, ()):
+            state[bid_id] = (ts_u, tid, b_bid, b_ask, mid, st)
+            if len(state) < n_b:
+                continue
+            if ts_u < first_m_ts:
+                lbooks = _make_light_books(ev, state)
+                if extract_market_probs(ev, lbooks, reference_utc=ts_u, max_book_age_seconds=3600.0) is not None:
+                    pm_choice = (ts_u, lbooks)
+            elif ts_u <= midday_cutoff:
+                lbooks = _make_light_books(ev, state)
+                if extract_market_probs(ev, lbooks, reference_utc=ts_u, max_book_age_seconds=3600.0) is not None:
+                    intra_choice = (ts_u, lbooks)
+
+        if pm_choice is not None:
+            pm_ts, pm_books = pm_choice
+            dec_t = pm_ts + timedelta(milliseconds=1)
+            snap, m_cnt = _compute_snap_for_time(ev, ev_tz, dec_t)
+            if snap is not None and m_cnt == 0:
+                premarket_obs_list.append(
+                    ForecastEvalObservation(
+                        event=ev,
+                        prob_snapshot=snap,
+                        books=pm_books,
+                        captured_at_utc=dec_t,
+                        metar_count_local_day=0,
+                    )
+                )
+
+        if intra_choice is not None:
+            in_ts, in_books = intra_choice
+            dec_t = in_ts + timedelta(milliseconds=1)
+            snap, m_cnt = _compute_snap_for_time(ev, ev_tz, dec_t)
+            if snap is not None:
+                decision_obs_list.append(
+                    ForecastEvalObservation(
+                        event=ev,
+                        prob_snapshot=snap,
+                        books=in_books,
+                        captured_at_utc=dec_t,
+                        metar_count_local_day=m_cnt,
+                    )
+                )
+
+        if progress_cb is not None and (idx_ev % max(1, total_ev // 10) == 0 or idx_ev == total_ev):
+            progress_cb(
+                {
+                    "stage": "simulating",
+                    "label": f"Brain-Only: {idx_ev} / {total_ev} events",
+                    "current": idx_ev,
+                    "total": total_ev,
+                    "pct": 25 + int(70 * (idx_ev / total_ev)),
+                }
+            )
+
+    is_ml_model = mos_provider is not None or is_ml_mos_model(model_rec)
+    covered_stations: set[str] | None = None
+    if is_ml_model:
+        if mos_model is not None and getattr(mos_model, "covered_stations", None):
+            covered_stations = {str(s).strip().upper() for s in mos_model.covered_stations}
+        elif isinstance((model_rec.config_json or {}).get("covered_stations"), list):
+            covered_stations = {str(s).strip().upper() for s in model_rec.config_json["covered_stations"]}
+
+    premarket_metrics = compute_brain_slice_metrics(
+        label="premarket",
+        observations=premarket_obs_list,
+        winning_idx_by_event=winning_idx_by_event,
+        train_end_utc=model_rec.train_end_utc,
+    )
+    decision_metrics = compute_brain_slice_metrics(
+        label="decision_entry",
+        observations=decision_obs_list,
+        winning_idx_by_event=entry_winning_idx_by_event,
+        train_end_utc=model_rec.train_end_utc,
+    )
+    ml_cov_premarket = (
+        compute_brain_slice_metrics(
+            label="ml_covered_premarket",
+            observations=premarket_obs_list,
+            winning_idx_by_event=winning_idx_by_event,
+            train_end_utc=model_rec.train_end_utc,
+            allowed_stations=covered_stations,
+        )
+        if covered_stations
+        else None
+    )
+    ml_cov_decision = (
+        compute_brain_slice_metrics(
+            label="ml_covered_decision_entry",
+            observations=decision_obs_list,
+            winning_idx_by_event=entry_winning_idx_by_event,
+            train_end_utc=model_rec.train_end_utc,
+            allowed_stations=covered_stations,
+        )
+        if covered_stations
+        else None
+    )
+    primary_slice_name: Literal["premarket", "decision_entry"] = (
+        "premarket"
+        if (premarket_metrics.market_sample_count > 0 or decision_metrics.market_sample_count == 0)
+        else "decision_entry"
+    )
+    primary_brain = premarket_metrics if primary_slice_name == "premarket" else decision_metrics
+    brier_score = (
+        premarket_metrics.model_brier
+        if premarket_metrics.model_brier is not None
+        else (decision_metrics.model_brier if decision_metrics.model_brier is not None else 0.0)
+    )
+    log_loss = (
+        premarket_metrics.model_log_loss
+        if premarket_metrics.model_log_loss is not None
+        else decision_metrics.model_log_loss
+    )
+    strategy_metrics = compute_strategy_contour_metrics(
+        clvs=[],
+        fills=[],
+        positions=[],
+        equity_points=[(start_utc, strategy_rec.reference_bankroll), (end_utc, strategy_rec.reference_bankroll)],
+        initial_bankroll=strategy_rec.reference_bankroll,
+        final_equity=strategy_rec.reference_bankroll,
+        max_drawdown_usd=0.0,
+        net_return_pct=0.0,
+    )
+    gates = evaluate_replay_gates(
+        primary_brain=primary_brain,
+        strategy=strategy_metrics,
+        fill_rate=0.0,
+        trade_count=0,
+        min_sub_markout_samples=3,
+    )
+    diagnostics = ReplayDiagnostics(
+        replay_mode="brain_only",
+        primary_brain_slice=primary_slice_name,
+        is_ml_model=is_ml_model,
+        train_end_utc=model_rec.train_end_utc,
+        premarket=premarket_metrics,
+        decision_entry=decision_metrics,
+        ml_covered_premarket=ml_cov_premarket,
+        ml_covered_decision_entry=ml_cov_decision,
+        strategy=strategy_metrics,
+        gates=gates,
+    )
+    summary = ExperimentRunSummary(
+        run_id=run_id,
+        model_version=model_rec.model_version,
+        strategy_version=strategy_rec.strategy_version,
+        dataset_start_utc=start_utc,
+        dataset_end_utc=end_utc,
+        brier_score=brier_score,
+        log_loss=log_loss,
+        sharpe_ratio=0.0,
+        avg_clv=0.0,
+        fill_rate=0.0,
+        trade_count=0,
+        max_drawdown_usd=0.0,
+        net_pnl_usd=0.0,
+        net_return_pct=0.0,
+        is_promoted=False,
+        created_at_utc=end_utc,
+        diagnostics=diagnostics.model_dump(mode="json"),
+    )
+    return ExperimentReplayResult(
+        summary=summary,
+        trade_log=[],
+        equity_curve=[],
+        order_count=0,
+        filled_order_count=0,
+        sharpe_ratio=0.0,
+    )
 
 
 async def _execute_replay_isolated(
@@ -551,9 +1092,11 @@ async def _execute_replay_isolated(
     prior_ensembles: Sequence[EnsembleSnapshot] = (),
     prior_metars: Sequence[MetarObservation] = (),
     progress_cb: ReplayProgressCallback | None = None,
-    prob_cache: dict[tuple[Any, ...], EventProbabilitySnapshot] | None = None,
+    prob_cache: Any = None,
     book_scan: OrderBookMetadataScan | None = None,
     book_chunk_iter_fn: Callable[[Sequence[datetime]], Iterator[tuple[int, int, list[OrderBookSnapshot]]]] | None = None,
+    replay_mode: Literal["full", "fast", "brain_only"] = "full",
+    prob_cache_dir: Path | str | None = None,
 ) -> ExperimentReplayResult:
     start_utc = _ensure_utc(dataset_start_utc)
     end_utc = _ensure_utc(dataset_end_utc)
@@ -584,6 +1127,56 @@ async def _execute_replay_isolated(
         ),
     )
 
+    run_id = _deterministic_run_id(
+        model_version=model_rec.model_version,
+        strategy_version=strategy_rec.strategy_version,
+        dataset_start_utc=start_utc,
+        dataset_end_utc=end_utc,
+        events=events_sorted,
+        books=books_sorted,
+        ensembles=ensembles_sorted,
+        metars=metars_sorted,
+        book_count=book_scan.row_count if use_streaming_books and book_scan is not None else None,
+        book_stamps_sha256=(
+            book_scan.book_stamps_sha256 if use_streaming_books and book_scan is not None else None
+        ),
+        replay_mode=replay_mode,
+    )
+
+    owned_disk_cache: DiskProbabilityCache | None = None
+    if replay_mode in ("fast", "brain_only") and prob_cache is None:
+        owned_disk_cache = DiskProbabilityCache(
+            model_rec,
+            cache_dir=prob_cache_dir if prob_cache_dir is not None else DEFAULT_PROB_CACHE_DIR,
+        )
+        owned_disk_cache.load()
+        prob_cache = owned_disk_cache
+
+    if replay_mode == "brain_only":
+        try:
+            return await _execute_brain_only_replay(
+                events_sorted=events_sorted,
+                model_rec=model_rec,
+                strategy_rec=strategy_rec,
+                books_sorted=books_sorted,
+                ensembles_sorted=ensembles_sorted,
+                metars_sorted=metars_sorted,
+                prior_ensembles=prior_ensembles,
+                prior_metars=prior_metars,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                strict_temporal=strict_temporal,
+                mos_model=mos_model,
+                recent_bias_by_station=recent_bias_by_station,
+                progress_cb=progress_cb,
+                prob_cache=prob_cache,
+                book_scan=book_scan,
+                run_id=run_id,
+            )
+        finally:
+            if owned_disk_cache is not None:
+                owned_disk_cache.flush()
+
     if decision_times is not None:
         ticks = sorted(_ensure_utc(t) for t in decision_times)
         if strict_temporal and ticks:
@@ -613,22 +1206,8 @@ async def _execute_replay_isolated(
             raw_stamps.add(_ensure_utc(e.ingested_at_utc) + timedelta(milliseconds=1))
         for m in metars_sorted:
             raw_stamps.add(_metar_available_at_utc(m) + timedelta(milliseconds=1))
-        ticks = _coalesce_replay_ticks(raw_stamps)
-
-    run_id = _deterministic_run_id(
-        model_version=model_rec.model_version,
-        strategy_version=strategy_rec.strategy_version,
-        dataset_start_utc=start_utc,
-        dataset_end_utc=end_utc,
-        events=events_sorted,
-        books=books_sorted,
-        ensembles=ensembles_sorted,
-        metars=metars_sorted,
-        book_count=book_scan.row_count if use_streaming_books and book_scan is not None else None,
-        book_stamps_sha256=(
-            book_scan.book_stamps_sha256 if use_streaming_books and book_scan is not None else None
-        ),
-    )
+        tick_step = timedelta(minutes=5) if replay_mode == "fast" else timedelta(seconds=60)
+        ticks = _coalesce_replay_ticks(raw_stamps, min_step=tick_step)
 
     iso_db = Database(":memory:")
     await iso_db.initialize()
@@ -734,6 +1313,9 @@ async def _execute_replay_isolated(
                 seen_settle_metar_keys.add(mk)
                 all_metars_for_settlement.append(sm)
         all_metars_for_settlement.sort(key=_metar_available_at_utc)
+        settlement_metars_by_icao = _group_routine_metars_by_station(all_metars_for_settlement)
+        metars_sorted_by_icao = _group_routine_metars_by_station(metars_sorted)
+        ens_cover_cache: dict[tuple[int, Any, str], bool] = {}
         rolling_bias_cache: dict[tuple[str, Any, Any], list[DailyBiasObservation]] = {}
         station_by_icao: dict[str, Any] = {
             ev.station.icao.strip().upper(): ev.station for ev in events_sorted
@@ -852,6 +1434,7 @@ async def _execute_replay_isolated(
                     latest_ensembles.get(event.event_id),
                     latest_ensembles_by_station.get(icao_ev),
                     ev_tz,
+                    cover_cache=ens_cover_cache,
                 )
                 if ens is None:
                     continue
@@ -905,10 +1488,7 @@ async def _execute_replay_isolated(
                             global_bias_obs = []
                             seen_gk: set[tuple[str, Any]] = set()
                             for other_icao, other_station in station_by_icao.items():
-                                try:
-                                    o_tz = ZoneInfo(other_station.timezone)
-                                except Exception:
-                                    o_tz = timezone.utc
+                                o_tz = _get_zoneinfo(other_station.timezone)
                                 o_day = tick_time.astimezone(o_tz).date()
                                 ok = (other_icao, event.polarity.value, event.local_date, o_day)
                                 if ok not in rolling_bias_cache:
@@ -1064,7 +1644,13 @@ async def _execute_replay_isolated(
                         )
 
             if metar_arrived or newly_expired:
-                await _settle_expired_events(store, events_sorted, all_metars_for_settlement, tick_time)
+                await _settle_expired_events(
+                    store,
+                    events_sorted,
+                    all_metars_for_settlement,
+                    tick_time,
+                    metars_by_station=settlement_metars_by_icao,
+                )
 
             portfolio = await engine.portfolio(model_version=model_rec.model_version)
             peak_equity = max(peak_equity, portfolio.equity_usd)
@@ -1101,7 +1687,13 @@ async def _execute_replay_isolated(
 
         # Final settlement check at dataset_end_utc
         clock.set(end_utc)
-        await _settle_expired_events(store, events_sorted, all_metars_for_settlement, end_utc)
+        await _settle_expired_events(
+            store,
+            events_sorted,
+            all_metars_for_settlement,
+            end_utc,
+            metars_by_station=settlement_metars_by_icao,
+        )
 
         final_portfolio = await engine.portfolio(model_version=model_rec.model_version)
         peak_equity = max(peak_equity, final_portfolio.equity_usd)
@@ -1170,8 +1762,20 @@ async def _execute_replay_isolated(
         fill_rate = round(len(filled_order_ids) / denom_orders, 6) if denom_orders > 0 else 0.0
 
         avg_clv = round(sum(c.clv for c in clvs) / len(clvs), 6) if clvs else 0.0
-        legacy_brier = _compute_brier_score(events_sorted, latest_probs, all_metars_for_settlement, end_utc)
-        legacy_log_loss = _compute_log_loss(events_sorted, latest_probs, all_metars_for_settlement, end_utc)
+        legacy_brier = _compute_brier_score(
+            events_sorted,
+            latest_probs,
+            all_metars_for_settlement,
+            end_utc,
+            metars_by_station=settlement_metars_by_icao,
+        )
+        legacy_log_loss = _compute_log_loss(
+            events_sorted,
+            latest_probs,
+            all_metars_for_settlement,
+            end_utc,
+            metars_by_station=settlement_metars_by_icao,
+        )
 
         net_pnl = round(final_portfolio.equity_usd - strategy_rec.reference_bankroll, 6)
         net_return_pct = (
@@ -1198,19 +1802,14 @@ async def _execute_replay_isolated(
             ).astimezone(timezone.utc)
             if start_utc > local_day_start_utc + timedelta(hours=2):
                 continue
-            win_idx = _resolve_winning_bucket_index(event, metars_sorted, end_utc)
+            win_idx = _resolve_winning_bucket_index(
+                event, metars_sorted, end_utc, metars_by_station=metars_sorted_by_icao
+            )
             if win_idx is not None:
                 winning_idx_by_event[event.event_id] = win_idx
 
         entry_winning_idx_by_event: dict[str, int] = dict(winning_idx_by_event)
         if prior_metars:
-            seen_metar_keys: set[tuple[str, datetime, str]] = set()
-            all_metars_for_entry: list[MetarObservation] = []
-            for m in (*prior_metars, *metars_sorted):
-                mk = (m.station_icao.strip().upper(), _ensure_utc(m.observed_at_utc), m.raw_report)
-                if mk not in seen_metar_keys:
-                    seen_metar_keys.add(mk)
-                    all_metars_for_entry.append(m)
             for event in events_sorted:
                 if event.event_id in entry_winning_idx_by_event:
                     continue
@@ -1220,14 +1819,16 @@ async def _execute_replay_isolated(
                 icao_up = event.station.icao.strip().upper()
                 day_routine_count = sum(
                     1
-                    for m in all_metars_for_entry
-                    if m.is_routine
-                    and not m.raw_report.strip().upper().startswith("SPECI")
-                    and m.station_icao.strip().upper() == icao_up
-                    and _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == event.local_date
+                    for m in settlement_metars_by_icao.get(icao_up, ())
+                    if _ensure_utc(m.observed_at_utc).astimezone(ev_tz).date() == event.local_date
                 )
                 if day_routine_count >= 6:
-                    win_idx = _resolve_winning_bucket_index(event, all_metars_for_entry, end_utc)
+                    win_idx = _resolve_winning_bucket_index(
+                        event,
+                        all_metars_for_settlement,
+                        end_utc,
+                        metars_by_station=settlement_metars_by_icao,
+                    )
                     if win_idx is not None:
                         entry_winning_idx_by_event[event.event_id] = win_idx
 
@@ -1334,6 +1935,7 @@ async def _execute_replay_isolated(
             min_sub_markout_samples=3,
         )
         diagnostics = ReplayDiagnostics(
+            replay_mode=replay_mode,
             primary_brain_slice=primary_slice_name,
             is_ml_model=is_ml_model,
             train_end_utc=model_rec.train_end_utc,
@@ -1376,6 +1978,8 @@ async def _execute_replay_isolated(
             avg_actual_edge=avg_actual_edge,
         )
     finally:
+        if owned_disk_cache is not None:
+            owned_disk_cache.flush()
         await iso_db.close()
 
 
@@ -1633,11 +2237,24 @@ async def promote_versions(
 
     if run_id is not None:
         async with db.conn.execute(
-            "SELECT run_id FROM experiment_runs WHERE run_id = ?", (run_id,)
+            "SELECT run_id, diagnostics_json FROM experiment_runs WHERE run_id = ?", (run_id,)
         ) as cur:
             row = await cur.fetchone()
         if row is None:
             raise ValueError(f"Unknown experiment run_id: {run_id!r}")
+        raw_diag = row["diagnostics_json"]
+        if raw_diag:
+            try:
+                parsed_diag = json.loads(str(raw_diag))
+            except json.JSONDecodeError:
+                parsed_diag = None
+            if isinstance(parsed_diag, dict):
+                r_mode = parsed_diag.get("replay_mode")
+                if r_mode in ("fast", "brain_only"):
+                    raise PermissionError(
+                        f"Cannot promote run {run_id!r} with replay_mode={r_mode!r}; "
+                        "run a full Experiment Replay before promoting to live."
+                    )
 
     await db.conn.execute("UPDATE model_versions SET is_active = 0")
     await db.conn.execute(
@@ -1697,6 +2314,7 @@ async def run_experiment_replay(
     recent_bias_by_station: Mapping[str, Sequence[DailyBiasObservation]] | None = None,
     persist: bool = True,
     progress_cb: ReplayProgressCallback | None = None,
+    replay_mode: Literal["full", "fast", "brain_only"] = "full",
 ) -> ExperimentReplayResult:
     """Run a deterministic Parquet Experiment Replay off the live event loop."""
     models = {m.model_version: m for m in await db.list_model_versions()}
@@ -1775,6 +2393,7 @@ async def run_experiment_replay(
             "prior_ensembles": prior_ensembles,
             "prior_metars": prior_metars,
             "progress_cb": progress_cb,
+            "replay_mode": replay_mode,
             "book_scan": book_scan,
             "book_chunk_iter_fn": lambda t: archive_store.iter_orderbook_tick_chunks(
                 ticks=t,
