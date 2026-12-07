@@ -12,9 +12,9 @@
   <img src="https://img.shields.io/badge/OpenAPI-3.x-6BA539?logo=openapiinitiative&logoColor=white" alt="OpenAPI" />
 </p>
 
-Событийная (event-driven) система оценки вероятностей, риск-менеджмента и симуляции исполнения ордеров (`PaperExecutor`), лаборатория детерминированных экспериментов (`Experiment Replay`), низкошумный Telegram-радар и веб-терминал (`Next.js`) для дневных температурных рынков прогнозов Polymarket, расчёт которых идёт строго по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO).
+Сервис анализа вероятностей, контроля рисков и бумажной симуляции (`PaperExecutor`) для дневных температурных рынков Polymarket, которые рассчитываются по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO). Включает движок воспроизводимых экспериментов (`Experiment Replay`), веб-терминал (`Next.js`) и Telegram-уведомления.
 
-> **Документация и архитектура:** полный комплект системно-аналитических и инженерных артефактов (SRS/NFR/RTM, ERD, интеграции, OpenAPI 3.x, State/Sequence-диаграммы, ADR и глоссарий) собран в портале [`docs/README.md`](docs/README.md).
+> **Документация:** требования, ER-диаграмма БД, интеграции, OpenAPI, схемы процессов и журнал экспериментов собраны в [`docs/README.md`](docs/README.md).
 
 > **Статус безопасности:** публичный репозиторий работает в режиме симуляции (`PaperExecutor`) на открытых публичных API без реальных ключей и транзакций. Секреты, локальные базы и архивы исключены из Git и защищены автоматическим тестом-предохранителем.
 
@@ -79,21 +79,21 @@ flowchart LR
     D --> TG
 ```
 
-## Аналитические и инженерные артефакты
+## Документация проекта
 
-| Артефакт | Назначение |
+| Документ | Содержание |
 |---|---|
-| [docs/README.md](docs/README.md) | Единый портал документации и карта артефактов Системного Аналитика |
-| [docs/requirements/SRS.md](docs/requirements/SRS.md) | Системные требования: **FR-01..FR-12**, измеримые **NFR-01..NFR-08** и **Матрица трассируемости (RTM)** |
-| [docs/architecture/data-model.md](docs/architecture/data-model.md) | Полная **ER-диаграмма** 14 таблиц `SQLite`, словарь сущностей и стратегия `OLTP vs OLAP (Parquet)` |
-| [docs/architecture/integrations.md](docs/architecture/integrations.md) | Матрица 6 внешних интеграций (SLA, квоты, fallback) и контракт WebSocket `/ws/stream` |
-| [docs/api/openapi.yaml](docs/api/openapi.yaml) | Актуальная спецификация **OpenAPI 3.x** (автогенерация из FastAPI через `scripts/export_openapi.py`) |
-| [docs/architecture/flows-and-states.md](docs/architecture/flows-and-states.md) | **State Machines** (`Weather Event`, `Maker Order & Position`) и **Sequence Diagrams** ключевых сценариев |
-| [GLOSSARY.md](GLOSSARY.md) | Единый доменный глоссарий (Ubiquitous Language): термины погоды, ордербука, риска и версионирования |
-| [docs/adr/](docs/adr/) | 5 стандартизированных Architecture Decision Records ([0001](docs/adr/0001-pure-metar-station-scope.md), [0002](docs/adr/0002-hybrid-mos-ensemble-plus-quantile-ml.md), [0003](docs/adr/0003-two-phase-maker-paper-engine-and-executor-seam.md), [0004](docs/adr/0004-split-fastapi-backend-and-nextjs-terminal.md), [0005](docs/adr/0005-zero-dollar-mos-feeds-and-honest-init-time.md)) |
-| [docs/architecture/runtime-wiring.md](docs/architecture/runtime-wiring.md) | Карта сервисов, фоновых воркеров, `app.state` и HTTP/WebSocket-роутеров |
-| [docs/experiments/README.md](docs/experiments/README.md) | Журнал гипотез и сравнений `Experiment Replay` (метрики до/после по версиям моделей) |
-| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Стандарты разработки и автоматические архитектурные guardrails (`test_09_architecture_guardrails.py`) |
+| [docs/README.md](docs/README.md) | Оглавление всей документации проекта |
+| [docs/requirements/SRS.md](docs/requirements/SRS.md) | Требования: функциональные (**FR-01..FR-12**), нефункциональные (**NFR-01..NFR-08**) и матрица покрытия тестами (**RTM**) |
+| [docs/architecture/data-model.md](docs/architecture/data-model.md) | ER-диаграмма 14 таблиц `SQLite`, описание полей и разделение `SQLite` / `Parquet` |
+| [docs/architecture/integrations.md](docs/architecture/integrations.md) | Таблица 6 внешних API (протоколы, квоты, fallback) и формат WebSocket `/ws/stream` |
+| [docs/api/openapi.yaml](docs/api/openapi.yaml) | Спецификация REST API **OpenAPI 3.x** (обновляется через `scripts/export_openapi.py`) |
+| [docs/architecture/flows-and-states.md](docs/architecture/flows-and-states.md) | Диаграммы состояний (`Weather Event`, `Maker Order`) и последовательности (`METAR/SPECI`, `Experiment Replay`) |
+| [GLOSSARY.md](GLOSSARY.md) | Словарь терминов предметной области (погода, стакан, риск, версионирование) |
+| [docs/adr/](docs/adr/) | 5 архитектурных решений (ADR): [0001](docs/adr/0001-pure-metar-station-scope.md), [0002](docs/adr/0002-hybrid-mos-ensemble-plus-quantile-ml.md), [0003](docs/adr/0003-two-phase-maker-paper-engine-and-executor-seam.md), [0004](docs/adr/0004-split-fastapi-backend-and-nextjs-terminal.md), [0005](docs/adr/0005-zero-dollar-mos-feeds-and-honest-init-time.md) |
+| [docs/architecture/runtime-wiring.md](docs/architecture/runtime-wiring.md) | Схема сервисов, фоновых воркеров, `app.state` и роутеров FastAPI |
+| [docs/experiments/README.md](docs/experiments/README.md) | Журнал экспериментов `Experiment Replay` (метрики до/после по версиям) |
+| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Правила разработки и автопроверки в CI (`test_09_architecture_guardrails.py`) |
 
 ## Модули проекта
 

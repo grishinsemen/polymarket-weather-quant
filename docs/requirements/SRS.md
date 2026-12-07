@@ -1,13 +1,11 @@
-# Software Requirements Specification (SRS)
+# Спецификация требований (SRS)
 
 **Проект:** Polymarket Daily Weather Quant Engine & Terminal  
-**Тип системы:** Event-Driven Decision, Risk Management & Order Execution Simulation Platform  
-**Версия документа:** 1.0  
 **Связанные документы:** [GLOSSARY.md](../../GLOSSARY.md) · [Data Model](../architecture/data-model.md) · [Integrations & API](../architecture/integrations.md) · [Flows & States](../architecture/flows-and-states.md) · [ADRs](../adr/)
 
 ---
 
-## 1. Бизнес-контекст и цели системы
+## 1. Контекст и границы
 
 ### 1.1 Проблема
 Дневные температурные рынки Polymarket (`Weather Event`, состоящие из взаимоисключающих `Bucket`-контрактов) рассчитываются строго по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO). Ручное управление капиталом в режиме 24/7 по часовым поясам Азии, Европы и Америки невозможно без автоматизации:
