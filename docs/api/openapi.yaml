@@ -1,0 +1,4837 @@
+openapi: 3.1.0
+info:
+  title: Polymarket Daily Weather Quant Engine
+  version: 0.1.0
+paths:
+  /api/health:
+    get:
+      summary: Health
+      operationId: health_api_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Health Api Health Get
+  /api/state:
+    get:
+      summary: Get State
+      operationId: get_state_api_state_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarStateResponse'
+  /api/stations:
+    get:
+      tags:
+      - stations
+      summary: Get Stations
+      description: Return all eligible Weather Events, latest Routine METARs, and quarantine summary.
+      operationId: get_stations_api_stations_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarStateResponse'
+  /api/stations/sync:
+    post:
+      tags:
+      - stations
+      summary: Sync Stations
+      description: Trigger an immediate discovery and Routine METAR refresh cycle.
+      operationId: sync_stations_api_stations_sync_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarStateResponse'
+  /api/quarantined:
+    get:
+      tags:
+      - stations
+      summary: Get Quarantined
+      description: Return quarantined non-METAR or ambiguous events with reason codes.
+      operationId: get_quarantined_api_quarantined_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/QuarantinedEvent'
+                type: array
+                title: Response Get Quarantined Api Quarantined Get
+  /api/clob/books:
+    get:
+      tags:
+      - clob
+      summary: Get Clob Books
+      description: Return current live CLOB Bucket orderbook snapshots.
+      operationId: get_clob_books_api_clob_books_get
+      parameters:
+      - name: event_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+      - name: token_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Token Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClobBooksResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/clob/books/ingest:
+    post:
+      tags:
+      - clob
+      summary: Ingest Clob Books
+      description: Ingest raw CLOB WS messages (or a message envelope) and optionally archive to Parquet.
+      operationId: ingest_clob_books_api_clob_books_ingest_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - additionalProperties: true
+                type: object
+              - items:
+                  additionalProperties: true
+                  type: object
+                type: array
+              title: Payload
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClobIngestResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/clob/events/{event_id}:
+    get:
+      tags:
+      - clob
+      summary: Get Clob Event Summary
+      description: Return live Bucket orderbooks, liquidity, and implied probability sum for a Weather Event.
+      operationId: get_clob_event_summary_api_clob_events__event_id__get
+      parameters:
+      - name: event_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Event Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventOrderBookSummary'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/clob/archive/health:
+    get:
+      tags:
+      - clob
+      summary: Get Archive Health
+      description: Return partitioned Parquet archive footprint and timestamp coverage metrics.
+      operationId: get_archive_health_api_clob_archive_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArchiveHealth'
+  /api/probability/events:
+    get:
+      tags:
+      - probability
+      summary: List Probability Events
+      description: Return latest persisted Fair Probability distributions across active Weather Events.
+      operationId: list_probability_events_api_probability_events_get
+      parameters:
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbabilityEventsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/probability/events/{event_id}:
+    get:
+      tags:
+      - probability
+      summary: Get Probability Event
+      description: Return the latest Fair Probability snapshot for a single Weather Event.
+      operationId: get_probability_event_api_probability_events__event_id__get
+      parameters:
+      - name: event_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Event Id
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventProbabilitySnapshot'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/probability/recompute:
+    post:
+      tags:
+      - probability
+      summary: Recompute Probabilities
+      description: Fetch/consume ensembles + persisted Routine METARs and persist 3-layer Fair Probabilities.
+      operationId: recompute_probabilities_api_probability_recompute_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/ProbabilityRecomputeRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbabilityEventsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/ml/versions:
+    get:
+      tags:
+      - ml
+      summary: List Ml Versions
+      description: List all registered ModelVersionRecord entries from SQLite.
+      operationId: list_ml_versions_api_ml_versions_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MlVersionsResponse'
+  /api/ml/covered-stations:
+    get:
+      tags:
+      - ml
+      summary: Get Covered Stations
+      description: Return top-liquidity Stations covered by Quantile ML MOS and provider status.
+      operationId: get_covered_stations_api_ml_covered_stations_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoveredStationsResponse'
+  /api/ml/benchmarks:
+    get:
+      tags:
+      - ml
+      summary: List Ml Benchmarks
+      description: Return chronological calibration benchmarks stored in registered MOS Model Versions.
+      operationId: list_ml_benchmarks_api_ml_benchmarks_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MlBenchmarksResponse'
+  /api/ml/train:
+    post:
+      tags:
+      - ml
+      summary: Train Mos Model
+      description: Train Quantile LightGBM MOS out-of-band, evaluate chronologically, and register Model Version.
+      operationId: train_mos_model_api_ml_train_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/MlTrainRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MlTrainResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/ml/drift:
+    get:
+      tags:
+      - ml
+      summary: Get Residual Drift Reports
+      description: Evaluate per-station forecast residual KS + 14-day CUSUM drift from local archives.
+      operationId: get_residual_drift_reports_api_ml_drift_get
+      parameters:
+      - name: lookback_days
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 45
+          title: Lookback Days
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MlDriftResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/portfolio:
+    get:
+      tags:
+      - strategy
+      summary: Get Strategy Portfolio
+      description: Return aggregate portfolio equity, cash, exposure, reserve, and average CLV.
+      operationId: get_strategy_portfolio_api_strategy_portfolio_get
+      parameters:
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioSummary'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/state:
+    get:
+      tags:
+      - strategy
+      summary: Get Strategy State
+      description: 'Return full strategy state: portfolio, manifest, orders, positions, fills, signals, CLV, and audit.'
+      operationId: get_strategy_state_api_strategy_state_get
+      parameters:
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 100
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyStateResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/orders:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Orders
+      description: List Maker Orders filtered optionally by status or event_id.
+      operationId: list_strategy_orders_api_strategy_orders_get
+      parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+      - name: event_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyOrdersResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/fills:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Fills
+      description: List executed fills.
+      operationId: list_strategy_fills_api_strategy_fills_get
+      parameters:
+      - name: order_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Order Id
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyFillsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/positions:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Positions
+      description: List Bucket positions.
+      operationId: list_strategy_positions_api_strategy_positions_get
+      parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+      - name: event_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyPositionsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/signals:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Signals
+      description: List generated SignalCards with Model Version and Strategy Version attribution.
+      operationId: list_strategy_signals_api_strategy_signals_get
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategySignalsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/audit:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Audit
+      description: List structured decision-reason audit log entries.
+      operationId: list_strategy_audit_api_strategy_audit_get
+      parameters:
+      - name: event_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyAuditResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/clv:
+    get:
+      tags:
+      - strategy
+      summary: List Strategy Clv
+      description: List persisted post-fill and pre-settlement CLV measurements.
+      operationId: list_strategy_clv_api_strategy_clv_get
+      parameters:
+      - name: fill_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fill Id
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyClvResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/pause:
+    post:
+      tags:
+      - strategy
+      summary: Pause Strategy
+      description: Pause new strategy entries while continuing to manage risk-reducing exits.
+      operationId: pause_strategy_api_strategy_pause_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/StrategyControlRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyControlResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/resume:
+    post:
+      tags:
+      - strategy
+      summary: Resume Strategy
+      description: Resume strategy entries after an operator pause.
+      operationId: resume_strategy_api_strategy_resume_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/StrategyControlRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyControlResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/strategy/tick:
+    post:
+      tags:
+      - strategy
+      summary: Tick Strategy
+      description: Evaluate active Weather Events against live CLOB books, Fair Probabilities, and Routine METARs.
+      operationId: tick_strategy_api_strategy_tick_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/StrategyTickRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyTickResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/replay/runs:
+    get:
+      tags:
+      - replay
+      - terminal
+      summary: Get Replay Runs
+      description: List persisted Experiment Replay runs ordered by promotion and recency.
+      operationId: get_replay_runs_api_replay_runs_get
+      parameters:
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      - name: strategy_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Version
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 100
+          title: Limit
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayRunsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/replay/status:
+    get:
+      tags:
+      - replay
+      - terminal
+      summary: Get Replay Status
+      description: Return current progress of an active Experiment Replay run.
+      operationId: get_replay_status_api_replay_status_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayProgressResponse'
+  /api/replay/run:
+    post:
+      tags:
+      - replay
+      - terminal
+      summary: Trigger Replay Run
+      description: Trigger a deterministic Parquet Experiment Replay off the live event loop.
+      operationId: trigger_replay_run_api_replay_run_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/ReplayRunRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayRunResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/replay/compare-exit-modes:
+    post:
+      tags:
+      - replay
+      - terminal
+      summary: Trigger Compare Exit Modes
+      description: Compare Hold-to-Expiry vs Dynamic Early-Exit (Post-Only Sell-to-Crowd) on archived data.
+      operationId: trigger_compare_exit_modes_api_replay_compare_exit_modes_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/CompareExitModesRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompareExitModesResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/replay/calibration-audit:
+    post:
+      tags:
+      - replay
+      - terminal
+      summary: Trigger Calibration Audit
+      description: Run leak-free walk-forward model calibration audit strictly on demand (isolated process).
+      operationId: trigger_calibration_audit_api_replay_calibration_audit_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/CalibrationAuditRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalibrationAuditResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/replay/promote:
+    post:
+      tags:
+      - replay
+      - terminal
+      summary: Promote Experiment Pair
+      description: Promote a candidate (Model Version, Strategy Version) pair while preserving all history.
+      operationId: promote_experiment_pair_api_replay_promote_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PromoteRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PromoteResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/terminal/seed-demo:
+    post:
+      tags:
+      - replay
+      - terminal
+      summary: Seed Terminal Demo
+      description: Seed realistic multi-city markets, 11-Bucket books, Parquet archives, and versioned runs.
+      operationId: seed_terminal_demo_api_terminal_seed_demo_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeedDemoResponse'
+  /api/terminal/snapshot:
+    get:
+      tags:
+      - replay
+      - terminal
+      summary: Get Terminal Snapshot
+      description: Return complete version-filtered Pro Terminal snapshot (with demo fallback on empty DB).
+      operationId: get_terminal_snapshot_api_terminal_snapshot_get
+      parameters:
+      - name: model_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      - name: strategy_version
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Version
+      - name: include_demo
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+          title: Include Demo
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TerminalSnapshotResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/telegram/status:
+    get:
+      tags:
+      - telegram
+      summary: Get Telegram Status
+      description: Return Telegram radar activation flag, dedup cache count, and last sent timestamp.
+      operationId: get_telegram_status_api_telegram_status_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelegramStatusResponse'
+  /api/telegram/test-card:
+    post:
+      tags:
+      - telegram
+      summary: Send Telegram Test Card
+      description: Render and optionally dispatch a sample high-conviction SignalCard.
+      operationId: send_telegram_test_card_api_telegram_test_card_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/TelegramTestCardRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelegramTestCardResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/telegram/command:
+    post:
+      tags:
+      - telegram
+      summary: Execute Telegram Command
+      description: Execute /status, /positions, /pause, or /resume against live engine state.
+      operationId: execute_telegram_command_api_telegram_command_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelegramCommandRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelegramCommandResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+components:
+  schemas:
+    ArchiveHealth:
+      properties:
+        base_dir:
+          type: string
+          title: Base Dir
+        total_files:
+          type: integer
+          title: Total Files
+          default: 0
+        total_bytes:
+          type: integer
+          title: Total Bytes
+          default: 0
+        kinds:
+          additionalProperties:
+            $ref: '#/components/schemas/ArchiveKindStats'
+          type: object
+          title: Kinds
+      type: object
+      required:
+      - base_dir
+      title: ArchiveHealth
+      description: Overall health and footprint metrics for the Parquet archive store.
+    ArchiveKindStats:
+      properties:
+        file_count:
+          type: integer
+          title: File Count
+          default: 0
+        row_count:
+          type: integer
+          title: Row Count
+          default: 0
+        bytes:
+          type: integer
+          title: Bytes
+          default: 0
+        partitions:
+          items:
+            type: string
+          type: array
+          title: Partitions
+        earliest_ingested_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Earliest Ingested At Utc
+        latest_ingested_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Latest Ingested At Utc
+      type: object
+      title: ArchiveKindStats
+      description: Storage and coverage statistics for a single archived stream kind.
+    AuditEntry:
+      properties:
+        audit_id:
+          type: integer
+          title: Audit Id
+        event_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+        bucket_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Bucket Id
+        decision:
+          type: string
+          title: Decision
+        reason_codes:
+          items:
+            type: string
+          type: array
+          title: Reason Codes
+        detail:
+          additionalProperties: true
+          type: object
+          title: Detail
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+      type: object
+      required:
+      - audit_id
+      - decision
+      - model_version
+      - strategy_version
+      - created_at_utc
+      title: AuditEntry
+      description: Structured decision-reason audit row.
+    Bucket:
+      properties:
+        bucket_id:
+          type: string
+          title: Bucket Id
+        market_id:
+          type: string
+          title: Market Id
+        token_id:
+          type: string
+          title: Token Id
+        no_token_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: No Token Id
+        label:
+          type: string
+          title: Label
+        lower_bound:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Lower Bound
+        upper_bound:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Upper Bound
+        unit:
+          type: string
+          enum:
+          - C
+          - F
+          title: Unit
+          default: C
+        outcome_index:
+          type: integer
+          title: Outcome Index
+          default: 0
+      type: object
+      required:
+      - bucket_id
+      - market_id
+      - token_id
+      - label
+      title: Bucket
+      description: Mutually exclusive temperature outcome slice within a Weather Event.
+    BucketBookSummary:
+      properties:
+        bucket_id:
+          type: string
+          title: Bucket Id
+        label:
+          type: string
+          title: Label
+        token_id:
+          type: string
+          title: Token Id
+        snapshot:
+          anyOf:
+          - $ref: '#/components/schemas/OrderBookSnapshot'
+          - type: 'null'
+        top_bid_liquidity_usd:
+          type: number
+          title: Top Bid Liquidity Usd
+          default: 0.0
+        top_ask_liquidity_usd:
+          type: number
+          title: Top Ask Liquidity Usd
+          default: 0.0
+        implied_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Implied Probability
+        taker_fee_at_mid:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Taker Fee At Mid
+        maker_fee:
+          type: number
+          title: Maker Fee
+          default: 0.0
+        is_stale:
+          type: boolean
+          title: Is Stale
+          default: true
+      type: object
+      required:
+      - bucket_id
+      - label
+      - token_id
+      title: BucketBookSummary
+      description: Orderbook metrics and fee context for a single Bucket within a Weather Event.
+    BucketFairProbability:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        bucket_id:
+          type: string
+          title: Bucket Id
+        label:
+          type: string
+          title: Label
+        fair_probability:
+          type: number
+          title: Fair Probability
+        raw_ensemble_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Raw Ensemble Probability
+        bias_adjusted_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Bias Adjusted Probability
+        intraday_adjusted_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Intraday Adjusted Probability
+        is_impossible:
+          type: boolean
+          title: Is Impossible
+          default: false
+        model_version:
+          type: string
+          title: Model Version
+      type: object
+      required:
+      - event_id
+      - bucket_id
+      - label
+      - fair_probability
+      - model_version
+      title: BucketFairProbability
+      description: Calibrated Fair Probability estimate for a single Bucket.
+    CalibrationAuditRequest:
+      properties:
+        lookback_days:
+          type: integer
+          maximum: 180.0
+          minimum: 1.0
+          title: Lookback Days
+          default: 45
+        tail_price_threshold:
+          type: number
+          exclusiveMaximum: 0.5
+          exclusiveMinimum: 0.0
+          title: Tail Price Threshold
+          default: 0.1
+        min_metars_per_day:
+          type: integer
+          maximum: 24.0
+          minimum: 1.0
+          title: Min Metars Per Day
+          default: 6
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      type: object
+      title: CalibrationAuditRequest
+      description: Parameters for on-demand walk-forward model calibration evaluation.
+    CalibrationAuditResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        report:
+          $ref: '#/components/schemas/CalibrationEvaluationReport'
+      type: object
+      required:
+      - report
+      title: CalibrationAuditResponse
+      description: Walk-forward Raw vs Calibrated model evaluation report.
+    CalibrationEvaluationReport:
+      properties:
+        generated_at_utc:
+          type: string
+          format: date-time
+          title: Generated At Utc
+        model_version:
+          type: string
+          title: Model Version
+          default: ensemble-3layer-v1
+        tail_price_threshold:
+          type: number
+          title: Tail Price Threshold
+          default: 0.1
+        overall_raw:
+          $ref: '#/components/schemas/CalibrationMetricsSummary'
+        overall_calibrated:
+          $ref: '#/components/schemas/CalibrationMetricsSummary'
+        stations:
+          items:
+            $ref: '#/components/schemas/StationCalibrationReport'
+          type: array
+          title: Stations
+        regime_breakdown:
+          items:
+            $ref: '#/components/schemas/RegimeErrorSummary'
+          type: array
+          title: Regime Breakdown
+        monthly_breakdown:
+          items:
+            $ref: '#/components/schemas/MonthlyErrorSummary'
+          type: array
+          title: Monthly Breakdown
+        worst_days:
+          items:
+            $ref: '#/components/schemas/WorstDayDiagnostic'
+          type: array
+          title: Worst Days
+        pit_histogram:
+          items:
+            type: integer
+          type: array
+          title: Pit Histogram
+      type: object
+      required:
+      - generated_at_utc
+      - overall_raw
+      - overall_calibrated
+      title: CalibrationEvaluationReport
+      description: Full per-station and aggregate calibration report.
+    CalibrationMetricsSummary:
+      properties:
+        sample_count:
+          type: integer
+          title: Sample Count
+          default: 0
+        brier_score:
+          type: number
+          title: Brier Score
+          default: 0.0
+        log_loss:
+          type: number
+          title: Log Loss
+          default: 0.0
+        coverage_p10_p90:
+          type: number
+          title: Coverage P10 P90
+          default: 0.0
+        tail_brier_score:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Tail Brier Score
+        tail_bucket_count:
+          type: integer
+          title: Tail Bucket Count
+          default: 0
+        mean_bias_c:
+          type: number
+          title: Mean Bias C
+          default: 0.0
+        mae_c:
+          type: number
+          title: Mae C
+          default: 0.0
+        rmse_c:
+          type: number
+          title: Rmse C
+          default: 0.0
+      type: object
+      title: CalibrationMetricsSummary
+      description: Probabilistic & interval calibration metrics over a set of verified station-days.
+    ChronologicalBenchmarkReport:
+      properties:
+        model_version:
+          type: string
+          title: Model Version
+        baseline_model_version:
+          type: string
+          title: Baseline Model Version
+          default: ensemble-3layer-v1
+        train_start_utc:
+          type: string
+          format: date-time
+          title: Train Start Utc
+        train_end_utc:
+          type: string
+          format: date-time
+          title: Train End Utc
+        val_start_utc:
+          type: string
+          format: date-time
+          title: Val Start Utc
+        val_end_utc:
+          type: string
+          format: date-time
+          title: Val End Utc
+        test_start_utc:
+          type: string
+          format: date-time
+          title: Test Start Utc
+        test_end_utc:
+          type: string
+          format: date-time
+          title: Test End Utc
+        train_count:
+          type: integer
+          title: Train Count
+        val_count:
+          type: integer
+          title: Val Count
+        test_count:
+          type: integer
+          title: Test Count
+        validation_baseline:
+          $ref: '#/components/schemas/ModelBenchmarkMetrics'
+        validation_mos:
+          $ref: '#/components/schemas/ModelBenchmarkMetrics'
+        test_baseline:
+          $ref: '#/components/schemas/ModelBenchmarkMetrics'
+        test_mos:
+          $ref: '#/components/schemas/ModelBenchmarkMetrics'
+      type: object
+      required:
+      - model_version
+      - train_start_utc
+      - train_end_utc
+      - val_start_utc
+      - val_end_utc
+      - test_start_utc
+      - test_end_utc
+      - train_count
+      - val_count
+      - test_count
+      - validation_baseline
+      - validation_mos
+      - test_baseline
+      - test_mos
+      title: ChronologicalBenchmarkReport
+      description: Side-by-side validation and test metrics comparing 3-layer baseline vs Quantile MOS.
+    CityXRay:
+      properties:
+        event:
+          $ref: '#/components/schemas/WeatherEvent'
+        latest_metar:
+          anyOf:
+          - $ref: '#/components/schemas/MetarObservation'
+          - type: 'null'
+        model_version:
+          type: string
+          title: Model Version
+        model_badge:
+          type: string
+          enum:
+          - MOS ML
+          - 3-Layer
+          title: Model Badge
+          default: 3-Layer
+        city_exposure_usd:
+          type: number
+          title: City Exposure Usd
+          default: 0.0
+        buckets:
+          items:
+            $ref: '#/components/schemas/XRayBucketRow'
+          type: array
+          title: Buckets
+        ensemble_fan:
+          $ref: '#/components/schemas/EnsembleFanSeries'
+        orders:
+          items:
+            $ref: '#/components/schemas/MakerOrder'
+          type: array
+          title: Orders
+        fills:
+          items:
+            $ref: '#/components/schemas/FillRecord'
+          type: array
+          title: Fills
+        audit_log:
+          items:
+            $ref: '#/components/schemas/TerminalAuditItem'
+          type: array
+          title: Audit Log
+      type: object
+      required:
+      - event
+      - model_version
+      - ensemble_fan
+      title: CityXRay
+      description: Complete TigerTrade-style City X-Ray payload for a Weather Event.
+    ClobBooksResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        server_time_utc:
+          type: string
+          format: date-time
+          title: Server Time Utc
+        count:
+          type: integer
+          title: Count
+          default: 0
+        stale_count:
+          type: integer
+          title: Stale Count
+          default: 0
+        books:
+          items:
+            $ref: '#/components/schemas/OrderBookSnapshot'
+          type: array
+          title: Books
+      type: object
+      required:
+      - server_time_utc
+      title: ClobBooksResponse
+      description: Response payload for live in-memory CLOB Bucket orderbooks.
+    ClobIngestResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        ingested_count:
+          type: integer
+          title: Ingested Count
+          default: 0
+        archived:
+          type: boolean
+          title: Archived
+          default: false
+        books:
+          items:
+            $ref: '#/components/schemas/OrderBookSnapshot'
+          type: array
+          title: Books
+      type: object
+      title: ClobIngestResponse
+      description: Response payload after feeding CLOB messages or snapshots.
+    ClosedPositionItem:
+      properties:
+        position_id:
+          type: string
+          title: Position Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        city:
+          type: string
+          title: City
+        local_date:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+          title: Local Date
+        bucket_id:
+          type: string
+          title: Bucket Id
+        bucket_label:
+          type: string
+          title: Bucket Label
+        entry_price:
+          type: number
+          title: Entry Price
+        exit_price:
+          type: number
+          title: Exit Price
+        traded_shares:
+          type: number
+          title: Traded Shares
+          default: 0.0
+        stake_usd:
+          type: number
+          title: Stake Usd
+          default: 0.0
+        realized_pnl_usd:
+          type: number
+          title: Realized Pnl Usd
+        status:
+          type: string
+          enum:
+          - CLOSED
+          - SETTLED
+          title: Status
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        closed_at_utc:
+          type: string
+          format: date-time
+          title: Closed At Utc
+      type: object
+      required:
+      - position_id
+      - event_id
+      - station_icao
+      - city
+      - bucket_id
+      - bucket_label
+      - entry_price
+      - exit_price
+      - realized_pnl_usd
+      - status
+      - model_version
+      - strategy_version
+      - closed_at_utc
+      title: ClosedPositionItem
+      description: Completed (CLOSED or SETTLED) Bucket position enriched with city and event date.
+    ClvSnapshot:
+      properties:
+        clv_id:
+          type: string
+          title: Clv Id
+        fill_id:
+          type: string
+          title: Fill Id
+        event_id:
+          type: string
+          title: Event Id
+        bucket_id:
+          type: string
+          title: Bucket Id
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        entry_price:
+          type: number
+          title: Entry Price
+        benchmark_midpoint:
+          type: number
+          title: Benchmark Midpoint
+        clv:
+          type: number
+          title: Clv
+        horizon_minutes:
+          type: integer
+          title: Horizon Minutes
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        captured_at_utc:
+          type: string
+          format: date-time
+          title: Captured At Utc
+      type: object
+      required:
+      - clv_id
+      - fill_id
+      - event_id
+      - bucket_id
+      - entry_price
+      - benchmark_midpoint
+      - clv
+      - horizon_minutes
+      - model_version
+      - strategy_version
+      - captured_at_utc
+      title: ClvSnapshot
+      description: Closing Line Value measurement post-entry or pre-settlement.
+    CompareExitModesRequest:
+      properties:
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        strategy_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Version
+        dataset_start_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Dataset Start Utc
+        dataset_end_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Dataset End Utc
+        event_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Event Ids
+        lookback_hours:
+          anyOf:
+          - type: number
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Lookback Hours
+        enable_buy_no:
+          type: boolean
+          title: Enable Buy No
+          default: false
+        take_profit_min_profit:
+          type: number
+          exclusiveMaximum: 0.5
+          minimum: 0.0
+          title: Take Profit Min Profit
+          default: 0.03
+        take_profit_premium:
+          type: number
+          exclusiveMaximum: 0.5
+          minimum: 0.0
+          title: Take Profit Premium
+          default: 0.02
+      type: object
+      title: CompareExitModesRequest
+      description: Parameters to compare Hold-to-Expiry vs Dynamic Early-Exit over archived Parquet data.
+    CompareExitModesResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        comparison:
+          $ref: '#/components/schemas/ExitModeComparisonResult'
+      type: object
+      required:
+      - comparison
+      title: CompareExitModesResponse
+      description: Side-by-side comparison of Hold-to-Expiry vs Dynamic Early-Exit.
+    CoveredStationsResponse:
+      properties:
+        icaos:
+          items:
+            type: string
+          type: array
+          title: Icaos
+        stations:
+          items:
+            $ref: '#/components/schemas/Station'
+          type: array
+          title: Stations
+        mos_active:
+          type: boolean
+          title: Mos Active
+        active_model_version:
+          type: string
+          title: Active Model Version
+      type: object
+      required:
+      - icaos
+      - stations
+      - mos_active
+      - active_model_version
+      title: CoveredStationsResponse
+      description: Top liquidity ICAO Stations eligible for Quantile ML MOS.
+    DailyBiasObservation:
+      properties:
+        local_date:
+          type: string
+          format: date
+          title: Local Date
+        forecast_extreme_c:
+          type: number
+          title: Forecast Extreme C
+        observed_extreme_c:
+          type: number
+          title: Observed Extreme C
+        forecast_std_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Forecast Std C
+        observed_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Observed At Utc
+        is_routine:
+          type: boolean
+          title: Is Routine
+          default: true
+        raw_forecast_extreme_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Raw Forecast Extreme C
+        raw_forecast_std_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Raw Forecast Std C
+        old3_extreme_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Old3 Extreme C
+        highres_extreme_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Highres Extreme C
+        ai_extreme_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Ai Extreme C
+        shadow_extremes_c:
+          anyOf:
+          - additionalProperties:
+              type: number
+            type: object
+          - type: 'null'
+          title: Shadow Extremes C
+        station_icao:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Station Icao
+      type: object
+      required:
+      - local_date
+      - forecast_extreme_c
+      - observed_extreme_c
+      title: DailyBiasObservation
+      description: Historical forecast vs verified Routine METAR extreme pair for Station Bias MOS.
+    DriftReport:
+      properties:
+        station_icao:
+          type: string
+          title: Station Icao
+        sample_count:
+          type: integer
+          title: Sample Count
+        recent_window:
+          type: integer
+          title: Recent Window
+        baseline_mean_residual_c:
+          type: number
+          title: Baseline Mean Residual C
+          default: 0.0
+        recent_mean_residual_c:
+          type: number
+          title: Recent Mean Residual C
+          default: 0.0
+        mean_shift_c:
+          type: number
+          title: Mean Shift C
+          default: 0.0
+        ks_statistic:
+          type: number
+          title: Ks Statistic
+          default: 0.0
+        ks_p_value:
+          type: number
+          title: Ks P Value
+          default: 1.0
+        cusum_pos_c:
+          type: number
+          title: Cusum Pos C
+          default: 0.0
+        cusum_neg_c:
+          type: number
+          title: Cusum Neg C
+          default: 0.0
+        ks_triggered:
+          type: boolean
+          title: Ks Triggered
+          default: false
+        cusum_triggered:
+          type: boolean
+          title: Cusum Triggered
+          default: false
+        pit_p_value:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Pit P Value
+        pit_triggered:
+          type: boolean
+          title: Pit Triggered
+          default: false
+        alert:
+          type: boolean
+          title: Alert
+          default: false
+        recommended_sigma_multiplier:
+          type: number
+          title: Recommended Sigma Multiplier
+          default: 1.0
+      type: object
+      required:
+      - station_icao
+      - sample_count
+      - recent_window
+      title: DriftReport
+      description: Structured residual and calibration drift diagnostic for a single ICAO Station.
+    EnsembleFanSeries:
+      properties:
+        timestamps:
+          items:
+            type: string
+            format: date-time
+          type: array
+          title: Timestamps
+        p10:
+          items:
+            type: number
+          type: array
+          title: P10
+        p50:
+          items:
+            type: number
+          type: array
+          title: P50
+        p90:
+          items:
+            type: number
+          type: array
+          title: P90
+        adjusted_p10:
+          items:
+            anyOf:
+            - type: number
+            - type: 'null'
+          type: array
+          title: Adjusted P10
+        adjusted_p50:
+          items:
+            anyOf:
+            - type: number
+            - type: 'null'
+          type: array
+          title: Adjusted P50
+        adjusted_p90:
+          items:
+            anyOf:
+            - type: number
+            - type: 'null'
+          type: array
+          title: Adjusted P90
+        intraday_residual_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Intraday Residual C
+        metar_points:
+          items:
+            $ref: '#/components/schemas/MetarChartPoint'
+          type: array
+          title: Metar Points
+        unit:
+          type: string
+          enum:
+          - C
+          - F
+          title: Unit
+          default: C
+      type: object
+      title: EnsembleFanSeries
+      description: P10/P50/P90 hourly temperature distribution fan + intraday METAR-shifted profile.
+    EnsembleSnapshot:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        fetched_at_utc:
+          type: string
+          format: date-time
+          title: Fetched At Utc
+        ingested_at_utc:
+          type: string
+          format: date-time
+          title: Ingested At Utc
+        models:
+          items:
+            type: string
+          type: array
+          title: Models
+        member_count:
+          type: integer
+          title: Member Count
+          default: 0
+        hourly_timestamps_utc:
+          items:
+            type: string
+            format: date-time
+          type: array
+          title: Hourly Timestamps Utc
+        member_temps_c:
+          items:
+            items:
+              type: number
+            type: array
+          type: array
+          title: Member Temps C
+        metadata:
+          additionalProperties: true
+          type: object
+          title: Metadata
+      type: object
+      required:
+      - event_id
+      - station_icao
+      - fetched_at_utc
+      - ingested_at_utc
+      title: EnsembleSnapshot
+      description: Combined multi-model physical weather ensemble trajectories at Station coordinates.
+    EventOrderBookSummary:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        neg_risk:
+          type: boolean
+          title: Neg Risk
+        fees_enabled:
+          type: boolean
+          title: Fees Enabled
+        fee_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fee Type
+        taker_base_fee_bps:
+          type: integer
+          title: Taker Base Fee Bps
+          default: 0
+        bucket_count:
+          type: integer
+          title: Bucket Count
+        covered_bucket_count:
+          type: integer
+          title: Covered Bucket Count
+        stale_bucket_count:
+          type: integer
+          title: Stale Bucket Count
+        has_stale_feed:
+          type: boolean
+          title: Has Stale Feed
+        implied_probability_sum:
+          type: number
+          title: Implied Probability Sum
+        best_bid_sum:
+          type: number
+          title: Best Bid Sum
+        best_ask_sum:
+          type: number
+          title: Best Ask Sum
+        total_top_bid_liquidity_usd:
+          type: number
+          title: Total Top Bid Liquidity Usd
+        total_top_ask_liquidity_usd:
+          type: number
+          title: Total Top Ask Liquidity Usd
+        buckets:
+          items:
+            $ref: '#/components/schemas/BucketBookSummary'
+          type: array
+          title: Buckets
+        as_of_utc:
+          type: string
+          format: date-time
+          title: As Of Utc
+      type: object
+      required:
+      - event_id
+      - station_icao
+      - neg_risk
+      - fees_enabled
+      - bucket_count
+      - covered_bucket_count
+      - stale_bucket_count
+      - has_stale_feed
+      - implied_probability_sum
+      - best_bid_sum
+      - best_ask_sum
+      - total_top_bid_liquidity_usd
+      - total_top_ask_liquidity_usd
+      - as_of_utc
+      title: EventOrderBookSummary
+      description: Aggregated CLOB orderbook summary across all Buckets of a Weather Event.
+    EventProbabilitySnapshot:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        model_version:
+          type: string
+          title: Model Version
+        computed_at_utc:
+          type: string
+          format: date-time
+          title: Computed At Utc
+        buckets:
+          items:
+            $ref: '#/components/schemas/BucketFairProbability'
+          type: array
+          title: Buckets
+        probability_sum:
+          type: number
+          title: Probability Sum
+          default: 0.0
+      type: object
+      required:
+      - event_id
+      - station_icao
+      - model_version
+      - computed_at_utc
+      title: EventProbabilitySnapshot
+      description: Normalized Fair Probability distribution across all Buckets of a Weather Event.
+    ExitModeComparisonResult:
+      properties:
+        model_version:
+          type: string
+          title: Model Version
+        base_strategy_version:
+          type: string
+          title: Base Strategy Version
+        enable_buy_no:
+          type: boolean
+          title: Enable Buy No
+          default: false
+        take_profit_min_profit:
+          type: number
+          title: Take Profit Min Profit
+          default: 0.03
+        take_profit_premium:
+          type: number
+          title: Take Profit Premium
+          default: 0.02
+        hold_to_expiry:
+          $ref: '#/components/schemas/ExitModeMetrics'
+        dynamic_early_exit:
+          $ref: '#/components/schemas/ExitModeMetrics'
+        delta_pnl_usd:
+          type: number
+          title: Delta Pnl Usd
+        delta_max_drawdown_usd:
+          type: number
+          title: Delta Max Drawdown Usd
+        delta_sharpe_ratio:
+          type: number
+          title: Delta Sharpe Ratio
+        winner_by_sharpe:
+          type: string
+          enum:
+          - hold_to_expiry
+          - dynamic_early_exit
+          - tie
+          title: Winner By Sharpe
+        summary_log:
+          type: string
+          title: Summary Log
+      type: object
+      required:
+      - model_version
+      - base_strategy_version
+      - hold_to_expiry
+      - dynamic_early_exit
+      - delta_pnl_usd
+      - delta_max_drawdown_usd
+      - delta_sharpe_ratio
+      - winner_by_sharpe
+      - summary_log
+      title: ExitModeComparisonResult
+      description: Deterministic comparison of Hold-to-Expiry vs Dynamic Early-Exit (Post-Only Sell-to-Crowd).
+    ExitModeMetrics:
+      properties:
+        mode:
+          type: string
+          enum:
+          - hold_to_expiry
+          - dynamic_early_exit
+          title: Mode
+        strategy_version:
+          type: string
+          title: Strategy Version
+        net_pnl_usd:
+          type: number
+          title: Net Pnl Usd
+        net_return_pct:
+          type: number
+          title: Net Return Pct
+        max_drawdown_usd:
+          type: number
+          title: Max Drawdown Usd
+        sharpe_ratio:
+          type: number
+          title: Sharpe Ratio
+        trade_count:
+          type: integer
+          title: Trade Count
+        fill_rate:
+          type: number
+          title: Fill Rate
+        avg_clv:
+          type: number
+          title: Avg Clv
+        avg_expected_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Avg Expected Edge
+        avg_actual_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Avg Actual Edge
+        summary:
+          $ref: '#/components/schemas/ExperimentRunSummary'
+      type: object
+      required:
+      - mode
+      - strategy_version
+      - net_pnl_usd
+      - net_return_pct
+      - max_drawdown_usd
+      - sharpe_ratio
+      - trade_count
+      - fill_rate
+      - avg_clv
+      - summary
+      title: ExitModeMetrics
+      description: Summary risk/return metrics for one exit regime in a head-to-head replay comparison.
+    ExperimentRunSummary:
+      properties:
+        run_id:
+          type: string
+          title: Run Id
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        dataset_start_utc:
+          type: string
+          format: date-time
+          title: Dataset Start Utc
+        dataset_end_utc:
+          type: string
+          format: date-time
+          title: Dataset End Utc
+        brier_score:
+          type: number
+          title: Brier Score
+        log_loss:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Log Loss
+        sharpe_ratio:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Sharpe Ratio
+        avg_clv:
+          type: number
+          title: Avg Clv
+        fill_rate:
+          type: number
+          title: Fill Rate
+        trade_count:
+          type: integer
+          title: Trade Count
+        max_drawdown_usd:
+          type: number
+          title: Max Drawdown Usd
+        net_pnl_usd:
+          type: number
+          title: Net Pnl Usd
+        net_return_pct:
+          type: number
+          title: Net Return Pct
+        is_promoted:
+          type: boolean
+          title: Is Promoted
+          default: false
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+        diagnostics:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Diagnostics
+      type: object
+      required:
+      - run_id
+      - model_version
+      - strategy_version
+      - dataset_start_utc
+      - dataset_end_utc
+      - brier_score
+      - avg_clv
+      - fill_rate
+      - trade_count
+      - max_drawdown_usd
+      - net_pnl_usd
+      - net_return_pct
+      - created_at_utc
+      title: ExperimentRunSummary
+      description: Deterministic Experiment Replay comparison record for a (Model, Strategy) pair.
+    FillRecord:
+      properties:
+        fill_id:
+          type: string
+          title: Fill Id
+        order_id:
+          type: string
+          title: Order Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        bucket_id:
+          type: string
+          title: Bucket Id
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+          title: Side
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        fill_price:
+          type: number
+          title: Fill Price
+        fill_shares:
+          type: number
+          title: Fill Shares
+        fill_usd:
+          type: number
+          title: Fill Usd
+        fee_usd:
+          type: number
+          title: Fee Usd
+          default: 0.0
+        is_maker:
+          type: boolean
+          title: Is Maker
+          default: true
+        entry_midpoint:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Entry Midpoint
+        expected_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Expected Edge
+        realized_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Realized Edge
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        filled_at_utc:
+          type: string
+          format: date-time
+          title: Filled At Utc
+      type: object
+      required:
+      - fill_id
+      - order_id
+      - event_id
+      - station_icao
+      - bucket_id
+      - side
+      - fill_price
+      - fill_shares
+      - fill_usd
+      - model_version
+      - strategy_version
+      - filled_at_utc
+      title: FillRecord
+      description: Execution fill record for a resting Maker Order or emergency exit.
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+          title: Detail
+      type: object
+      title: HTTPValidationError
+    MakerOrder:
+      properties:
+        order_id:
+          type: string
+          title: Order Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        bucket_id:
+          type: string
+          title: Bucket Id
+        token_id:
+          type: string
+          title: Token Id
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+          title: Side
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        limit_price:
+          type: number
+          title: Limit Price
+        size_shares:
+          type: number
+          title: Size Shares
+        size_usd:
+          type: number
+          title: Size Usd
+        post_only:
+          type: boolean
+          title: Post Only
+          default: true
+        phase:
+          type: string
+          enum:
+          - PREMARKET_ENTRY
+          - INTRADAY_REPRICING
+          title: Phase
+        status:
+          type: string
+          enum:
+          - OPEN
+          - FILLED
+          - PARTIAL
+          - CANCELLED
+          - EXPIRED
+          title: Status
+          default: OPEN
+        expected_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Expected Edge
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+        updated_at_utc:
+          type: string
+          format: date-time
+          title: Updated At Utc
+      type: object
+      required:
+      - order_id
+      - event_id
+      - station_icao
+      - bucket_id
+      - token_id
+      - side
+      - limit_price
+      - size_shares
+      - size_usd
+      - phase
+      - model_version
+      - strategy_version
+      - created_at_utc
+      - updated_at_utc
+      title: MakerOrder
+      description: Passive Post-Only limit order resting in the CLOB book.
+    MetarChartPoint:
+      properties:
+        observed_at_utc:
+          type: string
+          format: date-time
+          title: Observed At Utc
+        temp_c:
+          type: number
+          title: Temp C
+        raw_report:
+          type: string
+          title: Raw Report
+        has_remark_tenths:
+          type: boolean
+          title: Has Remark Tenths
+          default: false
+      type: object
+      required:
+      - observed_at_utc
+      - temp_c
+      - raw_report
+      title: MetarChartPoint
+      description: Realized Routine METAR sensor reading for overlay on the Ensemble fan chart.
+    MetarObservation:
+      properties:
+        station_icao:
+          type: string
+          title: Station Icao
+        raw_report:
+          type: string
+          title: Raw Report
+        observed_at_utc:
+          type: string
+          format: date-time
+          title: Observed At Utc
+        ingested_at_utc:
+          type: string
+          format: date-time
+          title: Ingested At Utc
+        temp_c:
+          type: number
+          title: Temp C
+        whole_temp_c:
+          type: integer
+          title: Whole Temp C
+        remark_tenths_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Remark Tenths C
+        has_remark_tenths:
+          type: boolean
+          title: Has Remark Tenths
+          default: false
+        wind_dir_deg:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Wind Dir Deg
+        wind_speed_kt:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Wind Speed Kt
+        cloud_cover_oktas:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Cloud Cover Oktas
+        is_routine:
+          type: boolean
+          title: Is Routine
+          default: true
+      type: object
+      required:
+      - station_icao
+      - raw_report
+      - observed_at_utc
+      - ingested_at_utc
+      - temp_c
+      - whole_temp_c
+      title: MetarObservation
+      description: Parsed scheduled Routine METAR observation for an ICAO Station.
+    MlBenchmarksResponse:
+      properties:
+        count:
+          type: integer
+          title: Count
+        benchmarks:
+          items:
+            $ref: '#/components/schemas/ChronologicalBenchmarkReport'
+          type: array
+          title: Benchmarks
+      type: object
+      required:
+      - count
+      title: MlBenchmarksResponse
+      description: Chronological validation and test calibration benchmarks.
+    MlDriftResponse:
+      properties:
+        alert_count:
+          type: integer
+          title: Alert Count
+        station_count:
+          type: integer
+          title: Station Count
+        reports:
+          items:
+            $ref: '#/components/schemas/DriftReport'
+          type: array
+          title: Reports
+      type: object
+      required:
+      - alert_count
+      - station_count
+      title: MlDriftResponse
+      description: Per-station residual KS + CUSUM concept-drift diagnostics.
+    MlTrainRequest:
+      properties:
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        model_family:
+          type: string
+          enum:
+          - quantile
+          - residual
+          title: Model Family
+          default: quantile
+        use_previous_runs:
+          type: boolean
+          title: Use Previous Runs
+          default: false
+        samples:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/MosDatasetSample'
+            type: array
+          - type: 'null'
+          title: Samples
+        station_icaos:
+          items:
+            type: string
+          type: array
+          title: Station Icaos
+        start_date:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+          title: Start Date
+        end_date:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+          title: End Date
+        train_end_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Train End Utc
+        val_start_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Val Start Utc
+        test_start_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Test Start Utc
+        quantiles:
+          items:
+            type: number
+          type: array
+          title: Quantiles
+        lgbm_params:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Lgbm Params
+        activate:
+          type: boolean
+          title: Activate
+          default: true
+      type: object
+      title: MlTrainRequest
+      description: Request payload to trigger out-of-band Quantile/Residual LightGBM MOS training.
+    MlTrainResponse:
+      properties:
+        model_version:
+          $ref: '#/components/schemas/ModelVersionRecord'
+        benchmark:
+          $ref: '#/components/schemas/ChronologicalBenchmarkReport'
+        covered_stations:
+          items:
+            type: string
+          type: array
+          title: Covered Stations
+      type: object
+      required:
+      - model_version
+      - benchmark
+      - covered_stations
+      title: MlTrainResponse
+      description: Result of an out-of-band MOS training and registration run.
+    MlVersionsResponse:
+      properties:
+        active_model_version:
+          type: string
+          title: Active Model Version
+        count:
+          type: integer
+          title: Count
+        versions:
+          items:
+            $ref: '#/components/schemas/ModelVersionRecord'
+          type: array
+          title: Versions
+      type: object
+      required:
+      - active_model_version
+      - count
+      title: MlVersionsResponse
+      description: Registered immutable Model Versions ordered chronologically.
+    ModelBenchmarkMetrics:
+      properties:
+        brier_score:
+          type: number
+          title: Brier Score
+        pinball_loss:
+          type: number
+          title: Pinball Loss
+        reliability_curve:
+          items:
+            $ref: '#/components/schemas/ReliabilityBin'
+          type: array
+          title: Reliability Curve
+        sample_count:
+          type: integer
+          title: Sample Count
+      type: object
+      required:
+      - brier_score
+      - pinball_loss
+      - sample_count
+      title: ModelBenchmarkMetrics
+      description: Calibration & sharpness diagnostics on a chronological evaluation split.
+    ModelVersionRecord:
+      properties:
+        model_version:
+          type: string
+          title: Model Version
+        model_type:
+          type: string
+          title: Model Type
+        description:
+          type: string
+          title: Description
+        feature_schema_hash:
+          type: string
+          title: Feature Schema Hash
+        train_start_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Train Start Utc
+        train_end_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Train End Utc
+        brier_score:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Brier Score
+        pinball_loss:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Pinball Loss
+        config_json:
+          additionalProperties: true
+          type: object
+          title: Config Json
+        is_active:
+          type: boolean
+          title: Is Active
+          default: false
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+      type: object
+      required:
+      - model_version
+      - model_type
+      - description
+      - feature_schema_hash
+      - created_at_utc
+      title: ModelVersionRecord
+      description: Immutable Model Version metadata and calibration diagnostics.
+    MonthlyErrorSummary:
+      properties:
+        month:
+          type: integer
+          title: Month
+        sample_count:
+          type: integer
+          title: Sample Count
+        mean_bias_c:
+          type: number
+          title: Mean Bias C
+        mae_c:
+          type: number
+          title: Mae C
+        brier_score:
+          type: number
+          title: Brier Score
+      type: object
+      required:
+      - month
+      - sample_count
+      - mean_bias_c
+      - mae_c
+      - brier_score
+      title: MonthlyErrorSummary
+      description: Calendar-month error breakdown for seasonal calibration diagnostics.
+    MosDatasetSample:
+      properties:
+        station_icao:
+          type: string
+          title: Station Icao
+        local_date:
+          type: string
+          format: date
+          title: Local Date
+        polarity:
+          $ref: '#/components/schemas/Polarity'
+        decision_time_utc:
+          type: string
+          format: date-time
+          title: Decision Time Utc
+        forecast_available_at_utc:
+          type: string
+          format: date-time
+          title: Forecast Available At Utc
+        features:
+          additionalProperties:
+            type: number
+          type: object
+          title: Features
+        baseline_mean_c:
+          type: number
+          title: Baseline Mean C
+        baseline_std_c:
+          type: number
+          title: Baseline Std C
+        baseline_extremes_c:
+          items:
+            type: number
+          type: array
+          title: Baseline Extremes C
+        target_temp_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Target Temp C
+        target_observed_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Target Observed At Utc
+        remark_tenths_enabled:
+          type: boolean
+          title: Remark Tenths Enabled
+          default: true
+      type: object
+      required:
+      - station_icao
+      - local_date
+      - polarity
+      - decision_time_utc
+      - forecast_available_at_utc
+      - features
+      - baseline_mean_c
+      - baseline_std_c
+      title: MosDatasetSample
+      description: Leak-free feature row + optional realized Routine METAR extreme target.
+    OrderBookSnapshot:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        bucket_id:
+          type: string
+          title: Bucket Id
+        token_id:
+          type: string
+          title: Token Id
+        bids:
+          items:
+            $ref: '#/components/schemas/OrderLevel'
+          type: array
+          title: Bids
+        asks:
+          items:
+            $ref: '#/components/schemas/OrderLevel'
+          type: array
+          title: Asks
+        best_bid:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Best Bid
+        best_ask:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Best Ask
+        midpoint:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Midpoint
+        spread:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Spread
+        tick_size:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Tick Size
+        ingested_at_utc:
+          type: string
+          format: date-time
+          title: Ingested At Utc
+        is_stale:
+          type: boolean
+          title: Is Stale
+          default: false
+      type: object
+      required:
+      - event_id
+      - bucket_id
+      - token_id
+      - ingested_at_utc
+      title: OrderBookSnapshot
+      description: Top-of-book and depth snapshot for a single Bucket token.
+    OrderLevel:
+      properties:
+        price:
+          type: number
+          title: Price
+        size:
+          type: number
+          title: Size
+      type: object
+      required:
+      - price
+      - size
+      title: OrderLevel
+      description: Single price/size level in a CLOB orderbook.
+    Polarity:
+      type: string
+      enum:
+      - HIGHEST
+      - LOWEST
+      title: Polarity
+      description: Settlement extreme polarity for a Weather Event.
+    PortfolioSummary:
+      properties:
+        reference_bankroll_usd:
+          type: number
+          title: Reference Bankroll Usd
+          default: 100.0
+        cash_balance_usd:
+          type: number
+          title: Cash Balance Usd
+          default: 100.0
+        equity_usd:
+          type: number
+          title: Equity Usd
+          default: 100.0
+        realized_pnl_usd:
+          type: number
+          title: Realized Pnl Usd
+          default: 0.0
+        unrealized_pnl_usd:
+          type: number
+          title: Unrealized Pnl Usd
+          default: 0.0
+        total_city_exposure_usd:
+          type: number
+          title: Total City Exposure Usd
+          default: 0.0
+        intraday_cash_reserve_usd:
+          type: number
+          title: Intraday Cash Reserve Usd
+          default: 40.0
+        available_premarket_usd:
+          type: number
+          title: Available Premarket Usd
+          default: 60.0
+        avg_clv:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Avg Clv
+        active_model_version:
+          type: string
+          title: Active Model Version
+        active_strategy_version:
+          type: string
+          title: Active Strategy Version
+        is_paused:
+          type: boolean
+          title: Is Paused
+          default: false
+        as_of_utc:
+          type: string
+          format: date-time
+          title: As Of Utc
+      type: object
+      required:
+      - active_model_version
+      - active_strategy_version
+      - as_of_utc
+      title: PortfolioSummary
+      description: Aggregate portfolio, exposure, reserve, and CLV summary.
+    PositionRecord:
+      properties:
+        position_id:
+          type: string
+          title: Position Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        bucket_id:
+          type: string
+          title: Bucket Id
+        bucket_label:
+          type: string
+          title: Bucket Label
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        shares:
+          type: number
+          title: Shares
+        avg_entry_price:
+          type: number
+          title: Avg Entry Price
+        cost_basis_usd:
+          type: number
+          title: Cost Basis Usd
+        mark_price:
+          type: number
+          title: Mark Price
+        unrealized_pnl_usd:
+          type: number
+          title: Unrealized Pnl Usd
+          default: 0.0
+        realized_pnl_usd:
+          type: number
+          title: Realized Pnl Usd
+          default: 0.0
+        expected_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Expected Edge
+        realized_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Realized Edge
+        status:
+          type: string
+          enum:
+          - OPEN
+          - CLOSED
+          - SETTLED
+          title: Status
+          default: OPEN
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        opened_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Opened At Utc
+        updated_at_utc:
+          type: string
+          format: date-time
+          title: Updated At Utc
+      type: object
+      required:
+      - position_id
+      - event_id
+      - station_icao
+      - bucket_id
+      - bucket_label
+      - shares
+      - avg_entry_price
+      - cost_basis_usd
+      - mark_price
+      - model_version
+      - strategy_version
+      - updated_at_utc
+      title: PositionRecord
+      description: Open or closed Bucket holding tracked per Weather Event.
+    ProbabilityEventsResponse:
+      properties:
+        model_version:
+          type: string
+          title: Model Version
+        count:
+          type: integer
+          title: Count
+        events:
+          items:
+            $ref: '#/components/schemas/EventProbabilitySnapshot'
+          type: array
+          title: Events
+      type: object
+      required:
+      - model_version
+      - count
+      title: ProbabilityEventsResponse
+      description: List of latest Fair Probability snapshots grouped by model_version.
+    ProbabilityRecomputeRequest:
+      properties:
+        event_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Event Ids
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        ensembles_by_event:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/EnsembleSnapshot'
+            type: object
+          - type: 'null'
+          title: Ensembles By Event
+        recent_bias_by_station:
+          anyOf:
+          - additionalProperties:
+              items:
+                $ref: '#/components/schemas/DailyBiasObservation'
+              type: array
+            type: object
+          - type: 'null'
+          title: Recent Bias By Station
+      type: object
+      title: ProbabilityRecomputeRequest
+      description: Optional overrides for triggering a probability recomputation cycle.
+    PromoteRequest:
+      properties:
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        run_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Run Id
+      type: object
+      required:
+      - model_version
+      - strategy_version
+      title: PromoteRequest
+      description: Request to promote a winning (Model Version, Strategy Version) pair.
+    PromoteResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        active_model_version:
+          type: string
+          title: Active Model Version
+        active_strategy_version:
+          type: string
+          title: Active Strategy Version
+        promoted_run_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Promoted Run Id
+      type: object
+      required:
+      - active_model_version
+      - active_strategy_version
+      title: PromoteResponse
+      description: Active version pointers after promotion.
+    QuarantinedEvent:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        slug:
+          type: string
+          title: Slug
+        title:
+          type: string
+          title: Title
+        reason_code:
+          type: string
+          title: Reason Code
+        reason_detail:
+          type: string
+          title: Reason Detail
+        quarantined_at_utc:
+          type: string
+          format: date-time
+          title: Quarantined At Utc
+      type: object
+      required:
+      - event_id
+      - slug
+      - title
+      - reason_code
+      - reason_detail
+      - quarantined_at_utc
+      title: QuarantinedEvent
+      description: Candidate Polymarket event rejected due to non-METAR authority or rule ambiguity.
+    RadarStateResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        active_model_version:
+          type: string
+          title: Active Model Version
+        active_strategy_version:
+          type: string
+          title: Active Strategy Version
+        server_time_utc:
+          type: string
+          format: date-time
+          title: Server Time Utc
+        last_sync_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Last Sync Utc
+        last_sync_error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Sync Error
+        eligible_count:
+          type: integer
+          title: Eligible Count
+          default: 0
+        quarantined_count:
+          type: integer
+          title: Quarantined Count
+          default: 0
+        metar_station_count:
+          type: integer
+          title: Metar Station Count
+          default: 0
+        stations:
+          items:
+            $ref: '#/components/schemas/StationRadarEntry'
+          type: array
+          title: Stations
+        quarantined_events:
+          items:
+            $ref: '#/components/schemas/QuarantinedEvent'
+          type: array
+          title: Quarantined Events
+        catalog_stations:
+          items:
+            $ref: '#/components/schemas/Station'
+          type: array
+          title: Catalog Stations
+      type: object
+      required:
+      - active_model_version
+      - active_strategy_version
+      - server_time_utc
+      title: RadarStateResponse
+      description: Typed REST and WebSocket payload describing live station radar state.
+    RegimeErrorSummary:
+      properties:
+        regime:
+          type: string
+          title: Regime
+        sample_count:
+          type: integer
+          title: Sample Count
+        mean_bias_c:
+          type: number
+          title: Mean Bias C
+        mae_c:
+          type: number
+          title: Mae C
+        rmse_c:
+          type: number
+          title: Rmse C
+        brier_score:
+          type: number
+          title: Brier Score
+      type: object
+      required:
+      - regime
+      - sample_count
+      - mean_bias_c
+      - mae_c
+      - rmse_c
+      - brier_score
+      title: RegimeErrorSummary
+      description: Error stratification for a temperature regime (COLD / MILD / HOT).
+    ReliabilityBin:
+      properties:
+        bin_lower:
+          type: number
+          title: Bin Lower
+        bin_upper:
+          type: number
+          title: Bin Upper
+        count:
+          type: integer
+          title: Count
+        mean_predicted_prob:
+          type: number
+          title: Mean Predicted Prob
+        empirical_frequency:
+          type: number
+          title: Empirical Frequency
+      type: object
+      required:
+      - bin_lower
+      - bin_upper
+      - count
+      - mean_predicted_prob
+      - empirical_frequency
+      title: ReliabilityBin
+      description: Single bin on a probability calibration reliability diagram.
+    ReplayEquityPoint:
+      properties:
+        timestamp_utc:
+          type: string
+          format: date-time
+          title: Timestamp Utc
+        equity_usd:
+          type: number
+          title: Equity Usd
+        realized_pnl_usd:
+          type: number
+          title: Realized Pnl Usd
+        unrealized_pnl_usd:
+          type: number
+          title: Unrealized Pnl Usd
+      type: object
+      required:
+      - timestamp_utc
+      - equity_usd
+      - realized_pnl_usd
+      - unrealized_pnl_usd
+      title: ReplayEquityPoint
+      description: Point on the deterministic replay equity curve.
+    ReplayProgressResponse:
+      properties:
+        is_running:
+          type: boolean
+          title: Is Running
+          default: false
+        stage:
+          type: string
+          title: Stage
+          default: idle
+        label:
+          type: string
+          title: Label
+          default: ''
+        current:
+          type: integer
+          title: Current
+          default: 0
+        total:
+          type: integer
+          title: Total
+          default: 0
+        pct:
+          type: integer
+          title: Pct
+          default: 0
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        strategy_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Version
+        elapsed_seconds:
+          type: number
+          title: Elapsed Seconds
+          default: 0.0
+      type: object
+      title: ReplayProgressResponse
+      description: Live progress snapshot of an in-flight Experiment Replay.
+    ReplayRunRequest:
+      properties:
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        strategy_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Version
+        dataset_start_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Dataset Start Utc
+        dataset_end_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Dataset End Utc
+        event_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Event Ids
+        lookback_hours:
+          anyOf:
+          - type: number
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Lookback Hours
+        replay_mode:
+          type: string
+          enum:
+          - full
+          - fast
+          - brain_only
+          title: Replay Mode
+          default: full
+        fast:
+          type: boolean
+          title: Fast
+          default: false
+        brain_only:
+          type: boolean
+          title: Brain Only
+          default: false
+      type: object
+      title: ReplayRunRequest
+      description: Parameters to trigger a deterministic Parquet Experiment Replay.
+    ReplayRunResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        run:
+          $ref: '#/components/schemas/ExperimentRunSummary'
+        trade_log:
+          items:
+            $ref: '#/components/schemas/ReplayTradeEntry'
+          type: array
+          title: Trade Log
+        equity_curve:
+          items:
+            $ref: '#/components/schemas/ReplayEquityPoint'
+          type: array
+          title: Equity Curve
+      type: object
+      required:
+      - run
+      title: ReplayRunResponse
+      description: Completed Experiment Replay summary, trade log, and equity curve.
+    ReplayRunsResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        runs:
+          items:
+            $ref: '#/components/schemas/ExperimentRunSummary'
+          type: array
+          title: Runs
+      type: object
+      title: ReplayRunsResponse
+      description: List of recorded deterministic Experiment Replay runs.
+    ReplayTradeEntry:
+      properties:
+        trade_id:
+          type: string
+          title: Trade Id
+        order_id:
+          type: string
+          title: Order Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        bucket_id:
+          type: string
+          title: Bucket Id
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+          title: Side
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        fill_price:
+          type: number
+          title: Fill Price
+        fill_shares:
+          type: number
+          title: Fill Shares
+        fill_usd:
+          type: number
+          title: Fill Usd
+        fee_usd:
+          type: number
+          title: Fee Usd
+        is_maker:
+          type: boolean
+          title: Is Maker
+        expected_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Expected Edge
+        actual_edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Actual Edge
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        filled_at_utc:
+          type: string
+          format: date-time
+          title: Filled At Utc
+      type: object
+      required:
+      - trade_id
+      - order_id
+      - event_id
+      - station_icao
+      - bucket_id
+      - side
+      - fill_price
+      - fill_shares
+      - fill_usd
+      - fee_usd
+      - is_maker
+      - model_version
+      - strategy_version
+      - filled_at_utc
+      title: ReplayTradeEntry
+      description: Normalized chronological trade log entry produced during an Experiment Replay.
+    ScreenerRow:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        slug:
+          type: string
+          title: Slug
+        title:
+          type: string
+          title: Title
+        url:
+          type: string
+          title: Url
+        station_icao:
+          type: string
+          title: Station Icao
+        station_name:
+          type: string
+          title: Station Name
+        city:
+          type: string
+          title: City
+        country:
+          type: string
+          title: Country
+        timezone:
+          type: string
+          title: Timezone
+        local_date:
+          type: string
+          format: date
+          title: Local Date
+        polarity:
+          $ref: '#/components/schemas/Polarity'
+        unit:
+          type: string
+          enum:
+          - C
+          - F
+          title: Unit
+          default: C
+        remark_tenths_enabled:
+          type: boolean
+          title: Remark Tenths Enabled
+          default: false
+        countdown_seconds:
+          type: integer
+          title: Countdown Seconds
+        countdown_label:
+          type: string
+          title: Countdown Label
+        net_edge:
+          type: number
+          title: Net Edge
+        spread:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Spread
+        top_liquidity_usd:
+          type: number
+          title: Top Liquidity Usd
+        model_version:
+          type: string
+          title: Model Version
+        model_badge:
+          type: string
+          enum:
+          - MOS ML
+          - 3-Layer
+          title: Model Badge
+          default: 3-Layer
+        latest_metar:
+          anyOf:
+          - $ref: '#/components/schemas/MetarObservation'
+          - type: 'null'
+        city_exposure_usd:
+          type: number
+          title: City Exposure Usd
+          default: 0.0
+        open_orders_count:
+          type: integer
+          title: Open Orders Count
+          default: 0
+        open_positions_count:
+          type: integer
+          title: Open Positions Count
+          default: 0
+      type: object
+      required:
+      - event_id
+      - slug
+      - title
+      - url
+      - station_icao
+      - station_name
+      - city
+      - country
+      - timezone
+      - local_date
+      - polarity
+      - countdown_seconds
+      - countdown_label
+      - net_edge
+      - top_liquidity_usd
+      - model_version
+      title: ScreenerRow
+      description: Multi-city Edge Screener row.
+    SeedDemoResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        seeded:
+          type: boolean
+          title: Seeded
+          default: true
+        event_count:
+          type: integer
+          title: Event Count
+        run_count:
+          type: integer
+          title: Run Count
+      type: object
+      required:
+      - event_count
+      - run_count
+      title: SeedDemoResponse
+      description: Response after seeding deterministic multi-city terminal and Parquet archive data.
+    SignalCard:
+      properties:
+        signal_id:
+          type: string
+          title: Signal Id
+        event_id:
+          type: string
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+        bucket_id:
+          type: string
+          title: Bucket Id
+        bucket_label:
+          type: string
+          title: Bucket Label
+        phase:
+          type: string
+          enum:
+          - PREMARKET_ENTRY
+          - INTRADAY_REPRICING
+          title: Phase
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+          title: Side
+        outcome_side:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+          title: Outcome Side
+          default: 'YES'
+        fair_probability:
+          type: number
+          title: Fair Probability
+        limit_price:
+          type: number
+          title: Limit Price
+        target_exit_price:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Target Exit Price
+        edge:
+          type: number
+          title: Edge
+        suggested_size_usd:
+          type: number
+          title: Suggested Size Usd
+        reason_codes:
+          items:
+            type: string
+          type: array
+          title: Reason Codes
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+      type: object
+      required:
+      - signal_id
+      - event_id
+      - station_icao
+      - bucket_id
+      - bucket_label
+      - phase
+      - side
+      - fair_probability
+      - limit_price
+      - edge
+      - suggested_size_usd
+      - model_version
+      - strategy_version
+      - created_at_utc
+      title: SignalCard
+      description: Actionable trading signal tagged with Model Version and Strategy Version.
+    Station:
+      properties:
+        icao:
+          type: string
+          maxLength: 4
+          minLength: 4
+          title: Icao
+          description: 4-letter ICAO code
+        name:
+          type: string
+          title: Name
+        city:
+          type: string
+          title: City
+        country:
+          type: string
+          title: Country
+        lat:
+          type: number
+          title: Lat
+        lon:
+          type: number
+          title: Lon
+        elevation_m:
+          type: number
+          title: Elevation M
+        timezone:
+          type: string
+          title: Timezone
+          description: IANA timezone identifier
+      type: object
+      required:
+      - icao
+      - name
+      - city
+      - country
+      - lat
+      - lon
+      - elevation_m
+      - timezone
+      title: Station
+      description: ICAO airport meteorological station whose Routine METAR reports settle a market.
+    StationCalibrationReport:
+      properties:
+        station_icao:
+          type: string
+          title: Station Icao
+        city:
+          type: string
+          title: City
+        sample_count:
+          type: integer
+          title: Sample Count
+        raw:
+          $ref: '#/components/schemas/CalibrationMetricsSummary'
+        calibrated:
+          $ref: '#/components/schemas/CalibrationMetricsSummary'
+        learned_bias_c:
+          type: number
+          title: Learned Bias C
+          default: 0.0
+        learned_spread_scale:
+          type: number
+          title: Learned Spread Scale
+          default: 1.0
+      type: object
+      required:
+      - station_icao
+      - city
+      - sample_count
+      - raw
+      - calibrated
+      title: StationCalibrationReport
+      description: Side-by-side raw vs EMOS-calibrated metrics for a single ICAO Station.
+    StationRadarEntry:
+      properties:
+        event:
+          $ref: '#/components/schemas/WeatherEvent'
+        latest_metar:
+          anyOf:
+          - $ref: '#/components/schemas/MetarObservation'
+          - type: 'null'
+      type: object
+      required:
+      - event
+      title: StationRadarEntry
+      description: Combined eligible Weather Event and latest verified Routine METAR for UI display.
+    StrategyAuditResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        entries:
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+          type: array
+          title: Entries
+      type: object
+      title: StrategyAuditResponse
+      description: List of structured strategy audit log entries.
+    StrategyClvResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        clv:
+          items:
+            $ref: '#/components/schemas/ClvSnapshot'
+          type: array
+          title: Clv
+      type: object
+      title: StrategyClvResponse
+      description: List of Closing Line Value measurements.
+    StrategyControlRequest:
+      properties:
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+      type: object
+      title: StrategyControlRequest
+      description: Optional model_version context for operator pause/resume actions.
+    StrategyControlResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        is_paused:
+          type: boolean
+          title: Is Paused
+        portfolio:
+          $ref: '#/components/schemas/PortfolioSummary'
+      type: object
+      required:
+      - is_paused
+      - portfolio
+      title: StrategyControlResponse
+      description: Response payload after operator pause/resume.
+    StrategyFillsResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        fills:
+          items:
+            $ref: '#/components/schemas/FillRecord'
+          type: array
+          title: Fills
+      type: object
+      title: StrategyFillsResponse
+      description: List of execution FillRecords.
+    StrategyOrdersResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        orders:
+          items:
+            $ref: '#/components/schemas/MakerOrder'
+          type: array
+          title: Orders
+      type: object
+      title: StrategyOrdersResponse
+      description: List of Maker Orders.
+    StrategyPositionsResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        positions:
+          items:
+            $ref: '#/components/schemas/PositionRecord'
+          type: array
+          title: Positions
+      type: object
+      title: StrategyPositionsResponse
+      description: List of open/closed Bucket positions.
+    StrategySignalsResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        count:
+          type: integer
+          title: Count
+          default: 0
+        signals:
+          items:
+            $ref: '#/components/schemas/SignalCard'
+          type: array
+          title: Signals
+      type: object
+      title: StrategySignalsResponse
+      description: List of generated SignalCards.
+    StrategyStateResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        portfolio:
+          $ref: '#/components/schemas/PortfolioSummary'
+        manifest:
+          $ref: '#/components/schemas/StrategyVersionRecord'
+        orders:
+          items:
+            $ref: '#/components/schemas/MakerOrder'
+          type: array
+          title: Orders
+        positions:
+          items:
+            $ref: '#/components/schemas/PositionRecord'
+          type: array
+          title: Positions
+        fills:
+          items:
+            $ref: '#/components/schemas/FillRecord'
+          type: array
+          title: Fills
+        signals:
+          items:
+            $ref: '#/components/schemas/SignalCard'
+          type: array
+          title: Signals
+        clv:
+          items:
+            $ref: '#/components/schemas/ClvSnapshot'
+          type: array
+          title: Clv
+        audit:
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+          type: array
+          title: Audit
+      type: object
+      required:
+      - portfolio
+      - manifest
+      title: StrategyStateResponse
+      description: Full operator snapshot for the strategy terminal.
+    StrategyTickRequest:
+      properties:
+        event_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Event Ids
+        model_version:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Version
+        probabilities_by_event:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/EventProbabilitySnapshot'
+            type: object
+          - type: 'null'
+          title: Probabilities By Event
+        books_by_event:
+          anyOf:
+          - additionalProperties:
+              additionalProperties:
+                $ref: '#/components/schemas/OrderBookSnapshot'
+              type: object
+            type: object
+          - type: 'null'
+          title: Books By Event
+        metars_by_station:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/MetarObservation'
+            type: object
+          - type: 'null'
+          title: Metars By Station
+      type: object
+      title: StrategyTickRequest
+      description: Optional overrides for triggering a strategy evaluation tick.
+    StrategyTickResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        evaluated_events:
+          type: integer
+          title: Evaluated Events
+          default: 0
+        signals_count:
+          type: integer
+          title: Signals Count
+          default: 0
+        placed_count:
+          type: integer
+          title: Placed Count
+          default: 0
+        cancelled_count:
+          type: integer
+          title: Cancelled Count
+          default: 0
+        fills_count:
+          type: integer
+          title: Fills Count
+          default: 0
+        signals:
+          items:
+            $ref: '#/components/schemas/SignalCard'
+          type: array
+          title: Signals
+        placed:
+          items:
+            $ref: '#/components/schemas/MakerOrder'
+          type: array
+          title: Placed
+        cancelled:
+          items:
+            type: string
+          type: array
+          title: Cancelled
+        fills:
+          items:
+            $ref: '#/components/schemas/FillRecord'
+          type: array
+          title: Fills
+        skipped_by_event:
+          additionalProperties:
+            additionalProperties:
+              items:
+                type: string
+              type: array
+            type: object
+          type: object
+          title: Skipped By Event
+        portfolio:
+          $ref: '#/components/schemas/PortfolioSummary'
+      type: object
+      required:
+      - portfolio
+      title: StrategyTickResponse
+      description: Aggregated outcome of a strategy tick across evaluated Weather Events.
+    StrategyVersionRecord:
+      properties:
+        strategy_version:
+          type: string
+          title: Strategy Version
+        description:
+          type: string
+          title: Description
+        reference_bankroll:
+          type: number
+          title: Reference Bankroll
+          default: 100.0
+        kelly_fraction:
+          type: number
+          title: Kelly Fraction
+          default: 0.2
+        max_bucket_usd:
+          type: number
+          title: Max Bucket Usd
+          default: 5.0
+        max_city_exposure_usd:
+          type: number
+          title: Max City Exposure Usd
+          default: 8.0
+        intraday_cash_reserve_ratio:
+          type: number
+          title: Intraday Cash Reserve Ratio
+          default: 0.4
+        min_edge:
+          type: number
+          title: Min Edge
+          default: 0.05
+        min_top_liquidity_usd:
+          type: number
+          title: Min Top Liquidity Usd
+          default: 5.0
+        stale_feed_seconds:
+          type: integer
+          title: Stale Feed Seconds
+          default: 30
+        cutoff_minutes_before_settlement:
+          type: integer
+          title: Cutoff Minutes Before Settlement
+          default: 30
+        config_json:
+          additionalProperties: true
+          type: object
+          title: Config Json
+        is_active:
+          type: boolean
+          title: Is Active
+          default: false
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+      type: object
+      required:
+      - strategy_version
+      - description
+      - created_at_utc
+      title: StrategyVersionRecord
+      description: Immutable Strategy Version manifest governing entry, exit, and risk rules.
+    TelegramCommandRequest:
+      properties:
+        command:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Command
+        text:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Text
+      type: object
+      title: TelegramCommandRequest
+      description: Operator command payload for /status, /positions, /pause, or /resume.
+    TelegramCommandResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        command:
+          type: string
+          title: Command
+        reply:
+          type: string
+          title: Reply
+        is_paused:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Is Paused
+      type: object
+      required:
+      - command
+      - reply
+      title: TelegramCommandResponse
+      description: Response payload after executing an operator command.
+    TelegramStatusResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        enabled:
+          type: boolean
+          title: Enabled
+        dedup_cache_count:
+          type: integer
+          title: Dedup Cache Count
+          default: 0
+        last_sent_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Last Sent At Utc
+        chat_id_configured:
+          type: boolean
+          title: Chat Id Configured
+          default: false
+        polling_active:
+          type: boolean
+          title: Polling Active
+          default: false
+      type: object
+      required:
+      - enabled
+      title: TelegramStatusResponse
+      description: Status summary for the Telegram Signal Radar.
+    TelegramTestCardRequest:
+      properties:
+        event_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+        station_icao:
+          type: string
+          title: Station Icao
+          default: LFPB
+        bucket_label:
+          type: string
+          title: Bucket Label
+          default: 10°C
+        fair_probability:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Fair Probability
+          default: 0.62
+        limit_price:
+          type: number
+          maximum: 0.99
+          minimum: 0.01
+          title: Limit Price
+          default: 0.34
+        target_exit_price:
+          anyOf:
+          - type: number
+            maximum: 0.99
+            minimum: 0.01
+          - type: 'null'
+          title: Target Exit Price
+          default: 0.59
+        edge:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Edge
+        dispatch:
+          type: boolean
+          title: Dispatch
+          default: true
+        bypass_dedup:
+          type: boolean
+          title: Bypass Dedup
+          default: false
+      type: object
+      title: TelegramTestCardRequest
+      description: Optional parameters for rendering or dispatching a sample Telegram SignalCard.
+    TelegramTestCardResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        enabled:
+          type: boolean
+          title: Enabled
+        dispatched:
+          type: boolean
+          title: Dispatched
+        rendered_text:
+          type: string
+          title: Rendered Text
+        signal:
+          $ref: '#/components/schemas/SignalCard'
+        dedup_cache_count:
+          type: integer
+          title: Dedup Cache Count
+          default: 0
+        last_sent_at_utc:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Last Sent At Utc
+      type: object
+      required:
+      - enabled
+      - dispatched
+      - rendered_text
+      - signal
+      title: TelegramTestCardResponse
+      description: Response payload after rendering/dispatching a sample Telegram SignalCard.
+    TerminalAuditItem:
+      properties:
+        audit_id:
+          type: integer
+          title: Audit Id
+        event_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Event Id
+        bucket_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Bucket Id
+        decision:
+          type: string
+          title: Decision
+        reason_codes:
+          items:
+            type: string
+          type: array
+          title: Reason Codes
+        explanation:
+          type: string
+          title: Explanation
+        model_version:
+          type: string
+          title: Model Version
+        strategy_version:
+          type: string
+          title: Strategy Version
+        created_at_utc:
+          type: string
+          format: date-time
+          title: Created At Utc
+      type: object
+      required:
+      - audit_id
+      - decision
+      - explanation
+      - model_version
+      - strategy_version
+      - created_at_utc
+      title: TerminalAuditItem
+      description: Structured strategy decision log entry with operator explanation.
+    TerminalSnapshotResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          default: ok
+        is_demo:
+          type: boolean
+          title: Is Demo
+          default: false
+        server_time_utc:
+          type: string
+          format: date-time
+          title: Server Time Utc
+        portfolio:
+          $ref: '#/components/schemas/PortfolioSummary'
+        model_versions:
+          items:
+            $ref: '#/components/schemas/ModelVersionRecord'
+          type: array
+          title: Model Versions
+        strategy_versions:
+          items:
+            $ref: '#/components/schemas/StrategyVersionRecord'
+          type: array
+          title: Strategy Versions
+        screener:
+          items:
+            $ref: '#/components/schemas/ScreenerRow'
+          type: array
+          title: Screener
+        xrays:
+          additionalProperties:
+            $ref: '#/components/schemas/CityXRay'
+          type: object
+          title: Xrays
+        closed_positions:
+          items:
+            $ref: '#/components/schemas/ClosedPositionItem'
+          type: array
+          title: Closed Positions
+        experiment_runs:
+          items:
+            $ref: '#/components/schemas/ExperimentRunSummary'
+          type: array
+          title: Experiment Runs
+        quarantined_events:
+          items:
+            $ref: '#/components/schemas/QuarantinedEvent'
+          type: array
+          title: Quarantined Events
+      type: object
+      required:
+      - server_time_utc
+      - portfolio
+      title: TerminalSnapshotResponse
+      description: Unified Pro Terminal state payload supporting version filtering and Experiment Lab.
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Location
+        msg:
+          type: string
+          title: Message
+        type:
+          type: string
+          title: Error Type
+        input:
+          title: Input
+        ctx:
+          type: object
+          title: Context
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+    WeatherEvent:
+      properties:
+        event_id:
+          type: string
+          title: Event Id
+        slug:
+          type: string
+          title: Slug
+        title:
+          type: string
+          title: Title
+        url:
+          type: string
+          title: Url
+        station:
+          $ref: '#/components/schemas/Station'
+        local_date:
+          type: string
+          format: date
+          title: Local Date
+        polarity:
+          $ref: '#/components/schemas/Polarity'
+        remark_tenths_enabled:
+          type: boolean
+          title: Remark Tenths Enabled
+          default: false
+        unit:
+          type: string
+          enum:
+          - C
+          - F
+          title: Unit
+          default: C
+        buckets:
+          items:
+            $ref: '#/components/schemas/Bucket'
+          type: array
+          title: Buckets
+        fees_enabled:
+          type: boolean
+          title: Fees Enabled
+          default: false
+        fee_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fee Type
+        taker_base_fee_bps:
+          type: integer
+          title: Taker Base Fee Bps
+          default: 0
+        maker_base_fee_bps:
+          type: integer
+          title: Maker Base Fee Bps
+          default: 0
+        neg_risk:
+          type: boolean
+          title: Neg Risk
+          default: true
+        active:
+          type: boolean
+          title: Active
+          default: true
+        discovered_at_utc:
+          type: string
+          format: date-time
+          title: Discovered At Utc
+      type: object
+      required:
+      - event_id
+      - slug
+      - title
+      - url
+      - station
+      - local_date
+      - polarity
+      - discovered_at_utc
+      title: WeatherEvent
+      description: Daily Polymarket negRisk market group for a single Station and local date.
+    WorstDayDiagnostic:
+      properties:
+        station_icao:
+          type: string
+          title: Station Icao
+        local_date:
+          type: string
+          format: date
+          title: Local Date
+        actual_c:
+          type: number
+          title: Actual C
+        predicted_p50_c:
+          type: number
+          title: Predicted P50 C
+        residual_c:
+          type: number
+          title: Residual C
+        abs_error_c:
+          type: number
+          title: Abs Error C
+        brier_score:
+          type: number
+          title: Brier Score
+      type: object
+      required:
+      - station_icao
+      - local_date
+      - actual_c
+      - predicted_p50_c
+      - residual_c
+      - abs_error_c
+      - brier_score
+      title: WorstDayDiagnostic
+      description: Single worst-error day record for offline tail-failure inspection.
+    XRayBucketRow:
+      properties:
+        bucket_id:
+          type: string
+          title: Bucket Id
+        label:
+          type: string
+          title: Label
+        outcome_index:
+          type: integer
+          title: Outcome Index
+        fair_probability:
+          type: number
+          title: Fair Probability
+        raw_ensemble_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Raw Ensemble Probability
+        bias_adjusted_probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Bias Adjusted Probability
+        best_bid:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Best Bid
+        best_ask:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Best Ask
+        midpoint:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Midpoint
+        spread:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Spread
+        bid_depth_usd:
+          type: number
+          title: Bid Depth Usd
+          default: 0.0
+        ask_depth_usd:
+          type: number
+          title: Ask Depth Usd
+          default: 0.0
+        net_edge:
+          type: number
+          title: Net Edge
+          default: 0.0
+        is_impossible:
+          type: boolean
+          title: Is Impossible
+          default: false
+        resting_order:
+          anyOf:
+          - $ref: '#/components/schemas/MakerOrder'
+          - type: 'null'
+        open_position:
+          anyOf:
+          - $ref: '#/components/schemas/PositionRecord'
+          - type: 'null'
+      type: object
+      required:
+      - bucket_id
+      - label
+      - outcome_index
+      - fair_probability
+      title: XRayBucketRow
+      description: '11-Bucket X-Ray comparison row: Fair Probability vs CLOB book depth and orders.'

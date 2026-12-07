@@ -9,8 +9,18 @@
   <img src="https://img.shields.io/badge/Next.js-React-000000?logo=nextdotjs&logoColor=white" alt="Next.js" />
   <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Apache%20Parquet-Replay%20Archive-50ABF1" alt="Parquet" />
+  <img src="https://img.shields.io/badge/OpenAPI-3.x-6BA539?logo=openapiinitiative&logoColor=white" alt="OpenAPI" />
 </p>
-Автономный квантовый движок, лаборатория воспроизводимых экспериментов (`Experiment Replay`), низкошумный Telegram-радар и тёмный веб-терминал (`Next.js`) для дневных температурных рынков Polymarket, расчёт которых идёт строго по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO).
+
+Событийная (event-driven) система оценки вероятностей, риск-менеджмента и симуляции исполнения ордеров (`PaperExecutor`), лаборатория детерминированных экспериментов (`Experiment Replay`), низкошумный Telegram-радар и веб-терминал (`Next.js`) для дневных температурных рынков прогнозов Polymarket, расчёт которых идёт строго по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO).
+
+> **Для рекрутеров и интервьюеров (System Analysis Portfolio):** этот пет-проект спроектирован и задокументирован с полным циклом системного анализа — от бизнес-требований и доменного глоссария до модели данных, интеграционных контрактов и автотестов.
+> - **Портал документации:** [`docs/README.md`](docs/README.md)
+> - **Требования и трассируемость (SRS / FR / NFR / RTM):** [`docs/requirements/SRS.md`](docs/requirements/SRS.md)
+> - **Модель данных (ERD 14 таблиц SQLite + Parquet):** [`docs/architecture/data-model.md`](docs/architecture/data-model.md)
+> - **Интеграции (6 внешних систем), WS и OpenAPI 3.x:** [`docs/architecture/integrations.md`](docs/architecture/integrations.md) · [`docs/api/openapi.yaml`](docs/api/openapi.yaml)
+> - **Диаграммы процессов (State Machines & Sequence):** [`docs/architecture/flows-and-states.md`](docs/architecture/flows-and-states.md)
+> - **Архитектурные решения (5 ADR) и Доменный словарь:** [`docs/adr/`](docs/adr/) · [`GLOSSARY.md`](GLOSSARY.md)
 
 > **Статус безопасности:** публичный репозиторий работает в режиме симуляции (`PaperExecutor`) на открытых публичных API без реальных ключей и транзакций. Секреты, локальные базы и архивы исключены из Git и защищены автоматическим тестом-предохранителем.
 
@@ -64,13 +74,17 @@ flowchart LR
 
 | Артефакт | Назначение |
 |---|---|
+| [docs/README.md](docs/README.md) | Единый портал документации и карта артефактов Системного Аналитика |
+| [docs/requirements/SRS.md](docs/requirements/SRS.md) | Системные требования: **FR-01..FR-12**, измеримые **NFR-01..NFR-08** и **Матрица трассируемости (RTM)** |
+| [docs/architecture/data-model.md](docs/architecture/data-model.md) | Полная **ER-диаграмма** 14 таблиц `SQLite`, словарь сущностей и стратегия `OLTP vs OLAP (Parquet)` |
+| [docs/architecture/integrations.md](docs/architecture/integrations.md) | Матрица 6 внешних интеграций (SLA, квоты, fallback) и контракт WebSocket `/ws/stream` |
+| [docs/api/openapi.yaml](docs/api/openapi.yaml) | Актуальная спецификация **OpenAPI 3.x** (автогенерация из FastAPI через `scripts/export_openapi.py`) |
+| [docs/architecture/flows-and-states.md](docs/architecture/flows-and-states.md) | **State Machines** (`Weather Event`, `Maker Order & Position`) и **Sequence Diagrams** ключевых сценариев |
 | [GLOSSARY.md](GLOSSARY.md) | Единый доменный глоссарий (Ubiquitous Language): термины погоды, ордербука, риска и версионирования |
-| [docs/adr/](docs/adr/) | 4 Architecture Decision Records: [скоуп METAR](docs/adr/0001-pure-metar-station-scope.md), [гибридный MOS + ML](docs/adr/0002-hybrid-mos-ensemble-plus-quantile-ml.md), [двухфазный maker и шов Executor](docs/adr/0003-two-phase-maker-paper-engine-and-executor-seam.md), [разделение FastAPI / Next.js](docs/adr/0004-split-fastapi-backend-and-nextjs-terminal.md) |
+| [docs/adr/](docs/adr/) | 5 стандартизированных Architecture Decision Records ([0001](docs/adr/0001-pure-metar-station-scope.md), [0002](docs/adr/0002-hybrid-mos-ensemble-plus-quantile-ml.md), [0003](docs/adr/0003-two-phase-maker-paper-engine-and-executor-seam.md), [0004](docs/adr/0004-split-fastapi-backend-and-nextjs-terminal.md), [0005](docs/adr/0005-zero-dollar-mos-feeds-and-honest-init-time.md)) |
 | [docs/architecture/runtime-wiring.md](docs/architecture/runtime-wiring.md) | Карта сервисов, фоновых воркеров, `app.state` и HTTP/WebSocket-роутеров |
 | [docs/experiments/README.md](docs/experiments/README.md) | Журнал гипотез и сравнений `Experiment Replay` (метрики до/после по версиям моделей) |
-| [replays/README.md](replays/README.md) | Параллельный батч-раннер `replays/run_batch.py` для одновременного прогона вариаций стратегий с выгрузкой полных отчётов `.txt` |
-| [.scratch/weather-quant/spec.md](.scratch/weather-quant/spec.md) | Системная спецификация и 7 декомпозированных тикетов реализации |
-| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Стандарты разработки и автоматические архитектурные guardrails |
+| [CODING_STANDARDS.md](CODING_STANDARDS.md) | Стандарты разработки и автоматические архитектурные guardrails (`test_09_architecture_guardrails.py`) |
 
 ## Модули проекта
 
@@ -146,15 +160,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-git-hooks.ps
 
 При запуске через `start-terminal.bat` живые логи обоих серверов пишутся в `logs\backend.log` и `logs\frontend.log` (папка `logs/` игнорируется git). На GitHub настроен workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-### Защита секретов и подключение к GitHub
+### Защита секретов и безопасность
 
 - Файл `.gitignore` исключает `.env`, `.env.*` (кроме `.env.example`), `.venv/`, `node_modules/`, `.next/`, `*.tsbuildinfo`, локальные базы `data/*.db*`, модели `data/models/` и архивы `data/*.parquet`.
 - Тест `test_no_tracked_secrets_or_private_keys` в [`backend/tests/test_09_architecture_guardrails.py`](backend/tests/test_09_architecture_guardrails.py) автоматически проверяет все отслеживаемые Git-файлы на случайное попадание `.env`, приватных ключей и токенов на каждом pre-commit и в GitHub CI.
 - На GitHub рекомендуется дополнительно включить **Settings → Code security → Secret scanning & Push protection**.
-
-Привязка удалённого репозитория и отправка ветки `main`:
-```powershell
-git branch -M main
-git remote add origin https://github.com/<your-username>/<your-repo>.git
-git push -u origin main
-```
