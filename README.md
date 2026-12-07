@@ -1,6 +1,6 @@
 <img width="1687" height="901" alt="image" src="https://github.com/user-attachments/assets/7b0e4de6-c7cd-45c8-ac26-7431b3207b5b" />
 
-<h1 align="center">Polymarket Daily Weather Quant Engine & Pro Terminal</h1>
+<h1 align="center">Polymarket Daily Weather Quant Engine & Terminal</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white" alt="Python" />
