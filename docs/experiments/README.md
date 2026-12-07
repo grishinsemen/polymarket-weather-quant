@@ -15,6 +15,8 @@
 
 ## Реестр прогонов
 
+> **Текущий боевой стек (LIVE):** `emos-phys-ai-v4.6` + `kelly-multi-strict-v6.3.3` (Pure `Post-Only` Maker, `enable_selective_taker=False`, OOS-селективность по станциям). Таблица ниже фиксирует историческую эволюцию от `v1` к `v2 / v6.1.1`.
+
 | Дата | Ветка / Run ID | Model Version | Strategy Version | Окно данных | Premarket LL (ΔLL) | Brier | Wtd CLV (30m) | Trades / Fill | Max DD | Net PnL | Решение |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-11-27 | `exp-13c99b466e8d` | `ensemble-3layer-v1` | `conservative-kelly-100-v1` | `2026-11-25..27` | `1.766` (`-0.624`) | `0.762` | `-0.37¢` (`-2.7¢`) | `84` (`85%`) | `78.21%` | `-$67.01` | Отклонено (истор. baseline) |
@@ -27,7 +29,7 @@
 | 2026-11-28 | `--suite v6_roi` | `emos-student-t-v2` | `kelly-multi-strict-v6` | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | `+0.58¢` (`Maker +0.98¢`) | `31` (`64.6%`) | `10.57%` | `+$8.01` | `NO-Only` + `spread=0` (`Sharpe +0.443`, обе контур-метки CLV > 0) |
 | 2026-11-29 | `--suite v6_roi` | `emos-student-t-v2` | `kelly-multi-strict-v6.1` | `2026-11-25..28` (`1641t`) | — (`-0.670` Entry) | — | `+1.18¢` (`Maker +0.97¢` / `TakerDrift +1.91¢`) | `30` (`63.8%`) | `9.55%` | `+$9.82` | Заменена на `v6.1.1` (см. ниже) |
 | 2026-12-01 | `exp-269c5d153c35` | `emos-student-t-v2` | `kelly-multi-strict-v6.1` | `2026-11-25..12-01` (`4.35M` books) | `1.491` (`-0.167`) | `0.690` | `-0.4¢` (`Maker +0.1¢` / `TakerDrift +1.0¢`) | `62` (`76.5%`) | `21.61%` | `+$0.30` | Baseline на 7-дн архиве (`Sharpe +0.92`) |
-| 2026-12-01 | `exp-51923b3a1f92` | **`emos-student-t-v2`** | **`kelly-multi-strict-v6.1.1`** | `2026-11-25..12-01` (`4.35M` books) | `1.491` (`-0.167`) | `0.690` | `-0.5¢` (`Maker +0.0¢` / `TakerDrift +0.7¢`) | `56` (`77.5%`) | `22.39%` | **`+$7.80`** | **Promoted (LIVE: `cancel_stale_exit_orders=True`, `Sharpe +3.73`, `Sortino +7.14`)** |
+| 2026-12-01 | `exp-51923b3a1f92` | **`emos-student-t-v2`** | **`kelly-multi-strict-v6.1.1`** | `2026-11-25..12-01` (`4.35M` books) | `1.491` (`-0.167`) | `0.690` | `-0.5¢` (`Maker +0.0¢` / `TakerDrift +0.7¢`) | `56` (`77.5%`) | `22.39%` | **`+$7.80`** | Promoted ранее (заменён на `v4.6 + v6.3.3`; `Sharpe +3.73`, `Sortino +7.14`) |
 | 2026-11-27 | `exp-77ecbe4c4400` | `emos-student-t-v3` | `kelly-multi-strict-v3` | `2026-11-25..27` (расш.) | `1.351` (`-0.235`) | `0.670` | `-5.20¢` (`0.0¢`) | `23` (`62%`) | `22.41%` | `-$15.13` | Кандидат (`is_active=False`, см. ниже) |
 
 ---
@@ -44,7 +46,7 @@
    На 76 премаркет-событиях без `wNWP` изолированный `dual-basis` снизил средний `LogLoss` (`2.0504 → 2.0382`, на `2026-11-27`: `2.2597 → 2.2187`).
 4. **Контур 2 — Фильтр входов `kelly-multi-strict-v3` (`blackout` + `TTL 45m` + `crash guard` + `anomaly 0.18` + `fresh executor books`):**
    Сократил просадку с `57.7%` (`-$48.81`) до `18.77%` (`-$0.75` / `-$3.41`), `Sharpe` вырос с `-1.34` до `+0.12` / `+0.03`, `WtdCLV` улучшился с `-5.48¢` до `-2.04¢`.
-5. **Контур 2 — Шаг внутрь широкого спреда (`spread_inside_edge_share=0.25, >=4¢, reprice 2t`, [ablate_strategy_v4.py](../../scripts/ablate_strategy_v4.py)):**
+5. **Контур 2 — Шаг внутрь широкого спреда (`spread_inside_edge_share=0.25, >=4¢, reprice 2t`, [ablate_strategy_v4.py](../../scripts/research/ablate_strategy_v4.py)):**
    Против `1_v3_baseline` (`-$3.41`, `DD 18.77%`, `Sharpe +0.032`) улучшил `PnL` до **`-$0.46`**, снизил **`DD` до `14.75%`** и поднял `Sharpe` до **`+0.168`** (минус: `CLV 30m` просел до `-3.54¢`).
 6. **Контур 2 — Селективный IOC Taker при `net_edge_taker >= 12¢` вне blackout (`3_v4_spread_taker12`):**
    Вывел стратегию в **`+$1.95`** (`+0.257 Sharpe`, `+0.0193 LogG`, `33` сделки, `fill 63.6%`, `DD 19.21%`, `6/14` станций в плюсе). Но `CLV 30m = -4.29¢` против `midpoint` из-за уплаты полспреда при входе по `ask`.

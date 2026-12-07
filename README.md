@@ -14,13 +14,7 @@
 
 Событийная (event-driven) система оценки вероятностей, риск-менеджмента и симуляции исполнения ордеров (`PaperExecutor`), лаборатория детерминированных экспериментов (`Experiment Replay`), низкошумный Telegram-радар и веб-терминал (`Next.js`) для дневных температурных рынков прогнозов Polymarket, расчёт которых идёт строго по официальным авиационным сводкам `Routine METAR` конкретных аэропортов (`Station` ICAO).
 
-> **Системная и архитектурная документация:**
-> - **Портал документации:** [`docs/README.md`](docs/README.md)
-> - **Требования и трассируемость (SRS / FR / NFR / RTM):** [`docs/requirements/SRS.md`](docs/requirements/SRS.md)
-> - **Модель данных (ERD 14 таблиц SQLite + Parquet):** [`docs/architecture/data-model.md`](docs/architecture/data-model.md)
-> - **Интеграции (6 внешних систем), WS и OpenAPI 3.x:** [`docs/architecture/integrations.md`](docs/architecture/integrations.md) · [`docs/api/openapi.yaml`](docs/api/openapi.yaml)
-> - **Диаграммы процессов (State Machines & Sequence):** [`docs/architecture/flows-and-states.md`](docs/architecture/flows-and-states.md)
-> - **Архитектурные решения (5 ADR) и Доменный словарь:** [`docs/adr/`](docs/adr/) · [`GLOSSARY.md`](GLOSSARY.md)
+> **Документация и архитектура:** полный комплект системно-аналитических и инженерных артефактов (SRS/NFR/RTM, ERD, интеграции, OpenAPI 3.x, State/Sequence-диаграммы, ADR и глоссарий) собран в портале [`docs/README.md`](docs/README.md).
 
 > **Статус безопасности:** публичный репозиторий работает в режиме симуляции (`PaperExecutor`) на открытых публичных API без реальных ключей и транзакций. Секреты, локальные базы и архивы исключены из Git и защищены автоматическим тестом-предохранителем.
 
@@ -57,7 +51,7 @@ flowchart LR
     end
 
     subgraph Interfaces["Интерфейсы оператора"]
-        UI["Pro Web Terminal (Next.js + /ws/stream)"]
+        UI["Web Terminal (Next.js + /ws/stream)"]
         TG["Low-Noise Telegram Radar"]
     end
 
@@ -134,7 +128,7 @@ flowchart LR
 
 ### Основные адреса
 
-- **Pro Web Terminal**: `http://localhost:3000`
+- **Web Terminal**: `http://localhost:3000`
 - **FastAPI Swagger UI**: `http://127.0.0.1:8000/docs`
 - **Health Check**: `http://127.0.0.1:8000/api/health`
 - **Telegram Radar Status**: `http://127.0.0.1:8000/api/telegram/status`
@@ -179,4 +173,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-git-hooks.ps
 
 - Файл `.gitignore` исключает `.env`, `.env.*` (кроме `.env.example`), `.venv/`, `node_modules/`, `.next/`, `*.tsbuildinfo`, локальные базы `data/*.db*`, модели `data/models/` и архивы `data/*.parquet`.
 - Тест `test_no_tracked_secrets_or_private_keys` в [`backend/tests/test_09_architecture_guardrails.py`](backend/tests/test_09_architecture_guardrails.py) автоматически проверяет все отслеживаемые Git-файлы на случайное попадание `.env`, приватных ключей и токенов на каждом pre-commit и в GitHub CI.
-- На GitHub рекомендуется дополнительно включить **Settings → Code security → Secret scanning & Push protection**.

@@ -33,6 +33,7 @@ logs/
 replays/results/*.txt
 replays/results/.batch_ctx_*
 
-# OS / IDE
+# OS / IDE / Local scratch
 .DS_Store
 Thumbs.db
+.scratch/

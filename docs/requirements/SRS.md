@@ -1,6 +1,6 @@
 # Software Requirements Specification (SRS)
 
-**Проект:** Polymarket Daily Weather Quant Engine & Pro Terminal  
+**Проект:** Polymarket Daily Weather Quant Engine & Terminal  
 **Тип системы:** Event-Driven Decision, Risk Management & Order Execution Simulation Platform  
 **Версия документа:** 1.0  
 **Связанные документы:** [GLOSSARY.md](../../GLOSSARY.md) · [Data Model](../architecture/data-model.md) · [Integrations & API](../architecture/integrations.md) · [Flows & States](../architecture/flows-and-states.md) · [ADRs](../adr/)
@@ -44,7 +44,7 @@
 | **FR-09** | Version Attribution & Auditability | Система должна обеспечивать полную раздельную атрибуцию метрик по версиям моделей и стратегий. | Все операционные сущности (`predictions`, `signals`, `orders`, `fills`, `positions`, `clv_snapshots`, `strategy_audit_log`) содержат внешние ключи `(model_version, strategy_version)`. Смена активной версии не перезаписывает и не смешивает исторические записи. |
 | **FR-10** | Deterministic Experiment Replay & Promote | Система должна воспроизводить работу любой пары `(Model Version, Strategy Version)` по архивам `Parquet` и позволять безопасно промоутить победителя. | Повторный прогон на одном датасете и версии с `VirtualClock` даёт детерминированный результат. Вычисляются `Brier Score`, `Avg CLV`, `Fill Rate`, `Trade Count`, `Max Drawdown`, `Net PnL`. `POST /api/replay/promote` переключает активную версию с сохранением истории. |
 | **FR-11** | Low-Noise Telegram Radar | Система должна уведомлять оператора о значимых переходах и принимать команды управления. | Дедупликация карточек (высокий `Edge`, исполнения, резкие сдвиги `Routine METAR`, дневной отчёт). Поддержка команд `/status`, `/positions`, `/pause`, `/resume`. При отсутствии токена — безопасный режим `enabled: false`. |
-| **FR-12** | Pro Web Terminal | Система должна предоставлять веб-интерфейс в реальном времени для мониторинга и экспериментов. | Портфельная шапка с фильтрацией по версиям, Screener городов по `Edge`, 11-`Bucket` City X-Ray (глубина `CLOB`, `Fair Probability`, фан-график ансамбля + `Routine METAR`, аудит решений), вкладка Experiment Lab. Конвертация температур на границе UI (`°C` / `°F`) в единицы события. |
+| **FR-12** | Web Terminal | Система должна предоставлять веб-интерфейс в реальном времени для мониторинга и экспериментов. | Портфельная шапка с фильтрацией по версиям, Screener городов по `Edge`, 11-`Bucket` City X-Ray (глубина `CLOB`, `Fair Probability`, фан-график ансамбля + `Routine METAR`, аудит решений), вкладка Experiment Lab. Конвертация температур на границе UI (`°C` / `°F`) в единицы события. |
 
 ---
 
@@ -78,5 +78,5 @@
 | **FR-09** | Version Attribution | `storage/database.py`, `strategy/engine.py` | Параметры `model_version`, `strategy_version` во всех GET-эндпоинтах | `test_06_experiment_replay.py`, `test_08_review_regressions.py` |
 | **FR-10** | Experiment Replay & Promote | `replay/runner.py`, `api/routes_replay.py` | `POST /api/replay/run`, `GET /api/replay/runs`, `POST /api/replay/promote` | `test_06_experiment_replay.py`, `test_15_two_contour_replay_metrics.py`, `test_27_fast_and_brain_only_replay.py` |
 | **FR-11** | Low-Noise Telegram Radar | `telegram/radar_bot.py`, `api/routes_telegram.py` | `GET /api/telegram/status`, `POST /api/telegram/command` | `test_07_telegram_radar.py` |
-| **FR-12** | Pro Web Terminal | `frontend/src/` | `GET /api/terminal/snapshot`, `/ws/stream` | `frontend` Vitest suite (`21` test files) + `tsc --noEmit` |
+| **FR-12** | Web Terminal | `frontend/src/` | `GET /api/terminal/snapshot`, `/ws/stream` | `frontend` Vitest suite (`21` тест, `2` файла) + `tsc --noEmit` |
 | **NFR-01..08** | Quality, Security, Architecture | `api/runtime.py`, `api/app.py`, `.github/workflows/ci.yml` | `GET /api/health` | `test_09_architecture_guardrails.py`, `scripts/check.ps1` |

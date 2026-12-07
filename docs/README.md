@@ -1,6 +1,6 @@
 # Документация проекта (System Analysis & Architecture Portal)
 
-Единая точка входа в системно-аналитические, архитектурные и исследовательские артефакты проекта **Polymarket Daily Weather Quant Engine & Pro Terminal**.
+Единая точка входа в системно-аналитические, архитектурные и исследовательские артефакты проекта **Polymarket Daily Weather Quant Engine & Terminal**.
 
 ---
 
@@ -35,4 +35,3 @@
 - [`docs/architecture/hybrid-phys-ai-nowcast-v4.md`](architecture/hybrid-phys-ai-nowcast-v4.md) — Архитектура гибридного физико-AI nowcast-движка `v4`
 - [`docs/architecture/p0-2-low-latency-nwp-feed.md`](architecture/p0-2-low-latency-nwp-feed.md) — Проектирование низколатентного NWP-фида
 - [`docs/research/github-weather-prediction-systems.md`](research/github-weather-prediction-systems.md) — Обзор открытых систем прогнозирования погоды
-- [`.scratch/weather-quant/spec.md`](../.scratch/weather-quant/spec.md) — Исходная декомпозиция V1 (30 User Stories и 7 тикетов реализации)
