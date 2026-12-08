@@ -12,8 +12,10 @@ Shadow-only in Phase 1: attaches structured latency & hourly forecast metadata u
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -48,6 +50,9 @@ NATIONAL_LOCAL_MODEL_BY_STATION: dict[str, str] = {
 
 HRRR_S3_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 NBM_S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
+ECMWF_OPENDATA_BASE = "https://data.ecmwf.int/forecasts"
+DWD_ICON_D2_BASE = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
+ICON_D2_DOMAIN_STATIONS = frozenset({"EDDM", "LFPB", "LFPG", "EGLC", "EGLL", "EHAM", "LIMC", "LSZH", "LOWW"})
 
 # Synoptic release marks (UTC hour, minute) when global ECMWF/GFS cycles land in Open-Meteo
 _GLOBAL_SYNOPTIC_MARKS_UTC: tuple[tuple[int, int], ...] = (
@@ -227,6 +232,99 @@ def build_nbm_s3_url(
     return f"{NBM_S3_BASE}/blend.{ymd}/{hh}/core/blend.t{hh}z.core.f{fff}.co.grib2{suffix}"
 
 
+def build_ecmwf_aifs_url(
+    cycle_init_utc: datetime,
+    step_hours: int,
+    *,
+    idx: bool = True,
+) -> str:
+    """Build public ECMWF Open Data URL for 0.25-deg deterministic AIFS Single (00/06/12/18Z)."""
+    c = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+    ymd = c.strftime("%Y%m%d")
+    hh = f"{c.hour:02d}"
+    step = max(0, int(step_hours))
+    ext = "index" if idx else "grib2"
+    return f"{ECMWF_OPENDATA_BASE}/{ymd}/{hh}z/aifs-single/0p25/oper/{ymd}{hh}0000-{step}h-oper-fc.{ext}"
+
+
+def build_dwd_icon_d2_url(
+    cycle_init_utc: datetime,
+    step_hours: int,
+) -> str:
+    """Build public DWD Open Data regular-lat-lon ICON-D2 2m temperature URL."""
+    c = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+    ymd = c.strftime("%Y%m%d")
+    hh = f"{c.hour:02d}"
+    step = max(0, int(step_hours))
+    return (
+        f"{DWD_ICON_D2_BASE}/{hh}/t_2m/"
+        f"icon-d2_germany_regular-lat-lon_single-level_{ymd}{hh}_{step:03d}_2d_t_2m.grib2.bz2"
+    )
+
+
+def parse_subh_offset_minutes(forecast_str: str) -> int | None:
+    """Parse NOAA HRRR sub-hourly `.idx` forecast descriptor into lead minutes from cycle init."""
+    txt = forecast_str.strip().lower()
+    if not txt:
+        return None
+    if txt == "anl":
+        return 0
+    m_min = re.search(r"(\d+)\s*min\s*fcst", txt)
+    if m_min:
+        return int(m_min.group(1))
+    m_hr = re.search(r"(\d+)\s*hour\s*fcst", txt)
+    if m_hr:
+        return int(m_hr.group(1)) * 60
+    return None
+
+
+def parse_ecmwf_aifs_index(
+    index_text: str,
+    *,
+    target_param: str = "2t",
+    target_levtype: str = "sfc",
+) -> list[Grib2IdxEntry]:
+    """Parse JSON-lines ECMWF Open Data `.index` file into byte-range entries."""
+    out: list[Grib2IdxEntry] = []
+    rec_num = 0
+    param_u = target_param.strip().lower()
+    lev_u = target_levtype.strip().lower()
+    for raw_line in index_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        p = str(obj.get("param") or "").strip().lower()
+        lv = str(obj.get("levtype") or "").strip().lower()
+        if p != param_u or lv != lev_u:
+            continue
+        try:
+            offset = int(obj["_offset"])
+            length = int(obj["_length"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if length <= 0:
+            continue
+        rec_num += 1
+        step_raw = obj.get("step", "")
+        out.append(
+            Grib2IdxEntry(
+                record_num=rec_num,
+                start_byte=offset,
+                end_byte=offset + length - 1,
+                variable=str(obj.get("param") or target_param),
+                level=str(obj.get("levtype") or target_levtype),
+                forecast_str=f"{step_raw}h" if str(step_raw) else "",
+            )
+        )
+    return out
+
+
 def parse_grib2_idx(
     idx_text: str,
     *,
@@ -280,16 +378,103 @@ def parse_grib2_idx(
 
 
 _ECCODES_LOCK = threading.Lock()
-_GRID_STATION_INDEX_CACHE: dict[tuple[int, int, int, int, int, str], int] = {}
+_GRID_STATION_STENCIL_CACHE: dict[
+    tuple[int, int, int, int, int, str, str],
+    tuple[tuple[int, float], ...],
+] = {}
+
+
+def _grid_to_val_index(j_row: int, i_col: int, ni: int, alt_row: int) -> int:
+    if alt_row and ni > 0 and (j_row % 2 == 1):
+        return j_row * ni + (ni - 1 - i_col)
+    return j_row * ni + i_col
+
+
+def compute_bilinear_grid_stencil(
+    lats: np.ndarray,
+    lons_360: np.ndarray,
+    ni: int,
+    nj: int,
+    target_lat: float,
+    target_lon_deg: float,
+    *,
+    alt_row: int = 0,
+    interpolate: Literal["bilinear", "nearest"] = "bilinear",
+) -> tuple[tuple[int, float], ...]:
+    """Compute a normalized ``((flat_val_idx, weight), ...)`` stencil for a station on a GRIB2 grid."""
+    lon360 = target_lon_deg if target_lon_deg >= 0.0 else target_lon_deg + 360.0
+    cos_lat = max(0.05, math.cos(math.radians(target_lat)))
+    dlon_all = ((lons_360 - lon360 + 180.0) % 360.0) - 180.0
+    d2 = (lats - target_lat) ** 2 + (dlon_all * cos_lat) ** 2
+    raw_idx = int(np.argmin(d2))
+
+    if ni <= 0 or nj <= 0 or ni * nj != len(lats):
+        return ((raw_idx, 1.0),)
+
+    iy, ix = divmod(raw_idx, ni)
+    nearest_stencil = ((_grid_to_val_index(iy, ix, ni, alt_row), 1.0),)
+    if interpolate != "bilinear" or ni < 2 or nj < 2:
+        return nearest_stencil
+
+    lats_2d = lats.reshape((nj, ni))
+    lons_2d = lons_360.reshape((nj, ni))
+
+    best_uv: tuple[float, float] | None = None
+    best_cell: tuple[int, int, int, int] | None = None
+    best_violation = float("inf")
+
+    for y0 in (iy - 1, iy):
+        y1 = y0 + 1
+        if y0 < 0 or y1 >= nj:
+            continue
+        for x0 in (ix - 1, ix):
+            x1 = x0 + 1
+            if x0 < 0 or x1 >= ni:
+                continue
+            lat00 = float(lats_2d[y0, x0])
+            lon00 = float(lons_2d[y0, x0])
+            dlat_i = float(lats_2d[y0, x1]) - lat00
+            dlat_j = float(lats_2d[y1, x0]) - lat00
+            dlon_i = ((float(lons_2d[y0, x1]) - lon00 + 180.0) % 360.0) - 180.0
+            dlon_j = ((float(lons_2d[y1, x0]) - lon00 + 180.0) % 360.0) - 180.0
+            det = dlon_i * dlat_j - dlon_j * dlat_i
+            if abs(det) < 1e-10:
+                continue
+            rhs_lon = ((lon360 - lon00 + 180.0) % 360.0) - 180.0
+            rhs_lat = target_lat - lat00
+            if max(abs(rhs_lon), abs(rhs_lat)) > 2.5:
+                continue
+            u = (rhs_lon * dlat_j - dlon_j * rhs_lat) / det
+            v = (dlon_i * rhs_lat - rhs_lon * dlat_i) / det
+            viol = max(0.0, -u, u - 1.0, 0.0, -v, v - 1.0)
+            if viol < best_violation:
+                best_violation = viol
+                best_uv = (u, v)
+                best_cell = (y0, y1, x0, x1)
+
+    if best_uv is None or best_cell is None or best_violation > 0.25:
+        return nearest_stencil
+
+    u = max(0.0, min(1.0, best_uv[0]))
+    v = max(0.0, min(1.0, best_uv[1]))
+    y0, y1, x0, x1 = best_cell
+    return (
+        (_grid_to_val_index(y0, x0, ni, alt_row), (1.0 - u) * (1.0 - v)),
+        (_grid_to_val_index(y0, x1, ni, alt_row), u * (1.0 - v)),
+        (_grid_to_val_index(y1, x0, ni, alt_row), (1.0 - u) * v),
+        (_grid_to_val_index(y1, x1, ni, alt_row), u * v),
+    )
 
 
 def decode_grib2_2m_temp_for_stations(
     grib2_bytes: bytes,
     stations: Sequence[Station],
+    *,
+    interpolate: Literal["bilinear", "nearest"] = "bilinear",
 ) -> dict[str, float]:
-    """Decode a single GRIB2 ``TMP:2 m above ground`` message and extract nearest-gridpoint °C per station.
+    """Decode a GRIB2 ``TMP:2 m above ground`` message and extract bilinear-interpolated (or nearest) °C.
 
-    Caches the fixed integer flat grid index per ``(Ni, Nj, lat1, lon1, alt_row, icao)`` so subsequent
+    Caches the fixed grid stencil per ``(Ni, Nj, lat1, lon1, alt_row, interpolate, icao)`` so subsequent
     forecast hours & cycles read ``codes_get_values(gid)`` once (~15ms). Handles NOAA NBM's
     ``alternativeRowScanning=1`` (boustrophedon odd-row reversal) accurately.
     """
@@ -300,6 +485,7 @@ def decode_grib2_2m_temp_for_stations(
     except Exception:
         return {}
 
+    interp_mode: Literal["bilinear", "nearest"] = "nearest" if interpolate == "nearest" else "bilinear"
     with _ECCODES_LOCK:
         gid = None
         try:
@@ -318,7 +504,8 @@ def decode_grib2_2m_temp_for_stations(
             missing_stations = [
                 st
                 for st in stations
-                if (ni, nj, lat1, lon1, alt_row, st.icao.strip().upper()) not in _GRID_STATION_INDEX_CACHE
+                if (ni, nj, lat1, lon1, alt_row, interp_mode, st.icao.strip().upper())
+                not in _GRID_STATION_STENCIL_CACHE
             ]
             if missing_stations:
                 lats = np.asarray(eccodes.codes_get_array(gid, "latitudes"), dtype=np.float64)
@@ -326,24 +513,39 @@ def decode_grib2_2m_temp_for_stations(
                 lons_360 = np.where(lons < 0.0, lons + 360.0, lons)
                 for st in missing_stations:
                     icao = st.icao.strip().upper()
-                    lon360 = st.lon if st.lon >= 0.0 else st.lon + 360.0
-                    cos_lat = math.cos(math.radians(st.lat))
-                    d2 = (lats - st.lat) ** 2 + ((lons_360 - lon360) * cos_lat) ** 2
-                    raw_idx = int(np.argmin(d2))
-                    if alt_row and ni > 0:
-                        j_row, i_col = divmod(raw_idx, ni)
-                        if j_row % 2 == 1:
-                            raw_idx = j_row * ni + (ni - 1 - i_col)
-                    _GRID_STATION_INDEX_CACHE[(ni, nj, lat1, lon1, alt_row, icao)] = raw_idx
+                    stencil = compute_bilinear_grid_stencil(
+                        lats,
+                        lons_360,
+                        ni,
+                        nj,
+                        st.lat,
+                        st.lon,
+                        alt_row=alt_row,
+                        interpolate=interp_mode,
+                    )
+                    _GRID_STATION_STENCIL_CACHE[(ni, nj, lat1, lon1, alt_row, interp_mode, icao)] = stencil
 
             out: dict[str, float] = {}
             for st in stations:
                 icao = st.icao.strip().upper()
-                idx = _GRID_STATION_INDEX_CACHE.get((ni, nj, lat1, lon1, alt_row, icao))
-                if idx is not None and 0 <= idx < n_vals:
+                stencil = _GRID_STATION_STENCIL_CACHE.get((ni, nj, lat1, lon1, alt_row, interp_mode, icao))
+                if not stencil:
+                    continue
+                acc_k = 0.0
+                w_sum = 0.0
+                valid = True
+                for idx, wt in stencil:
+                    if not (0 <= idx < n_vals):
+                        valid = False
+                        break
                     val_k = float(values[idx])
-                    if 170.0 <= val_k <= 350.0:
-                        out[icao] = round(val_k - 273.15, 3)
+                    if not (170.0 <= val_k <= 350.0):
+                        valid = False
+                        break
+                    acc_k += wt * val_k
+                    w_sum += wt
+                if valid and w_sum > 1e-6:
+                    out[icao] = round((acc_k / w_sum) - 273.15, 3)
             return out
         except Exception as exc:
             logger.debug("GRIB2 decode failed: %s", exc)
@@ -374,7 +576,7 @@ class NoaaS3Grib2PointClient:
 
     async def fetch_cycle_hourly_temps(
         self,
-        model: Literal["hrrr", "nbm"],
+        model: Literal["hrrr", "hrrr_subh", "nbm"],
         cycle_init_utc: datetime,
         forecast_hours: Sequence[int],
         stations: Sequence[Station],
@@ -389,57 +591,74 @@ class NoaaS3Grib2PointClient:
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
         sem = asyncio.Semaphore(self._max_concurrency)
 
-        async def _fetch_one(fh: int) -> tuple[int, dict[str, float]]:
+        async def _fetch_one(fh: int) -> list[tuple[int, dict[str, float]]]:
             async with sem:
-                if model == "hrrr":
-                    idx_url = build_hrrr_s3_url(cyc, fh, subhourly=False, idx=True)
-                    grib_url = build_hrrr_s3_url(cyc, fh, subhourly=False, idx=False)
+                is_subh = model == "hrrr_subh"
+                if model in ("hrrr", "hrrr_subh"):
+                    idx_url = build_hrrr_s3_url(cyc, fh, subhourly=is_subh, idx=True)
+                    grib_url = build_hrrr_s3_url(cyc, fh, subhourly=is_subh, idx=False)
                 else:
                     idx_url = build_nbm_s3_url(cyc, fh, idx=True)
                     grib_url = build_nbm_s3_url(cyc, fh, idx=False)
                 try:
                     r_idx = await client.get(idx_url)
                     if r_idx.status_code != 200 or not r_idx.text:
-                        return fh, {}
+                        return []
                     entries = parse_grib2_idx(r_idx.text, target_vars=("TMP:2 m above ground",))
                     if not entries:
-                        return fh, {}
-                    r_grib = await client.get(grib_url, headers={"Range": entries[0].range_header})
-                    if r_grib.status_code not in (200, 206) or not r_grib.content:
-                        return fh, {}
-                    temps = await asyncio.to_thread(decode_grib2_2m_temp_for_stations, r_grib.content, us_stations)
-                    return fh, temps
+                        return []
+                    if not is_subh:
+                        r_grib = await client.get(grib_url, headers={"Range": entries[0].range_header})
+                        if r_grib.status_code not in (200, 206) or not r_grib.content:
+                            return []
+                        temps = await asyncio.to_thread(
+                            decode_grib2_2m_temp_for_stations, r_grib.content, us_stations
+                        )
+                        return [(fh * 60, temps)] if temps else []
+
+                    sub_results: list[tuple[int, dict[str, float]]] = []
+                    for ent in entries:
+                        off_min = parse_subh_offset_minutes(ent.forecast_str)
+                        if off_min is None:
+                            continue
+                        r_grib = await client.get(grib_url, headers={"Range": ent.range_header})
+                        if r_grib.status_code not in (200, 206) or not r_grib.content:
+                            continue
+                        temps = await asyncio.to_thread(
+                            decode_grib2_2m_temp_for_stations, r_grib.content, us_stations
+                        )
+                        if temps:
+                            sub_results.append((off_min, temps))
+                    return sub_results
                 except Exception:
-                    return fh, {}
+                    return []
 
         try:
-            results = await asyncio.gather(*(_fetch_one(int(fh)) for fh in sorted(set(forecast_hours))))
+            nested = await asyncio.gather(*(_fetch_one(int(fh)) for fh in sorted(set(forecast_hours))))
         finally:
             if owns:
                 await client.aclose()
 
         fetched_u = ensure_utc(self._clock.now())
         latency_min = round(max(0.0, (fetched_u - cyc).total_seconds() / 60.0), 1)
-        by_station_ts: dict[str, list[str]] = {s.icao.strip().upper(): [] for s in us_stations}
-        by_station_c: dict[str, list[float]] = {s.icao.strip().upper(): [] for s in us_stations}
-        for fh, temps_map in sorted(results, key=lambda item: item[0]):
-            if not temps_map:
-                continue
-            valid_iso = (cyc + timedelta(hours=fh)).isoformat()
-            for icao, val_c in temps_map.items():
-                by_station_ts[icao].append(valid_iso)
-                by_station_c[icao].append(val_c)
+        by_station_pts: dict[str, dict[int, float]] = {s.icao.strip().upper(): {} for s in us_stations}
+        for group in nested:
+            for offset_min, temps_map in group:
+                for icao, val_c in temps_map.items():
+                    by_station_pts[icao][offset_min] = val_c
 
         out: dict[str, dict[str, Any]] = {}
-        for icao, vals in by_station_c.items():
-            if len(vals) >= 4:
+        min_points = 4
+        for icao, pt_map in by_station_pts.items():
+            if len(pt_map) >= min_points:
+                ordered = sorted(pt_map.items(), key=lambda kv: kv[0])
                 out[icao] = {
                     "model": model,
                     "cycle_init_utc": cyc.isoformat(),
                     "fetched_at_utc": fetched_u.isoformat(),
                     "source_latency_min": latency_min,
-                    "hourly_timestamps_utc": by_station_ts[icao],
-                    "hourly_c": vals,
+                    "hourly_timestamps_utc": [(cyc + timedelta(minutes=m)).isoformat() for m, _ in ordered],
+                    "hourly_c": [v for _, v in ordered],
                 }
         return out
 
@@ -772,6 +991,190 @@ class OpenMeteoNationalLocalClient:
                 await client.aclose()
 
 
+class EcmwfAifsOpenDataClient:
+    """Sanctioned ECMWF Open Data 0.25-deg AIFS `.index` probe and byte-range 2m temperature decoder."""
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        clock: Clock | None = None,
+        timeout_seconds: float = 10.0,
+        max_concurrency: int = 4,
+    ) -> None:
+        self._external_client = client
+        self._clock: Clock = clock or SystemClock()
+        self._timeout_seconds = timeout_seconds
+        self._max_concurrency = max(1, int(max_concurrency))
+
+    async def probe_latest_cycle(
+        self,
+        *,
+        step_hours: int = 6,
+        max_lookback_hours: int = 24,
+    ) -> dict[str, Any] | None:
+        """Probe latest available 00/06/12/18Z AIFS `.index` on data.ecmwf.int."""
+        now_u = ensure_utc(self._clock.now())
+        base_hr = ((now_u - timedelta(hours=5)).hour // 6) * 6
+        base_cycle = (now_u - timedelta(hours=5)).replace(hour=base_hr, minute=0, second=0, microsecond=0)
+        owns = self._external_client is None
+        client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        try:
+            for back_h in range(0, max_lookback_hours + 1, 6):
+                cyc = base_cycle - timedelta(hours=back_h)
+                idx_url = build_ecmwf_aifs_url(cyc, step_hours, idx=True)
+                try:
+                    resp = await client.get(idx_url)
+                except httpx.HTTPError:
+                    continue
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                entries = parse_ecmwf_aifs_index(resp.text, target_param="2t", target_levtype="sfc")
+                if not entries:
+                    continue
+                latency_min = round((now_u - cyc).total_seconds() / 60.0, 1)
+                return {
+                    "model": "ecmwf_aifs",
+                    "cycle_init_utc": cyc.isoformat(),
+                    "fetched_at_utc": now_u.isoformat(),
+                    "source_latency_min": latency_min,
+                    "index_url": idx_url,
+                    "entries": [
+                        {
+                            "variable": e.variable,
+                            "level": e.level,
+                            "forecast": e.forecast_str,
+                            "range": e.range_header,
+                            "bytes": e.estimated_bytes,
+                        }
+                        for e in entries[:4]
+                    ],
+                }
+            return None
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def fetch_cycle_step_temps(
+        self,
+        cycle_init_utc: datetime,
+        step_hours_list: Sequence[int],
+        stations: Sequence[Station],
+    ) -> dict[str, dict[str, Any]]:
+        """Download ``2t`` byte-ranges for ``step_hours_list`` from ECMWF Open Data and decode per station."""
+        cyc = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+        target_stations = [s for s in stations if s.country.strip().upper() != "US"]
+        if not target_stations or not step_hours_list:
+            return {}
+        owns = self._external_client is None
+        client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        sem = asyncio.Semaphore(self._max_concurrency)
+
+        async def _fetch_step(step_h: int) -> tuple[int, dict[str, float]]:
+            async with sem:
+                idx_url = build_ecmwf_aifs_url(cyc, step_h, idx=True)
+                grib_url = build_ecmwf_aifs_url(cyc, step_h, idx=False)
+                try:
+                    r_idx = await client.get(idx_url)
+                    if r_idx.status_code != 200 or not r_idx.text:
+                        return step_h, {}
+                    entries = parse_ecmwf_aifs_index(r_idx.text, target_param="2t", target_levtype="sfc")
+                    if not entries:
+                        return step_h, {}
+                    r_grib = await client.get(grib_url, headers={"Range": entries[0].range_header})
+                    if r_grib.status_code not in (200, 206) or not r_grib.content:
+                        return step_h, {}
+                    temps = await asyncio.to_thread(
+                        decode_grib2_2m_temp_for_stations, r_grib.content, target_stations
+                    )
+                    return step_h, temps
+                except Exception:
+                    return step_h, {}
+
+        try:
+            results = await asyncio.gather(*(_fetch_step(int(sh)) for sh in sorted(set(step_hours_list))))
+        finally:
+            if owns:
+                await client.aclose()
+
+        fetched_u = ensure_utc(self._clock.now())
+        latency_min = round(max(0.0, (fetched_u - cyc).total_seconds() / 60.0), 1)
+        by_station_ts: dict[str, list[str]] = {s.icao.strip().upper(): [] for s in target_stations}
+        by_station_c: dict[str, list[float]] = {s.icao.strip().upper(): [] for s in target_stations}
+        for sh, temps_map in sorted(results, key=lambda kv: kv[0]):
+            if not temps_map:
+                continue
+            valid_iso = (cyc + timedelta(hours=sh)).isoformat()
+            for icao, val_c in temps_map.items():
+                by_station_ts[icao].append(valid_iso)
+                by_station_c[icao].append(val_c)
+
+        out: dict[str, dict[str, Any]] = {}
+        for icao, vals in by_station_c.items():
+            if len(vals) >= 2:
+                out[icao] = {
+                    "model": "ecmwf_aifs",
+                    "cycle_init_utc": cyc.isoformat(),
+                    "fetched_at_utc": fetched_u.isoformat(),
+                    "source_latency_min": latency_min,
+                    "hourly_timestamps_utc": by_station_ts[icao],
+                    "hourly_c": vals,
+                }
+        return out
+
+
+class DwdIconD2ProbeClient:
+    """Sanctioned DWD Open Data HTTP HEAD cycle-availability probe for ICON-D2 2m temperature."""
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        clock: Clock | None = None,
+        timeout_seconds: float = 8.0,
+    ) -> None:
+        self._external_client = client
+        self._clock: Clock = clock or SystemClock()
+        self._timeout_seconds = timeout_seconds
+
+    async def probe_latest_cycle(
+        self,
+        *,
+        step_hours: int = 1,
+        max_lookback_hours: int = 9,
+    ) -> dict[str, Any] | None:
+        """Probe latest 3-hourly ICON-D2 cycle on opendata.dwd.de via lightweight HEAD request."""
+        now_u = ensure_utc(self._clock.now())
+        base_hr = ((now_u - timedelta(hours=1)).hour // 3) * 3
+        base_cycle = (now_u - timedelta(hours=1)).replace(hour=base_hr, minute=0, second=0, microsecond=0)
+        owns = self._external_client is None
+        client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        try:
+            for back_h in range(0, max_lookback_hours + 1, 3):
+                cyc = base_cycle - timedelta(hours=back_h)
+                url = build_dwd_icon_d2_url(cyc, step_hours)
+                try:
+                    resp = await client.head(url)
+                except httpx.HTTPError:
+                    continue
+                if resp.status_code != 200:
+                    continue
+                latency_min = round((now_u - cyc).total_seconds() / 60.0, 1)
+                raw_len = resp.headers.get("content-length")
+                return {
+                    "model": "dwd_icon_d2",
+                    "cycle_init_utc": cyc.isoformat(),
+                    "fetched_at_utc": now_u.isoformat(),
+                    "source_latency_min": latency_min,
+                    "probe_url": url,
+                    "content_length": int(raw_len) if raw_len and raw_len.isdigit() else None,
+                }
+            return None
+        finally:
+            if owns:
+                await client.aclose()
+
+
 # --------------------------------------------------------------------------------------
 # 4. Shadow orchestrator (cached per-station + fleet-shared S3 cycle probes)
 # --------------------------------------------------------------------------------------
@@ -803,12 +1206,16 @@ class DirectNwpShadowFeed:
         self._national_local = OpenMeteoNationalLocalClient(client=client, clock=self._clock)
         self._s3_probe = NoaaS3IdxProbeClient(client=client, clock=self._clock)
         self._s3_grib = NoaaS3Grib2PointClient(client=client, clock=self._clock)
+        self._ecmwf_aifs = EcmwfAifsOpenDataClient(client=client, clock=self._clock)
+        self._dwd_icon_d2 = DwdIconD2ProbeClient(client=client, clock=self._clock)
         self._station_ttl = timedelta(minutes=max(5, station_cache_minutes))
         self._s3_ttl = timedelta(minutes=max(5, s3_probe_cache_minutes))
         self._station_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
         self._wfo_minmax_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
         self._national_local_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
         self._s3_cache: tuple[datetime, dict[str, Any]] | None = None
+        self._intl_direct_cache: tuple[datetime, dict[str, Any]] | None = None
+        self._ecmwf_aifs_series_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
         self._grib_hourly_cache: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
 
     async def get_shadow_payload(
@@ -817,34 +1224,81 @@ class DirectNwpShadowFeed:
         *,
         active_events: Sequence[WeatherEvent] = (),
     ) -> dict[str, Any]:
-        """Return cycle-aware shadow ``direct_nwp`` metadata dict (US: NWS/HRRR/NBM; non-US: national high-res)."""
+        """Return cycle-aware shadow ``direct_nwp`` metadata dict (US: NWS/HRRR/NBM; non-US: national + ECMWF AIFS/DWD)."""
         if not self.enabled:
             return {}
         now_u = ensure_utc(self._clock.now())
         icao = station.icao.strip().upper()
         if station.country.strip().upper() != "US":
-            if icao not in NATIONAL_LOCAL_MODEL_BY_STATION:
-                return {}
-            cached_nat = self._national_local_cache.get(icao)
-            nat_due = cached_nat is None or should_refresh_station_ensemble(
-                station=station,
-                last_fetched_utc=cached_nat[0],
-                now_utc=now_u,
-                active_events=active_events,
-                intl_min_floor_minutes=30.0,
-                intl_fallback_ttl_minutes=60.0,
-            )
-            if not nat_due and cached_nat is not None:
-                nat_data = cached_nat[1]
-            else:
-                try:
-                    nat_data = await self._national_local.fetch_hourly(station) or {}
-                except Exception as exc:
-                    logger.debug("DirectNwpShadowFeed national local failed for %s: %s", icao, exc)
-                    nat_data = cached_nat[1] if cached_nat is not None else {}
+            intl_payload: dict[str, Any] = {}
+            if icao in NATIONAL_LOCAL_MODEL_BY_STATION:
+                cached_nat = self._national_local_cache.get(icao)
+                nat_due = cached_nat is None or should_refresh_station_ensemble(
+                    station=station,
+                    last_fetched_utc=cached_nat[0],
+                    now_utc=now_u,
+                    active_events=active_events,
+                    intl_min_floor_minutes=30.0,
+                    intl_fallback_ttl_minutes=60.0,
+                )
+                if not nat_due and cached_nat is not None:
+                    nat_data = cached_nat[1]
+                else:
+                    try:
+                        nat_data = await self._national_local.fetch_hourly(station) or {}
+                    except Exception as exc:
+                        logger.debug("DirectNwpShadowFeed national local failed for %s: %s", icao, exc)
+                        nat_data = cached_nat[1] if cached_nat is not None else {}
+                    if nat_data:
+                        self._national_local_cache[icao] = (now_u, nat_data)
                 if nat_data:
-                    self._national_local_cache[icao] = (now_u, nat_data)
-            return {"national_local_hourly": nat_data} if nat_data else {}
+                    intl_payload["national_local_hourly"] = nat_data
+
+            # Fleet-shared public direct feeds for EU/ASIA (ECMWF Open Data AIFS + DWD ICON-D2)
+            if self._intl_direct_cache is not None and (now_u - self._intl_direct_cache[0]) < self._s3_ttl:
+                intl_probes = self._intl_direct_cache[1]
+            else:
+                intl_probes = {}
+                try:
+                    aifs_res = await self._ecmwf_aifs.probe_latest_cycle()
+                    if aifs_res is not None:
+                        intl_probes["ecmwf_aifs_direct_cycle"] = aifs_res
+                except Exception as exc:
+                    logger.debug("DirectNwpShadowFeed ECMWF AIFS probe failed: %s", exc)
+                try:
+                    dwd_res = await self._dwd_icon_d2.probe_latest_cycle()
+                    if dwd_res is not None:
+                        intl_probes["dwd_icon_d2_cycle"] = dwd_res
+                except Exception as exc:
+                    logger.debug("DirectNwpShadowFeed DWD ICON-D2 probe failed: %s", exc)
+                if intl_probes:
+                    self._intl_direct_cache = (now_u, intl_probes)
+
+            if "ecmwf_aifs_direct_cycle" in intl_probes:
+                aifs_cyc = intl_probes["ecmwf_aifs_direct_cycle"]
+                intl_payload["ecmwf_aifs_direct_cycle"] = aifs_cyc
+                cyc_iso = aifs_cyc.get("cycle_init_utc") if isinstance(aifs_cyc, dict) else None
+                if self.enable_grib2_decode and isinstance(cyc_iso, str):
+                    if self._ecmwf_aifs_series_cache is not None and self._ecmwf_aifs_series_cache[0] == cyc_iso:
+                        aifs_map = self._ecmwf_aifs_series_cache[1]
+                    else:
+                        intl_fleet = [s for s in STATION_CATALOG.values() if s.country.strip().upper() != "US"]
+                        try:
+                            aifs_map = await self._ecmwf_aifs.fetch_cycle_step_temps(
+                                _parse_iso_utc(cyc_iso),
+                                (0, 6, 12, 18, 24, 30, 36),
+                                intl_fleet,
+                            )
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed ECMWF AIFS GRIB2 decode failed: %s", exc)
+                            aifs_map = self._ecmwf_aifs_series_cache[1] if self._ecmwf_aifs_series_cache else {}
+                        if aifs_map:
+                            self._ecmwf_aifs_series_cache = (cyc_iso, aifs_map)
+                    if icao in aifs_map:
+                        intl_payload["ecmwf_aifs_direct_hourly"] = aifs_map[icao]
+            if icao in ICON_D2_DOMAIN_STATIONS and "dwd_icon_d2_cycle" in intl_probes:
+                intl_payload["dwd_icon_d2_cycle"] = intl_probes["dwd_icon_d2_cycle"]
+            return intl_payload
 
         payload: dict[str, Any] = {}
         cached_st = self._station_cache.get(icao)
@@ -900,7 +1354,11 @@ class DirectNwpShadowFeed:
             payload.update(s3_data)
             if self.enable_grib2_decode:
                 us_fleet = [s for s in STATION_CATALOG.values() if s.country.strip().upper() == "US"]
-                for m_name, fh_range in (("hrrr", range(1, 19)), ("nbm", range(1, 25))):
+                for m_name, fh_range, payload_key in (
+                    ("hrrr", range(1, 31), "hrrr_direct_hourly"),
+                    ("hrrr_subh", range(1, 7), "hrrr_subh_direct_15m"),
+                    ("nbm", range(1, 25), "nbm_direct_hourly"),
+                ):
                     cyc_info = s3_data.get(f"{m_name}_s3_cycle")
                     cyc_iso = cyc_info.get("cycle_init_utc") if isinstance(cyc_info, dict) else None
                     if not isinstance(cyc_iso, str):
@@ -923,5 +1381,5 @@ class DirectNwpShadowFeed:
                             self._grib_hourly_cache[m_name] = (cyc_iso, station_map)
                     st_series = station_map.get(icao)
                     if st_series:
-                        payload[f"{m_name}_direct_hourly"] = st_series
+                        payload[payload_key] = st_series
         return payload

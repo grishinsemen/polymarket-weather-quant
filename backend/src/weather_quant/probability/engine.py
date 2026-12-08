@@ -41,6 +41,7 @@ from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_NWP_WEIGHTS,
     DEFAULT_SHADOW_MODEL_WEIGHTS,
     MOS_SHADOW_MODELS,
+    apply_bucket_temperature_scale,
     compute_debiased_family_details,
     compute_debiased_family_var,
     compute_debiased_per_model_details,
@@ -56,6 +57,7 @@ from weather_quant.probability.student_t_emos import (
     extract_phys_ai_family_means,
     extract_shadow_model_extremes_c,
     has_weighted_nwp_means,
+    map_shash_cdf_to_probabilities,
     map_student_t_cdf_to_probabilities,
     region_of_station,
     region_polarity_key,
@@ -473,6 +475,9 @@ class EnsembleProbabilityEngine:
         skip_legacy_lamp_shift: bool | None = None,
         use_log_opinion_nowcast_blend: bool = False,
         d1_boundary_corr: float = 0.0,
+        bucket_temperature_scale: float = 1.0,
+        use_shash_cdf: bool = False,
+        shash_params_by_polarity: Mapping[str, Sequence[float]] | None = None,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -523,6 +528,22 @@ class EnsembleProbabilityEngine:
         )
         self.use_log_opinion_nowcast_blend = bool(use_log_opinion_nowcast_blend)
         self.d1_boundary_corr = max(0.0, min(0.95, float(d1_boundary_corr)))
+        self.bucket_temperature_scale = (
+            max(0.25, min(3.0, float(bucket_temperature_scale)))
+            if bucket_temperature_scale > 0.0
+            else 1.0
+        )
+        self.use_shash_cdf = bool(use_shash_cdf)
+        self.shash_params_by_polarity: dict[str, tuple[float, float, float]] = {}
+        if shash_params_by_polarity:
+            for pk, vals in shash_params_by_polarity.items():
+                if len(vals) >= 2:
+                    s_mult = float(vals[2]) if len(vals) >= 3 else 1.0
+                    self.shash_params_by_polarity[str(pk).strip().upper()] = (
+                        float(vals[0]),
+                        max(0.25, float(vals[1])),
+                        max(0.4, min(2.0, s_mult)),
+                    )
         self.regional_nwp_weights: dict[str, tuple[float, float, float]] = (
             {
                 str(k): (float(v[0]), float(v[1]), float(v[2]))
@@ -644,6 +665,9 @@ class EnsembleProbabilityEngine:
             ),
             use_log_opinion_nowcast_blend=bool(cfg.get("use_log_opinion_nowcast_blend", False)),
             d1_boundary_corr=float(cfg.get("d1_boundary_corr", 0.0)),
+            bucket_temperature_scale=float(cfg.get("bucket_temperature_scale", 1.0)),
+            use_shash_cdf=bool(cfg.get("use_shash_cdf", False)),
+            shash_params_by_polarity=cfg.get("shash_params_by_polarity"),
         )
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
@@ -1630,13 +1654,27 @@ class EnsembleProbabilityEngine:
                 bucket_effective_bounds_c(b, remark_tenths_enabled=event.remark_tenths_enabled)
                 for b in event.buckets
             ]
-            bias_probs = map_student_t_cdf_to_probabilities(
-                mu_c=mu_c,
-                sigma_c=sigma_c,
-                nu=self.student_t_df,
-                bounds_c=bounds_c,
-                impossible_mask=no_impossible,
-            )
+            if self.use_shash_cdf:
+                pol_key = event.polarity.value.upper()
+                sh_skew, sh_tail, sh_scale_mult = self.shash_params_by_polarity.get(
+                    pol_key, (0.0, 0.85, 1.0)
+                )
+                bias_probs = map_shash_cdf_to_probabilities(
+                    mu_c=mu_c,
+                    sigma_c=sigma_c * sh_scale_mult,
+                    skew=sh_skew,
+                    tail=sh_tail,
+                    bounds_c=bounds_c,
+                    impossible_mask=no_impossible,
+                )
+            else:
+                bias_probs = map_student_t_cdf_to_probabilities(
+                    mu_c=mu_c,
+                    sigma_c=sigma_c,
+                    nu=self.student_t_df,
+                    bounds_c=bounds_c,
+                    impossible_mask=no_impossible,
+                )
             traj_scale = max(0.5, min(3.0, sigma_c / max(raw_std_c, 0.35)))
             bias_trajectories = self.calibrate_day_trajectories(
                 day_trajectories,
@@ -1967,6 +2005,13 @@ class EnsembleProbabilityEngine:
                 strict_temporal=strict_temporal,
                 ensemble=ensemble,
                 layer2=layer2,
+            )
+
+        if abs(self.bucket_temperature_scale - 1.0) > 1e-6:
+            intraday_probs = apply_bucket_temperature_scale(
+                intraday_probs,
+                impossible_mask,
+                self.bucket_temperature_scale,
             )
 
         bucket_records = [

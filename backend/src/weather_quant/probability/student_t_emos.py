@@ -1508,6 +1508,86 @@ def map_student_t_cdf_to_probabilities(
     return out
 
 
+def apply_bucket_temperature_scale(
+    probs: Sequence[float],
+    impossible_mask: Sequence[bool],
+    temperature: float,
+) -> list[float]:
+    """Apply logit-space temperature scaling (p_i^(1/T) normalized) over non-impossible buckets."""
+    n_buckets = len(probs)
+    if n_buckets == 0 or temperature <= 0.0 or abs(temperature - 1.0) < 1e-6:
+        return list(probs)
+    possible_indices = [i for i in range(n_buckets) if i < len(impossible_mask) and not impossible_mask[i]]
+    if not possible_indices:
+        return [0.0] * n_buckets
+    inv_t = 1.0 / float(temperature)
+    logits = [math.log(max(float(probs[i]), 1e-12)) * inv_t for i in possible_indices]
+    max_logit = max(logits)
+    exps = [math.exp(z - max_logit) for z in logits]
+    total = sum(exps)
+    if total <= _EPS:
+        u = 1.0 / len(possible_indices)
+        return [u if (i < len(impossible_mask) and not impossible_mask[i]) else 0.0 for i in range(n_buckets)]
+    out = [0.0] * n_buckets
+    for pos, b_idx in enumerate(possible_indices):
+        out[b_idx] = exps[pos] / total
+    drift = 1.0 - sum(out)
+    if drift != 0.0:
+        anchor_idx = max(possible_indices, key=lambda i: out[i])
+        out[anchor_idx] = max(0.0, out[anchor_idx] + drift)
+    return out
+
+
+def map_shash_cdf_to_probabilities(
+    *,
+    mu_c: float,
+    sigma_c: float,
+    skew: float,
+    tail: float,
+    bounds_c: Sequence[tuple[float, float, bool]],
+    impossible_mask: Sequence[bool],
+    cdf_floor: float = _CDF_FLOOR,
+) -> list[float]:
+    """Integrate Jones-Pewsey (2009) Sinh-Arcsinh Normal (SHASH) CDF over exact C bucket bounds."""
+    n_buckets = len(bounds_c)
+    if n_buckets == 0:
+        return []
+    possible_indices = [i for i in range(n_buckets) if not impossible_mask[i]]
+    if not possible_indices:
+        return [0.0] * n_buckets
+
+    eff_scale = max(0.20, float(sigma_c))
+    eff_tail = max(0.25, float(tail))
+    eff_skew = float(skew)
+
+    lo_arr = np.asarray([bounds_c[i][0] for i in possible_indices], dtype=np.float64)
+    hi_arr = np.asarray([bounds_c[i][1] for i in possible_indices], dtype=np.float64)
+    c_lo = np.where(
+        np.isfinite(lo_arr),
+        special.ndtr(np.sinh(eff_tail * np.arcsinh((lo_arr - mu_c) / eff_scale) - eff_skew)),
+        0.0,
+    )
+    c_hi = np.where(
+        np.isfinite(hi_arr),
+        special.ndtr(np.sinh(eff_tail * np.arcsinh((hi_arr - mu_c) / eff_scale) - eff_skew)),
+        1.0,
+    )
+    raw = np.maximum(cdf_floor, c_hi - c_lo)
+    total = float(np.sum(raw))
+    if total <= _EPS:
+        u = 1.0 / len(possible_indices)
+        return [u if not impossible_mask[i] else 0.0 for i in range(n_buckets)]
+
+    out = [0.0] * n_buckets
+    for pos, b_idx in enumerate(possible_indices):
+        out[b_idx] = float(raw[pos]) / total
+    drift = 1.0 - sum(out)
+    if drift != 0.0:
+        anchor_idx = max(possible_indices, key=lambda i: out[i])
+        out[anchor_idx] = max(0.0, out[anchor_idx] + drift)
+    return out
+
+
 @lru_cache(maxsize=8)
 def load_warmstart_bias_cache(path_str: str) -> dict[str, list[dict[str, Any]]]:
     """Load cached pre-OOS DailyBiasObservation dicts keyed by '{ICAO}_{POLARITY}'."""

@@ -231,6 +231,47 @@ R_STALE_EXIT_CANCEL = "STALE_EXIT_CANCEL_EDGE_RECOVERED"
 R_MODAL_NO_GUARD = "MODAL_BUCKET_NO_GUARD"
 R_HIGH_MAE_STATION_GUARD = "HIGH_MAE_STATION_HIGHEST_GUARD"
 R_INTRADAY_NO_GUARD = "INTRADAY_BUY_NO_ADVERSE_SELECTION_GUARD"
+R_CLUSTER_CAP = "SYNOPTIC_CLUSTER_CAP"
+
+SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
+    "KLGA": "US_EAST",
+    "KATL": "US_EAST",
+    "KORD": "US_EAST",
+    "KMIA": "US_EAST",
+    "CYYZ": "US_EAST",
+    "KDFW": "US_CENTRAL",
+    "KDAL": "US_CENTRAL",
+    "KDEN": "US_CENTRAL",
+    "KAUS": "US_CENTRAL",
+    "KHOU": "US_CENTRAL",
+    "KLAX": "US_WEST",
+    "KSFO": "US_WEST",
+    "KSEA": "US_WEST",
+    "EGLC": "EU_WEST",
+    "EGLL": "EU_WEST",
+    "LFPB": "EU_WEST",
+    "LFPG": "EU_WEST",
+    "EHAM": "EU_WEST",
+    "EDDM": "EU_WEST",
+    "LEMD": "EU_WEST",
+    "LSZH": "EU_WEST",
+    "LIMC": "EU_WEST",
+    "LIRF": "EU_WEST",
+    "LOWW": "EU_WEST",
+    "UUEE": "EU_EAST",
+    "UUWW": "EU_EAST",
+    "EPWA": "EU_EAST",
+    "EFHK": "EU_EAST",
+    "LTFM": "EU_EAST",
+    "LTAC": "EU_EAST",
+    "RKSI": "ASIA_NE",
+    "RKPK": "ASIA_NE",
+    "RJTT": "ASIA_NE",
+    "ZSPD": "ASIA_NE",
+    "ZGGG": "ASIA_NE",
+    "WSSS": "ASIA_SE",
+    "RCTP": "ASIA_SE",
+}
 
 
 # --------------------------------------------------------------------------------------------
@@ -351,6 +392,14 @@ class StrategyParams(BaseModel):
     shoulder_yes_min_edge: float = 0.07
     shoulder_yes_min_hours_to_peak: float = 3.0
     shoulder_yes_max_hours_to_peak: float = 10.0
+    # Track B: Premarket strategy & portfolio risk upgrades (all default False/None)
+    enable_synoptic_cluster_cap: bool = False
+    max_station_exposure_usd: float | None = None
+    max_cluster_exposure_usd: float | None = None
+    enable_bankroll_compounding: bool = False
+    compounding_floor_usd: float = 50.0
+    compounding_cap_usd: float = 500.0
+    premarket_flb_max_buy_no_price: float | None = None
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -946,6 +995,74 @@ def v6_4_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
             "post_peak_min_raw_prob": 0.78,
             "post_peak_min_price": 0.50,
             "post_peak_max_price": 0.88,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_7_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.7 ``kelly-multi-strict-v6.3.7``: V6.3.6 + Logit-AS edge, Premarket FLB NO (0.78), Synoptic Cluster Cap & Compounding."""
+    v6_3_6_cfg = dict(v6_3_6_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.7",
+        description=(
+            "V6.3.7 Premarket-FLB + Synoptic Risk: V6.3.6 (forbid_intraday_buy_no=True preserved) + "
+            "logit-AS edge scaling, premarket FLB BUY NO <=0.78, station/synoptic cluster exposure caps ($8/$18), "
+            "and realized-PnL bankroll compounding"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_6_cfg,
+            "use_logit_as_edge": True,
+            "premarket_flb_max_buy_no_price": 0.78,
+            "enable_synoptic_cluster_cap": True,
+            "max_station_exposure_usd": 8.0,
+            "max_cluster_exposure_usd": 18.0,
+            "enable_bankroll_compounding": True,
+            "compounding_floor_usd": 50.0,
+            "compounding_cap_usd": 500.0,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_8_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.8 ``kelly-multi-strict-v6.3.8``: LIVE V6.3.4 + open-inventory-aware Kelly, Synoptic Cluster Cap & Compounding."""
+    v6_3_4_cfg = dict(v6_3_4_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.8",
+        description=(
+            "V6.3.8 V6.3.4+Risk+Compounding: LIVE V6.3.4 + open-inventory-aware Multi-Kelly, "
+            "station/synoptic cluster exposure caps ($8/$18), and realized-PnL bankroll compounding"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_4_cfg,
+            "fix_multi_kelly_event_cap": True,
+            "enable_synoptic_cluster_cap": True,
+            "max_station_exposure_usd": 8.0,
+            "max_cluster_exposure_usd": 18.0,
+            "enable_bankroll_compounding": True,
+            "compounding_floor_usd": 50.0,
+            "compounding_cap_usd": 500.0,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -1839,6 +1956,36 @@ class StrategyStore:
             key = (pos.event_id, pos.bucket_id)
             per_bucket[key] = per_bucket.get(key, 0.0) + pos.cost_basis_usd
         return per_bucket, sum(per_bucket.values())
+
+    async def commitments_by_station(
+        self,
+        *,
+        model_version: str | None = None,
+        strategy_version: str | None = None,
+    ) -> dict[str, float]:
+        """Return USD committed across open/partial resting BUY orders + OPEN positions, grouped by station ICAO."""
+        filled = await self.filled_shares_by_order()
+        by_station: dict[str, float] = {}
+        for o in await self.list_resting_orders():
+            if o.side != "BUY":
+                continue
+            if model_version is not None and o.model_version != model_version:
+                continue
+            if strategy_version is not None and o.strategy_version != strategy_version:
+                continue
+            remaining = max(0.0, o.size_shares - filled.get(o.order_id, 0.0))
+            if remaining <= _EPS:
+                continue
+            st_key = o.station_icao.strip().upper()
+            by_station[st_key] = by_station.get(st_key, 0.0) + remaining * o.limit_price
+        for pos in await self.list_positions(status="OPEN"):
+            if model_version is not None and pos.model_version != model_version:
+                continue
+            if strategy_version is not None and pos.strategy_version != strategy_version:
+                continue
+            st_key = pos.station_icao.strip().upper()
+            by_station[st_key] = by_station.get(st_key, 0.0) + pos.cost_basis_usd
+        return by_station
 
     async def realized_pnl(
         self,
@@ -3021,15 +3168,23 @@ class StrategyEngine:
                     no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
                     fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
                     intraday_no_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
-                    effective_max_no_price = (
-                        self.params.lowest_premarket_max_buy_no_price
-                        if (
-                            not intraday
-                            and event.polarity == Polarity.LOWEST
-                            and self.params.lowest_premarket_max_buy_no_price is not None
+                    if (
+                        not intraday
+                        and event.polarity == Polarity.LOWEST
+                        and self.params.lowest_premarket_max_buy_no_price is not None
+                    ):
+                        effective_max_no_price = (
+                            max(
+                                self.params.lowest_premarket_max_buy_no_price,
+                                self.params.premarket_flb_max_buy_no_price,
+                            )
+                            if self.params.premarket_flb_max_buy_no_price is not None
+                            else self.params.lowest_premarket_max_buy_no_price
                         )
-                        else self.params.max_buy_no_price
-                    )
+                    elif not intraday and self.params.premarket_flb_max_buy_no_price is not None:
+                        effective_max_no_price = self.params.premarket_flb_max_buy_no_price
+                    else:
+                        effective_max_no_price = self.params.max_buy_no_price
                     base_req_maker_no_edge = self._required_no_edge(
                         bucket.bucket_id, modal_bucket_ids, is_taker=False
                     )
@@ -3205,6 +3360,24 @@ class StrategyEngine:
                     skip_detail,
                 )
 
+        if self.params.enable_bankroll_compounding:
+            realized_total = await self.store.realized_pnl(
+                model_version=mv,
+                strategy_version=self.manifest.strategy_version,
+            )
+            eff_bankroll = max(
+                _EPS,
+                min(
+                    self.params.compounding_cap_usd,
+                    max(
+                        self.params.compounding_floor_usd,
+                        self.manifest.reference_bankroll + realized_total,
+                    ),
+                ),
+            )
+        else:
+            eff_bankroll = max(self.manifest.reference_bankroll, _EPS)
+
         multi_kelly_usd: dict[tuple[str, str], float] = {}
         if self.params.enable_multi_kelly and candidates:
             b_idx_map = {b.bucket_id: i for i, b in enumerate(event.buckets)}
@@ -3228,7 +3401,7 @@ class StrategyEngine:
                         yes_px[pos_i] = eff_kelly_px
                     else:
                         no_px[pos_i] = eff_kelly_px
-            bankroll = max(self.manifest.reference_bankroll, _EPS)
+            bankroll = eff_bankroll
             kelly_cap_usd = (
                 min(self.manifest.max_city_exposure_usd, self.params.max_event_exposure_usd)
                 if (self.params.fix_multi_kelly_event_cap and self.params.max_event_exposure_usd is not None)
@@ -3264,8 +3437,8 @@ class StrategyEngine:
                 open_total_cost=open_cost_frac,
             )
             for idx, b in enumerate(event.buckets):
-                multi_kelly_usd[(b.bucket_id, "YES")] = yes_fracs[idx] * self.manifest.reference_bankroll
-                multi_kelly_usd[(b.bucket_id, "NO")] = no_fracs[idx] * self.manifest.reference_bankroll
+                multi_kelly_usd[(b.bucket_id, "YES")] = yes_fracs[idx] * bankroll
+                multi_kelly_usd[(b.bucket_id, "NO")] = no_fracs[idx] * bankroll
 
         candidates.sort(key=self._candidate_score, reverse=True)
         for cand in candidates:
@@ -3289,6 +3462,7 @@ class StrategyEngine:
                 result,
                 kelly_usd_override=override_usd,
                 kelly_multiplier=size_mult,
+                effective_bankroll=eff_bankroll,
             )
         return result
 
@@ -3302,6 +3476,7 @@ class StrategyEngine:
         *,
         kelly_usd_override: float | None = None,
         kelly_multiplier: float = 1.0,
+        effective_bankroll: float | None = None,
     ) -> None:
         m = self.manifest
         resting = [
@@ -3342,32 +3517,72 @@ class StrategyEngine:
         )
         bucket_committed = per_bucket.get((event.event_id, cand.bucket_id), 0.0)
         city_committed = sum(v for (eid, _), v in per_bucket.items() if eid == event.event_id)
-        cash = (
-            m.reference_bankroll
-            + await self.store.realized_pnl(
-                model_version=cand.model_version,
-                strategy_version=m.strategy_version,
-            )
-            - total
+        realized = await self.store.realized_pnl(
+            model_version=cand.model_version,
+            strategy_version=m.strategy_version,
         )
-        reserve = m.intraday_cash_reserve_ratio * m.reference_bankroll
+        eff_bankroll = (
+            effective_bankroll
+            if effective_bankroll is not None
+            else (
+                max(
+                    _EPS,
+                    min(
+                        self.params.compounding_cap_usd,
+                        max(
+                            self.params.compounding_floor_usd,
+                            m.reference_bankroll + realized,
+                        ),
+                    ),
+                )
+                if self.params.enable_bankroll_compounding
+                else m.reference_bankroll
+            )
+        )
+        cash = m.reference_bankroll + realized - total
+        reserve = m.intraday_cash_reserve_ratio * (
+            eff_bankroll if self.params.enable_bankroll_compounding else m.reference_bankroll
+        )
 
         f_star = max(0.0, (cand.fair - cand.limit) / (1.0 - cand.limit))
         kelly_target_usd = (
             kelly_usd_override
             if kelly_usd_override is not None
-            else (m.kelly_fraction * f_star * m.reference_bankroll * max(0.0, min(1.0, kelly_multiplier)))
+            else (m.kelly_fraction * f_star * eff_bankroll * max(0.0, min(1.0, kelly_multiplier)))
         )
         eff_event_cap_usd = (
             min(m.max_city_exposure_usd, self.params.max_event_exposure_usd)
             if self.params.max_event_exposure_usd is not None
             else m.max_city_exposure_usd
         )
+        city_cap_rem = eff_event_cap_usd - city_committed
         caps = {
             R_KELLY_SMALL: kelly_target_usd,
             R_BUCKET_CAP: m.max_bucket_usd - bucket_committed,
-            R_CITY_CAP: eff_event_cap_usd - city_committed,
+            R_CITY_CAP: city_cap_rem,
         }
+        if self.params.enable_synoptic_cluster_cap:
+            station_comm = await self.store.commitments_by_station(
+                model_version=cand.model_version,
+                strategy_version=m.strategy_version,
+            )
+            icao_u = event.station.icao.strip().upper()
+            if self.params.max_station_exposure_usd is not None:
+                caps[R_CITY_CAP] = min(
+                    caps[R_CITY_CAP],
+                    self.params.max_station_exposure_usd - station_comm.get(icao_u, 0.0),
+                )
+            if self.params.max_cluster_exposure_usd is not None:
+                cluster = SYNOPTIC_CLUSTER_BY_STATION.get(icao_u)
+                if cluster is not None:
+                    cluster_comm = sum(
+                        v
+                        for st_code, v in station_comm.items()
+                        if SYNOPTIC_CLUSTER_BY_STATION.get(st_code) == cluster
+                    )
+                else:
+                    cluster_comm = station_comm.get(icao_u, 0.0)
+                caps[R_CLUSTER_CAP] = self.params.max_cluster_exposure_usd - cluster_comm
         if phase == PHASE_PREMARKET:
             caps[R_RESERVE] = cash - reserve
         else:
