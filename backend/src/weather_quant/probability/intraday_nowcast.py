@@ -131,6 +131,71 @@ def _blend_weighted_curves(
     ]
 
 
+def extract_ai_ensemble_hourly_std_curve(
+    ensemble: EnsembleSnapshot,
+    day_timestamps: Sequence[datetime],
+) -> list[float] | None:
+    """Align member-count weighted RMS hourly_std_c from shadow AI ensembles onto day_timestamps."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    shadow = meta.get("shadow_models")
+    if not isinstance(shadow, dict) or not day_timestamps:
+        return None
+    ens_dict = shadow.get("ensembles")
+    ens_ts = shadow.get("ensemble_timestamps_utc")
+    if not isinstance(ens_dict, dict) or not isinstance(ens_ts, list):
+        return None
+
+    origin = _ensure_utc(day_timestamps[0])
+    day_hours = np.asarray(
+        [(_ensure_utc(ts) - origin).total_seconds() / 3600.0 for ts in day_timestamps],
+        dtype=np.float64,
+    )
+    curves: list[np.ndarray] = []
+    weights: list[float] = []
+    for payload in ens_dict.values():
+        if not isinstance(payload, dict):
+            continue
+        raw_stds = payload.get("hourly_std_c")
+        if not isinstance(raw_stds, list) or len(raw_stds) != len(ens_ts):
+            continue
+        pts_t: list[float] = []
+        pts_v: list[float] = []
+        for raw_t, raw_v in zip(ens_ts, raw_stds):
+            if raw_v is None:
+                continue
+            dt = _parse_optional_utc(raw_t)
+            if dt is None:
+                continue
+            try:
+                fval = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval) and fval > 0.0:
+                pts_t.append((dt - origin).total_seconds() / 3600.0)
+                pts_v.append(max(0.15, fval))
+        if len(pts_t) < 6:
+            continue
+        order = np.argsort(pts_t)
+        aligned = np.interp(
+            day_hours,
+            np.asarray(pts_t, dtype=np.float64)[order],
+            np.asarray(pts_v, dtype=np.float64)[order],
+        )
+        try:
+            m_cnt = max(1.0, float(payload.get("member_count") or 30.0))
+        except (TypeError, ValueError):
+            m_cnt = 30.0
+        curves.append(aligned)
+        weights.append(m_cnt)
+
+    if not curves:
+        return None
+    w_arr = np.asarray(weights, dtype=np.float64)[:, None]
+    c_arr = np.stack(curves, axis=0)
+    rms = np.sqrt(np.sum(w_arr * (c_arr ** 2), axis=0) / max(float(np.sum(w_arr)), _EPS))
+    return [float(x) for x in rms]
+
+
 def build_intraday_prior_curve(
     *,
     station: Station,
@@ -153,6 +218,9 @@ def build_intraday_prior_curve(
     include_icon_eu_in_highres: bool = False,
     old3_anchor_remove_c: float = 0.0,
     post_blend_shift_c: float = 0.0,
+    blend_ai_hourly_std_weight: float = 0.0,
+    skip_legacy_lamp_shift: bool = False,
+    use_v4_6_aligned_calibration: bool = False,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -216,10 +284,16 @@ def build_intraday_prior_curve(
 
         ens_dict = shadow.get("ensembles")
         ens_ts = shadow.get("ensemble_timestamps_utc")
-        alias = {"ecmwf_aifs025": "ecmwf_aifs025_single", "ncep_aigefs025": "ncep_aigfs025"}
+        alias = (
+            {"ecmwf_aifs025": "ecmwf_aifs025_single"}
+            if use_v4_6_aligned_calibration
+            else {"ecmwf_aifs025": "ecmwf_aifs025_single", "ncep_aigefs025": "ncep_aigfs025"}
+        )
         if isinstance(ens_dict, dict):
             for m_name, payload in ens_dict.items():
                 if not isinstance(payload, dict):
+                    continue
+                if use_v4_6_aligned_calibration and str(m_name) == "ncep_aigefs025":
                     continue
                 target_name = alias.get(str(m_name), str(m_name))
                 if not use_clean_shadow_pools and target_name in curves_by_model:
@@ -249,12 +323,12 @@ def build_intraday_prior_curve(
         if use_clean_shadow_pools:
             hr_pool = (*CONVECTIVE_HIGHRES_MODELS, "icon_eu") if include_icon_eu_in_highres else CONVECTIVE_HIGHRES_MODELS
             hr_curve = _blend_weighted_curves(curves_by_model, hr_pool, w_map, n_hours)
+            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
             if hr_curve is None:
                 syn_pool = tuple(
                     m for m in SYNOPTIC_SHADOW_MODELS if not (include_icon_eu_in_highres and m == "icon_eu")
                 )
                 hr_curve = _blend_weighted_curves(curves_by_model, syn_pool, w_map, n_hours)
-            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
             mos_curve = _blend_weighted_curves(curves_by_model, MOS_SHADOW_MODELS, w_map, n_hours)
         else:
             hr_curve = _blend_weighted_curves(curves_by_model, HIGHRES_SHADOW_MODELS, w_map, n_hours)
@@ -264,6 +338,11 @@ def build_intraday_prior_curve(
         w_old3 = float(family_weights[0]) if family_weights else 0.50
         w_hr = float(family_weights[1]) if family_weights else 0.25
         w_ai = float(family_weights[2]) if family_weights else 0.25
+        if use_v4_6_aligned_calibration:
+            # Cap 6-hourly interpolated AI curve weight in intraday diurnal shape so 1h physical NWP drives dT/dt
+            excess_ai = max(0.0, w_ai - 0.22)
+            w_ai = min(w_ai, 0.22)
+            w_old3 += excess_ai
         w_mos = float(family_weights[3]) if (use_clean_shadow_pools and family_weights and len(family_weights) >= 4) else 0.0
         has_shadow_family = hr_curve is not None or ai_curve is not None or (mos_curve is not None and w_mos > _EPS)
         if has_shadow_family:
@@ -320,9 +399,21 @@ def build_intraday_prior_curve(
                     h_hr = (_ensure_utc(ts) - origin).total_seconds() / 3600.0
                     mean_curve[h] += avg_delta * math.exp(-0.5 * ((h_hr - ext_hour) / 2.0) ** 2)
 
+    # Blend shadow AI ensemble hourly_std_c into std_curve when enabled (v4.5+),
+    # using a conservative floor max(s, blended) so underdispersed morning AI spread never narrows Old3.
+    if blend_ai_hourly_std_weight > 0.0 and shadow_fresh:
+        ai_std_curve = extract_ai_ensemble_hourly_std_curve(ensemble, day_timestamps)
+        if ai_std_curve is not None and len(ai_std_curve) == len(std_curve):
+            w_ai_s = max(0.0, min(1.0, float(blend_ai_hourly_std_weight)))
+            std_curve = [
+                max(s, math.sqrt((1.0 - w_ai_s) * (s * s) + w_ai_s * ((1.05 * a) ** 2)))
+                for s, a in zip(std_curve, ai_std_curve)
+            ]
+
     # Pull US daytime peak/trough curve gently toward fresh LAMP (LAV) nowcast target when available.
+    # Skip when LAMP is already incorporated in Layer 2 post_blend_shift_c to avoid double-shifting.
     lamp_key = "lamp_high_c" if polarity == Polarity.HIGHEST else "lamp_low_c"
-    raw_lamp = meta.get(lamp_key)
+    raw_lamp = None if skip_legacy_lamp_shift else meta.get(lamp_key)
     if raw_lamp is not None:
         try:
             lamp_val = float(raw_lamp)
@@ -464,6 +555,8 @@ def extract_intraday_metar_features(
     polarity: Polarity,
     ensemble: EnsembleSnapshot,
     align_cloud_cover_to_day: bool = False,
+    slope_residual_scale: float = 1.0,
+    base_trend_decay_hours: float = 2.5,
 ) -> IntradayNowcastFeatures:
     """Compute dT/dt slope residual, cloud radiation adjustment, and wind-shift uncertainty factor."""
     obs_points = [(_ensure_utc(obs.observed_at_utc), float(t)) for obs, t in zip(valid_obs, obs_temps_c)]
@@ -494,7 +587,8 @@ def extract_intraday_metar_features(
         raw_res = sum(v * w for v, w in res_terms) / w_tot
         # Shrink slightly when only 1 slope horizon is available
         shrink = 1.0 if len(res_terms) == 2 else 0.70
-        slope_residual = max(-1.5, min(1.5, raw_res * shrink))
+        scale_s = max(0.0, min(1.0, float(slope_residual_scale)))
+        slope_residual = max(-1.5, min(1.5, raw_res * shrink * scale_s))
     else:
         slope_residual = 0.0
 
@@ -575,7 +669,7 @@ def extract_intraday_metar_features(
         shift_intensity = max(shift_intensity, min(1.0, (wind_speed_jump_kt - 6.0) / 10.0))
 
     sigma_inflation = 1.0 + 0.30 * shift_intensity
-    trend_decay_h = 2.5 - 1.25 * shift_intensity
+    trend_decay_h = max(0.5, float(base_trend_decay_hours)) - 0.5 * max(0.5, float(base_trend_decay_hours)) * shift_intensity
 
     return IntradayNowcastFeatures(
         slope_1h_c_per_h=slope_1h,
@@ -667,6 +761,8 @@ def blend_prior_and_nowcast_probs(
     nowcast_probs: Sequence[float],
     impossible_mask: Sequence[bool],
     nowcast_weight: float,
+    use_log_opinion_pool: bool = False,
+    log_pool_floor: float = 1e-6,
 ) -> list[float]:
     """Blend impossible-masked Premarket Student-t prior and Intraday Nowcast probabilities cleanly."""
     n = len(prior_probs)
@@ -692,10 +788,22 @@ def blend_prior_and_nowcast_probs(
         masked_nowcast = list(masked_prior)
 
     w = max(0.0, min(1.0, float(nowcast_weight)))
-    blended = [
-        0.0 if impossible_mask[i] else ((1.0 - w) * masked_prior[i] + w * masked_nowcast[i])
-        for i in range(n)
-    ]
+    if use_log_opinion_pool:
+        floor = max(1e-9, float(log_pool_floor))
+        blended = [
+            0.0
+            if impossible_mask[i]
+            else (
+                (max(floor, masked_prior[i]) ** (1.0 - w))
+                * (max(floor, masked_nowcast[i]) ** w)
+            )
+            for i in range(n)
+        ]
+    else:
+        blended = [
+            0.0 if impossible_mask[i] else ((1.0 - w) * masked_prior[i] + w * masked_nowcast[i])
+            for i in range(n)
+        ]
     tot = sum(blended)
     if tot <= _EPS:
         u = 1.0 / len(possible_indices)

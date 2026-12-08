@@ -16,11 +16,12 @@ DEFAULT_PROB_CACHE_DIR = Path("data") / "cache" / "replay_probs"
 
 def model_config_fingerprint(model_rec: ModelVersionRecord) -> str:
     """Return a stable 12-char SHA-256 fingerprint of *model_rec* version + config."""
+    cfg = {k: v for k, v in (model_rec.config_json or {}).items() if k != "ui_hidden"}
     payload = {
         "model_version": model_rec.model_version,
         "model_type": model_rec.model_type,
         "feature_schema_hash": model_rec.feature_schema_hash,
-        "config_json": model_rec.config_json or {},
+        "config_json": cfg,
     }
     raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]

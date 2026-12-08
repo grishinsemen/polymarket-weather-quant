@@ -275,6 +275,11 @@ class PaperExecutor:
             final_status = "OPEN"
         return order.model_copy(update={"status": final_status, "updated_at_utc": now}), fills
 
+    def observe_passive_book(self, book: OrderBookSnapshot) -> None:
+        """Record latest book snapshot in memory when no resting order can cross at current top-of-book."""
+        self._latest_books[book.token_id] = book
+        self._books_by_bucket[(book.event_id, book.bucket_id)] = book
+
     async def on_book(self, book: OrderBookSnapshot) -> list[FillRecord]:
         """Evaluate resting orders and post-fill CLV horizons against a live Book snapshot."""
         prev_book = self._books_by_bucket.get((book.event_id, book.bucket_id))

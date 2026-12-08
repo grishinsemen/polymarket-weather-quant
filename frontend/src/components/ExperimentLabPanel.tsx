@@ -413,11 +413,18 @@ export function ExperimentLabPanel({
             onChange={(e) => onSelectModelVersion(e.target.value)}
             className="bg-[#0a101b] text-sky-300 border border-[#25324a] rounded px-2 py-1 font-mono-tabular text-xs"
           >
-            {modelVersions.map((m) => (
-              <option key={m.model_version} value={m.model_version}>
-                {m.is_active ? `${m.model_version} (LIVE)` : m.model_version}
-              </option>
-            ))}
+            {modelVersions
+              .filter(
+                (m) =>
+                  !Boolean(m.config_json?.ui_hidden) ||
+                  m.is_active ||
+                  m.model_version === selectedModelVersion
+              )
+              .map((m) => (
+                <option key={m.model_version} value={m.model_version}>
+                  {m.is_active ? `${m.model_version} (LIVE)` : m.model_version}
+                </option>
+              ))}
           </select>
           <select
             aria-label="Replay Strategy Version"
@@ -425,11 +432,18 @@ export function ExperimentLabPanel({
             onChange={(e) => onSelectStrategyVersion(e.target.value)}
             className="bg-[#0a101b] text-amber-300 border border-[#25324a] rounded px-2 py-1 font-mono-tabular text-xs"
           >
-            {strategyVersions.map((s) => (
-              <option key={s.strategy_version} value={s.strategy_version}>
-                {s.is_active ? `${s.strategy_version} (LIVE)` : s.strategy_version}
-              </option>
-            ))}
+            {strategyVersions
+              .filter(
+                (s) =>
+                  !Boolean(s.config_json?.ui_hidden) ||
+                  s.is_active ||
+                  s.strategy_version === selectedStrategyVersion
+              )
+              .map((s) => (
+                <option key={s.strategy_version} value={s.strategy_version}>
+                  {s.is_active ? `${s.strategy_version} (LIVE)` : s.strategy_version}
+                </option>
+              ))}
           </select>
           <select
             aria-label="Replay Window"

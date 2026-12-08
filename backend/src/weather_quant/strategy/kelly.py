@@ -29,6 +29,8 @@ def shrink_probabilities_to_market(
     max_spread: float = 0.06,
     min_mid_sum: float = 0.95,
     max_mid_sum: float = 1.08,
+    use_log_opinion_pool: bool = False,
+    log_pool_floor: float = 1e-6,
 ) -> list[float]:
     """Bayesian shrinkage toward de-vigged two-sided CLOB midpoints.
 
@@ -70,13 +72,25 @@ def shrink_probabilities_to_market(
             return [float(p) for p in model_probs]
 
     valid_set = set(valid_idx)
-    blended: list[float] = []
-    for i in range(n):
-        if i in valid_set:
+    if use_log_opinion_pool:
+        floor = max(1e-9, float(log_pool_floor))
+        log_vals: dict[int, float] = {}
+        for i in valid_idx:
             q_i = (float(market_mids[i]) / valid_mid_sum) * valid_mass  # type: ignore[arg-type]
-            blended.append((1.0 - lam) * float(model_probs[i]) + lam * q_i)
-        else:
-            blended.append(float(model_probs[i]))
+            log_vals[i] = (max(floor, float(model_probs[i])) ** (1.0 - lam)) * (max(floor, q_i) ** lam)
+        log_valid_sum = sum(log_vals.values())
+        blended = [
+            (log_vals[i] * (valid_mass / log_valid_sum)) if (i in valid_set and log_valid_sum > _EPS) else float(model_probs[i])
+            for i in range(n)
+        ]
+    else:
+        blended = []
+        for i in range(n):
+            if i in valid_set:
+                q_i = (float(market_mids[i]) / valid_mid_sum) * valid_mass  # type: ignore[arg-type]
+                blended.append((1.0 - lam) * float(model_probs[i]) + lam * q_i)
+            else:
+                blended.append(float(model_probs[i]))
 
     total = sum(blended)
     if total <= _EPS:
@@ -101,6 +115,9 @@ def solve_multi_outcome_kelly(
     kelly_fraction: float = 0.20,
     max_total_fraction: float = 0.25,
     model_prob_std: float = 0.03,
+    open_yes_payouts: Sequence[float] | None = None,
+    open_no_payouts: Sequence[float] | None = None,
+    open_total_cost: float = 0.0,
 ) -> tuple[list[float], list[float]]:
     """Solve convex Multi-Outcome Kelly for mutually exclusive YES/NO buckets via SLSQP.
 
@@ -139,14 +156,26 @@ def solve_multi_outcome_kelly(
     n_yes = len(yes_active)
     n_no = len(no_active)
     n_vars = n_yes + n_no
+    eff_open_cost = max(0.0, min(0.94, float(open_total_cost)))
+    max_new_spend = max(0.0, 0.95 - eff_open_cost)
+    if max_new_spend <= _EPS:
+        return [0.0] * k, [0.0] * k
+
+    base_wealth = np.full(k, 1.0 - eff_open_cost, dtype=np.float64)
+    if open_yes_payouts is not None and len(open_yes_payouts) == k:
+        base_wealth += np.maximum(0.0, np.asarray(open_yes_payouts, dtype=np.float64))
+    if open_no_payouts is not None and len(open_no_payouts) == k:
+        no_arr = np.maximum(0.0, np.asarray(open_no_payouts, dtype=np.float64))
+        total_no_payout = float(np.sum(no_arr))
+        base_wealth += total_no_payout - no_arr
 
     def neg_expected_log_wealth(x: np.ndarray) -> float:
         w = x[:n_yes]
         v = x[n_yes:]
         total_spent = float(np.sum(x))
-        if total_spent >= 0.999:
+        if eff_open_cost + total_spent >= 0.999:
             return 1e6
-        wealth = np.full(k, 1.0 - total_spent, dtype=np.float64)
+        wealth = base_wealth - total_spent
         for idx_pos, bucket_idx in enumerate(yes_active):
             wealth[bucket_idx] += w[idx_pos] / q_yes[bucket_idx]  # type: ignore[operator]
         for idx_pos, bucket_idx in enumerate(no_active):
@@ -157,9 +186,9 @@ def solve_multi_outcome_kelly(
             return 1e6
         return -float(np.dot(p, np.log(wealth)))
 
-    x0 = np.full(n_vars, min(0.02, 0.5 / max(1, n_vars)), dtype=np.float64)
-    bounds = [(0.0, 0.95) for _ in range(n_vars)]
-    constraints = [{"type": "ineq", "fun": lambda x: 0.95 - float(np.sum(x))}]
+    x0 = np.full(n_vars, min(0.02, 0.5 * max_new_spend / max(1, n_vars)), dtype=np.float64)
+    bounds = [(0.0, max_new_spend) for _ in range(n_vars)]
+    constraints = [{"type": "ineq", "fun": lambda x: max_new_spend - float(np.sum(x))}]
 
     res = minimize(
         neg_expected_log_wealth,
@@ -170,7 +199,7 @@ def solve_multi_outcome_kelly(
         options={"ftol": 1e-8, "maxiter": 100},
     )
 
-    sol = np.clip(res.x, 0.0, 0.95) if res.success else np.zeros(n_vars, dtype=np.float64)
+    sol = np.clip(res.x, 0.0, max_new_spend) if res.success else np.zeros(n_vars, dtype=np.float64)
 
     yes_out = [0.0] * k
     no_out = [0.0] * k

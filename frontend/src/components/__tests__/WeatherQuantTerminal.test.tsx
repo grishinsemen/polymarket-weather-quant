@@ -2152,4 +2152,85 @@ describe("WeatherQuantTerminal", () => {
     fireEvent.click(brainPromote);
     expect(onPromoteRun).not.toHaveBeenCalled();
   });
+
+  it("hides ui_hidden model and strategy versions from dropdowns unless active or selected", () => {
+    const snapWithHidden: TerminalSnapshotResponse = {
+      ...FIXTURE_SNAPSHOT,
+      portfolio: {
+        ...FIXTURE_SNAPSHOT.portfolio,
+        active_model_version: "emos-phys-ai-v4.6.2",
+        active_strategy_version: "kelly-multi-strict-v6.3.4",
+      },
+      model_versions: [
+        {
+          ...FIXTURE_SNAPSHOT.model_versions[0],
+          model_version: "legacy-hidden-model",
+          is_active: false,
+          config_json: { ui_hidden: true },
+        },
+        {
+          ...FIXTURE_SNAPSHOT.model_versions[0],
+          model_version: "emos-phys-ai-v4.6.2",
+          is_active: true,
+          config_json: {},
+        },
+        {
+          ...FIXTURE_SNAPSHOT.model_versions[0],
+          model_version: "emos-phys-ai-v4.6.4",
+          is_active: false,
+          config_json: {},
+        },
+      ],
+      strategy_versions: [
+        {
+          ...FIXTURE_SNAPSHOT.strategy_versions[0],
+          strategy_version: "legacy-hidden-strat",
+          is_active: false,
+          config_json: { ui_hidden: true },
+        },
+        {
+          ...FIXTURE_SNAPSHOT.strategy_versions[0],
+          strategy_version: "kelly-multi-strict-v6.3.4",
+          is_active: true,
+          config_json: {},
+        },
+        {
+          ...FIXTURE_SNAPSHOT.strategy_versions[0],
+          strategy_version: "kelly-multi-strict-v6.3.6",
+          is_active: false,
+          config_json: {},
+        },
+      ],
+    };
+
+    render(
+      <WeatherQuantTerminal
+        snapshot={snapWithHidden}
+        wsStatus="connected"
+        selectedEventId="evt-rksi"
+        activeTab="experiments"
+        selectedModelVersion="emos-phys-ai-v4.6.2"
+        selectedStrategyVersion="kelly-multi-strict-v6.3.4"
+        onSelectEvent={vi.fn()}
+        onSelectTab={vi.fn()}
+        onFilterModelVersion={vi.fn()}
+        onFilterStrategyVersion={vi.fn()}
+        onTogglePause={vi.fn(async () => {})}
+        onSync={vi.fn(async () => {})}
+        onSeedDemo={vi.fn(async () => {})}
+        onRunReplay={vi.fn(async () => {})}
+        onPromoteRun={vi.fn(async () => {})}
+      />,
+    );
+
+    const topModelSelect = screen.getByLabelText("Model Version");
+    expect(within(topModelSelect).queryByText("legacy-hidden-model")).not.toBeInTheDocument();
+    expect(within(topModelSelect).getByText("emos-phys-ai-v4.6.2 (LIVE)")).toBeInTheDocument();
+    expect(within(topModelSelect).getByText("emos-phys-ai-v4.6.4")).toBeInTheDocument();
+
+    const replayStratSelect = screen.getByLabelText("Replay Strategy Version");
+    expect(within(replayStratSelect).queryByText("legacy-hidden-strat")).not.toBeInTheDocument();
+    expect(within(replayStratSelect).getByText("kelly-multi-strict-v6.3.4 (LIVE)")).toBeInTheDocument();
+    expect(within(replayStratSelect).getByText("kelly-multi-strict-v6.3.6")).toBeInTheDocument();
+  });
 });

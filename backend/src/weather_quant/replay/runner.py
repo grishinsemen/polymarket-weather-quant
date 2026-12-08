@@ -72,6 +72,7 @@ from weather_quant.strategy.engine import (
     StrategyParams,
     StrategyStore,
     default_strategy_manifest,
+    derive_no_book,
     settlement_close_utc,
     v2_multi_kelly_strict_manifest,
     v3_multi_kelly_strict_manifest,
@@ -82,6 +83,9 @@ from weather_quant.strategy.engine import (
     v6_1_2_multi_kelly_strict_manifest,
     v6_2_multi_kelly_strict_manifest,
     v6_3_1_multi_kelly_strict_manifest,
+    v6_3_2_multi_kelly_strict_manifest,
+    v6_3_3_multi_kelly_strict_manifest,
+    v6_4_0_multi_kelly_strict_manifest,
     v6_3_multi_kelly_strict_manifest,
     v6_1_multi_kelly_strict_manifest,
     v6_multi_kelly_strict_manifest,
@@ -1207,7 +1211,11 @@ async def _execute_replay_isolated(
         for m in metars_sorted:
             raw_stamps.add(_metar_available_at_utc(m) + timedelta(milliseconds=1))
         tick_step = timedelta(minutes=5) if replay_mode == "fast" else timedelta(seconds=60)
-        ticks = _coalesce_replay_ticks(raw_stamps, min_step=tick_step)
+        ticks = _coalesce_replay_ticks(
+            raw_stamps,
+            max_uncoalesced=0 if replay_mode == "fast" else 250,
+            min_step=tick_step,
+        )
 
     iso_db = Database(":memory:")
     await iso_db.initialize()
@@ -1367,6 +1375,21 @@ async def _execute_replay_isolated(
             if use_streaming_books and book_chunk_iter_fn is not None
             else iter(((0, len(ticks), books_sorted),))
         )
+        event_by_id = {ev.event_id: ev for ev in events_sorted}
+        resting_event_ids: set[str] = set()
+        resting_by_bucket: dict[tuple[str, str], list[MakerOrder]] = {}
+
+        async def _sync_resting_event(ev_id: str) -> None:
+            for k in [k for k in resting_by_bucket if k[0] == ev_id]:
+                del resting_by_bucket[k]
+            cur_orders = await store.list_resting_orders(ev_id)
+            if cur_orders:
+                resting_event_ids.add(ev_id)
+                for ro in cur_orders:
+                    resting_by_bucket.setdefault((ev_id, ro.bucket_id), []).append(ro)
+            else:
+                resting_event_ids.discard(ev_id)
+
         chunk_i1 = 0
         chunk_books: Sequence[OrderBookSnapshot] = ()
         book_idx = 0
@@ -1385,7 +1408,91 @@ async def _execute_replay_isolated(
                 assert_before_decision(b.ingested_at_utc, tick_time, label="orderbook")
                 latest_books.setdefault(b.event_id, {})[b.bucket_id] = b
                 dirty_events.add(b.event_id)
+                if replay_mode == "fast":
+                    resting_sub = resting_by_bucket.get((b.event_id, b.bucket_id))
+                    if resting_sub:
+                        crossed = False
+                        for r_ord in resting_sub:
+                            if r_ord.side == "BUY":
+                                eff_ask = (
+                                    (round(1.0 - b.best_bid, 6) if b.best_bid is not None else None)
+                                    if r_ord.outcome_side == "NO" and b.token_id != r_ord.token_id
+                                    else b.best_ask
+                                )
+                                if eff_ask is not None and eff_ask <= r_ord.limit_price + _EPS:
+                                    crossed = True
+                                    break
+                            else:
+                                eff_bid = (
+                                    (round(1.0 - b.best_ask, 6) if b.best_ask is not None else None)
+                                    if r_ord.outcome_side == "NO" and b.token_id != r_ord.token_id
+                                    else b.best_bid
+                                )
+                                if eff_bid is not None and eff_bid >= r_ord.limit_price - _EPS:
+                                    crossed = True
+                                    break
+                        if not crossed:
+                            executor.observe_passive_book(b)
+                        else:
+                            ev_sub = event_by_id.get(b.event_id)
+                            b_time = _ensure_utc(b.ingested_at_utc) + timedelta(milliseconds=1)
+                            if ev_sub is not None and b_time <= tick_time:
+                                executor.register_event(ev_sub)
+                                clock.set(b_time)
+                                b_meta = next((bk for bk in ev_sub.buckets if bk.bucket_id == b.bucket_id), None)
+                                for r_ord in list(resting_sub):
+                                    max_age = strat_params.max_order_age_minutes
+                                    if (
+                                        max_age is not None
+                                        and (b_time - _ensure_utc(r_ord.created_at_utc)).total_seconds()
+                                        > max_age * 60.0 + _EPS
+                                    ):
+                                        await executor.cancel_order(r_ord.order_id)
+                                        continue
+                                    if r_ord.side == "BUY":
+                                        eff_b = (
+                                            derive_no_book(b, no_token_id=b_meta.no_token_id if b_meta else None)
+                                            if r_ord.outcome_side == "NO"
+                                            else b
+                                        )
+                                        crash_thr = strat_params.crash_cancel_ask_threshold
+                                        drop_ratio = strat_params.crash_cancel_drop_ratio
+                                        if eff_b.best_ask is not None and (
+                                            (r_ord.limit_price >= 0.06 - _EPS and eff_b.best_ask <= crash_thr + _EPS)
+                                            or (drop_ratio is not None and eff_b.best_ask <= r_ord.limit_price * drop_ratio + _EPS)
+                                        ):
+                                            await executor.cancel_order(r_ord.order_id)
+                                sub_fills = await executor.on_book(b)
+                                await _sync_resting_event(b.event_id)
+                                sub_buys = [sf for sf in sub_fills if sf.side == "BUY"]
+                                if sub_buys:
+                                    ev_prob_sub = latest_probs.get(b.event_id)
+                                    if ev_prob_sub is not None:
+                                        ev_tz_s = event_tz_by_id[b.event_id]
+                                        icao_s = ev_sub.station.icao.upper()
+                                        loc_mets = sum(
+                                            1
+                                            for m in metars_by_station.get(icao_s, [])
+                                            if m.is_routine
+                                            and not m.raw_report.strip().upper().startswith("SPECI")
+                                            and _ensure_utc(m.observed_at_utc) < b_time
+                                            and _ensure_utc(m.observed_at_utc).astimezone(ev_tz_s).date() == ev_sub.local_date
+                                        )
+                                        snap_books = dict(latest_books.get(b.event_id, {}))
+                                        for sf in sub_buys:
+                                            if sf.order_id not in seen_entry_order_ids:
+                                                seen_entry_order_ids.add(sf.order_id)
+                                                decision_entry_evals.append(
+                                                    ForecastEvalObservation(
+                                                        event=ev_sub,
+                                                        prob_snapshot=ev_prob_sub,
+                                                        books=snap_books,
+                                                        captured_at_utc=b_time,
+                                                        metar_count_local_day=loc_mets,
+                                                    )
+                                                )
                 book_idx += 1
+            clock.set(tick_time)
 
             while ens_idx < len(ensembles_sorted) and _ensure_utc(ensembles_sorted[ens_idx].ingested_at_utc) < tick_time:
                 e = ensembles_sorted[ens_idx]
@@ -1598,6 +1705,13 @@ async def _execute_replay_isolated(
                         None,
                     )
                     tick_res = await engine.tick_event(event, event_prob, event_books, latest_routine)
+                    if (
+                        tick_res.placed
+                        or tick_res.cancelled
+                        or tick_res.fills
+                        or event.event_id in resting_event_ids
+                    ):
+                        await _sync_resting_event(event.event_id)
                     buy_fills_now = [f for f in tick_res.fills if f.side == "BUY"]
                     new_entry_order_ids: list[str] = []
                     for f in buy_fills_now:
@@ -1644,13 +1758,16 @@ async def _execute_replay_isolated(
                         )
 
             if metar_arrived or newly_expired:
-                await _settle_expired_events(
+                settled_cnt = await _settle_expired_events(
                     store,
                     events_sorted,
                     all_metars_for_settlement,
                     tick_time,
                     metars_by_station=settlement_metars_by_icao,
                 )
+                if settled_cnt > 0 and resting_event_ids:
+                    for r_ev_id in list(resting_event_ids):
+                        await _sync_resting_event(r_ev_id)
 
             portfolio = await engine.portfolio(model_version=model_rec.model_version)
             peak_equity = max(peak_equity, portfolio.equity_usd)
@@ -2346,6 +2463,9 @@ async def run_experiment_replay(
                 v6_2_multi_kelly_strict_manifest(),
                 v6_3_multi_kelly_strict_manifest(),
                 v6_3_1_multi_kelly_strict_manifest(),
+                v6_3_2_multi_kelly_strict_manifest(),
+                v6_3_3_multi_kelly_strict_manifest(),
+                v6_4_0_multi_kelly_strict_manifest(),
             )
         }
         strategy_rec = builtin_strategies.get(strategy_version)
@@ -2401,6 +2521,7 @@ async def run_experiment_replay(
                 start_utc=dataset_start_utc,
                 end_utc=dataset_end_utc,
                 event_ids=event_ids or None,
+                include_subbar_extremes=(replay_mode == "fast"),
             ),
         },
     )

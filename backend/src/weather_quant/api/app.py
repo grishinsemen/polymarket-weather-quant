@@ -93,7 +93,12 @@ def create_app(
         resync_books_fn=fetch_clob_books_rest if (enable_background_poll and world_feed is None) else None,
         on_snapshot=lambda _snap: radar_service.broadcast_live_tick(2.0),
     )
-    fastapi_app.state.autonomous_runtime = AutonomousRuntime(fastapi_app)
+    cycle_aware_env = os.getenv("WEATHER_QUANT_CYCLE_AWARE_REFRESH", "1").strip().lower()
+    cycle_aware_enabled = enable_background_poll and cycle_aware_env not in ("0", "false", "no", "off")
+    fastapi_app.state.autonomous_runtime = AutonomousRuntime(
+        fastapi_app,
+        enable_cycle_aware_ensemble_refresh=cycle_aware_enabled,
+    )
 
     fastapi_app.add_middleware(
         CORSMiddleware,

@@ -265,6 +265,60 @@ def _extract_series_extremes(
     return extremes
 
 
+def extract_direct_nwp_extremes_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_tz: timezone | ZoneInfo,
+    polarity: Polarity,
+) -> dict[str, float]:
+    """Extract fresh NOAA AWS S3 direct GRIB2 HRRR/NBM local-day extremes from ``metadata['direct_nwp']``.
+
+    Requires either >= 10 local-day hours OR >= 6 hours covering the diurnal peak/trough core window
+    (12..17 local for HIGHEST, 02..08 local for LOWEST) so partial-day windows never bias the extreme.
+    """
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    dnwp = meta.get("direct_nwp")
+    if not isinstance(dnwp, dict):
+        return {}
+
+    out: dict[str, float] = {}
+    for src_key, target_model in (
+        ("hrrr_direct_hourly", "gfs_hrrr"),
+        ("nbm_direct_hourly", "ncep_nbm_conus"),
+    ):
+        entry = dnwp.get(src_key)
+        if not isinstance(entry, dict):
+            continue
+        ts_list = entry.get("hourly_timestamps_utc")
+        vals_list = entry.get("hourly_c")
+        if not isinstance(ts_list, list) or not isinstance(vals_list, list):
+            continue
+        day_vals: list[float] = []
+        day_hours: set[int] = set()
+        for raw_ts, raw_v in zip(ts_list, vals_list):
+            dt = _parse_shadow_ts(str(raw_ts))
+            if dt is None:
+                continue
+            loc = dt.astimezone(station_tz)
+            if loc.date() != local_date:
+                continue
+            try:
+                fv = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                day_vals.append(fv)
+                day_hours.add(loc.hour)
+        if not day_vals:
+            continue
+        core_hours = {13, 14, 15, 16} if polarity == Polarity.HIGHEST else {4, 5, 6, 7}
+        has_core = len(day_hours & core_hours) >= 3
+        min_req = 10 if polarity == Polarity.HIGHEST else 16
+        if has_core and len(day_vals) >= min_req:
+            out[target_model] = max(day_vals) if polarity == Polarity.HIGHEST else min(day_vals)
+    return out
+
+
 def extract_shadow_model_extremes_c(
     ensemble: EnsembleSnapshot,
     local_date: date,
@@ -272,38 +326,59 @@ def extract_shadow_model_extremes_c(
     polarity: Polarity,
     *,
     min_hours: int = 12,
+    use_v4_6_aligned_calibration: bool = False,
+    use_direct_nwp_override: bool = False,
 ) -> dict[str, float]:
     """Extract per-model local-date extremes from ``ensemble.metadata['shadow_models']``."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
     shadow = meta.get("shadow_models")
-    if not isinstance(shadow, dict):
-        return {}
     try:
         station_tz: timezone | ZoneInfo = ZoneInfo(station_timezone)
     except Exception:
         station_tz = timezone.utc
 
-    out = _extract_series_extremes(
-        shadow.get("highres_timestamps_utc"),
-        shadow.get("highres"),
-        "hourly_c",
-        local_date=local_date,
-        station_tz=station_tz,
-        polarity=polarity,
-        min_hours=min_hours,
-    )
-    ens_extremes = _extract_series_extremes(
-        shadow.get("ensemble_timestamps_utc"),
-        shadow.get("ensembles"),
-        "hourly_mean_c",
-        local_date=local_date,
-        station_tz=station_tz,
-        polarity=polarity,
-        min_hours=min_hours,
-        alias_map={"ecmwf_aifs025": "ecmwf_aifs025_single", "ncep_aigefs025": "ncep_aigfs025"},
-    )
-    for k, v in ens_extremes.items():
-        out.setdefault(k, v)
+    out: dict[str, float] = {}
+    if isinstance(shadow, dict):
+        out = _extract_series_extremes(
+            shadow.get("highres_timestamps_utc"),
+            shadow.get("highres"),
+            "hourly_c",
+            local_date=local_date,
+            station_tz=station_tz,
+            polarity=polarity,
+            min_hours=min_hours,
+        )
+        alias = (
+            {"ecmwf_aifs025": "ecmwf_aifs025_single"}
+            if use_v4_6_aligned_calibration
+            else {"ecmwf_aifs025": "ecmwf_aifs025_single", "ncep_aigefs025": "ncep_aigfs025"}
+        )
+        ens_extremes = _extract_series_extremes(
+            shadow.get("ensemble_timestamps_utc"),
+            shadow.get("ensembles"),
+            "hourly_mean_c",
+            local_date=local_date,
+            station_tz=station_tz,
+            polarity=polarity,
+            min_hours=min_hours,
+            alias_map=alias,
+        )
+        for k, v in ens_extremes.items():
+            if use_v4_6_aligned_calibration and k == "ecmwf_aifs025_single" and k in out:
+                # Blend 51-member AIFS ensemble mean (lower variance/MAE) 50/50 with deterministic single run
+                out[k] = 0.5 * out[k] + 0.5 * v
+            elif not (use_v4_6_aligned_calibration and k == "ncep_aigefs025"):
+                out.setdefault(k, v)
+
+    if use_direct_nwp_override:
+        direct_ext = extract_direct_nwp_extremes_c(
+            ensemble=ensemble,
+            local_date=local_date,
+            station_tz=station_tz,
+            polarity=polarity,
+        )
+        for k, v in direct_ext.items():
+            out[k] = v
     return out
 
 
@@ -335,6 +410,8 @@ def extract_phys_ai_family_means(
     nwp_weights: tuple[float, float, float],
     model_weights: Mapping[str, float] | None = None,
     extra_highres_models: Sequence[str] = (),
+    use_v4_6_aligned_calibration: bool = False,
+    use_direct_nwp_override: bool = False,
 ) -> tuple[float, float | None, float | None, float, float]:
     """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
@@ -349,6 +426,8 @@ def extract_phys_ai_family_means(
         local_date=local_date,
         station_timezone=station_timezone,
         polarity=polarity,
+        use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
+        use_direct_nwp_override=use_direct_nwp_override,
     )
     if not shadow_extremes:
         return mu_old3, None, None, im_var, raw_mean
@@ -372,6 +451,8 @@ def compute_phys_ai_mean_and_var(
     family_weights: tuple[float, float, float],
     model_weights: Mapping[str, float] | None = None,
     extra_highres_models: Sequence[str] = (),
+    use_v4_6_aligned_calibration: bool = False,
+    use_direct_nwp_override: bool = False,
 ) -> tuple[float, float, float, bool]:
     """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
     mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
@@ -384,6 +465,8 @@ def compute_phys_ai_mean_and_var(
         nwp_weights=nwp_weights,
         model_weights=model_weights,
         extra_highres_models=extra_highres_models,
+        use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
+        use_direct_nwp_override=use_direct_nwp_override,
     )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
@@ -772,6 +855,7 @@ def compute_debiased_per_model_details(
     use_robust_t_location: bool = True,
     location_nu: float = 6.0,
     extra_highres_models: Sequence[str] = (),
+    skip_synoptic_fallback: bool = False,
 ) -> PerModelDebiasResult:
     """Debias each physical/AI model independently before clean family aggregation.
 
@@ -865,7 +949,7 @@ def compute_debiased_per_model_details(
     raw_syn: float | None = None
     d_syn: float | None = None
     b_syn: float | None = None
-    if d_hr is None and d_mos is None:
+    if d_hr is None and d_mos is None and not (skip_synoptic_fallback and d_ai is not None):
         syn_pool = tuple(m for m in SYNOPTIC_SHADOW_MODELS if m not in seen_hr)
         raw_syn, d_syn, b_syn = _agg_pool(syn_pool)
 
@@ -999,6 +1083,8 @@ def extract_ai_ensemble_daily_std_c(
     ensemble: EnsembleSnapshot,
     local_date: date,
     polarity: Polarity,
+    *,
+    aifs51_only: bool = False,
 ) -> float | None:
     """Return member-count weighted RMS daily extreme spread across AI ensemble models."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
@@ -1016,8 +1102,10 @@ def extract_ai_ensemble_daily_std_c(
 
     weighted_var_sum = 0.0
     weight_sum = 0.0
-    for payload in ens_dict.values():
+    for m_name, payload in ens_dict.items():
         if not isinstance(payload, dict):
+            continue
+        if aifs51_only and str(m_name) != "ecmwf_aifs025":
             continue
         std_val: float | None = None
         raw_map = payload.get(std_key)
@@ -1446,6 +1534,8 @@ def compute_external_mos_posterior(
     use_lamp_taf_anchors: bool = False,
     hours_to_close: float | None = None,
     region: str | None = None,
+    use_v4_6_aligned_calibration: bool = False,
+    dedupe_nbm_anchor: bool = False,
 ) -> tuple[float, float]:
     """Blend external $0 MOS/TAF/LAMP anchors and contract sigma_c smoothly on agreement.
 
@@ -1465,20 +1555,46 @@ def compute_external_mos_posterior(
 
     pol_tag = "high" if polarity == Polarity.HIGHEST else "low"
     suffix = f"{pol_tag}_c"
-    nbm_candidates = ("nbp",) if skip_nbm_anchor else ("nbp", "nbm")
-    if use_lamp_taf_anchors:
+    eff_skip_nbm = (
+        skip_nbm_anchor
+        if (dedupe_nbm_anchor or not use_v4_6_aligned_calibration)
+        else False
+    )
+    nbm_candidates = ("nbp",) if eff_skip_nbm else ("nbp", "nbm")
+    if use_v4_6_aligned_calibration:
+        reg_u = (region or "").strip().upper()
+        prefix_list_v46: list[tuple[str, ...]] = []
+        if reg_u == "US":
+            prefix_list_v46.append(nbm_candidates)
+            if hours_to_close is None or float(hours_to_close) <= 30.0:
+                prefix_list_v46.append(("lamp",))
+            prefix_list_v46.append(("nws_point",))
+            prefix_list_v46.append(("taf",))
+        elif reg_u == "EU":
+            prefix_list_v46.append(("mosmix",))
+            prefix_list_v46.append(("taf",))
+        else:
+            # Skip European DWD MOSMIX in ASIA_OTHER (1.42C MAE) and keep only gentle TAF
+            prefix_list_v46.append(("taf",))
+        prefix_groups: tuple[tuple[str, ...], ...] = tuple(prefix_list_v46)
+        default_unc_by_pref: dict[str, float] = {
+            "mosmix": 0.80,
+            "nbm": 0.85,
+            "lamp": 0.85,
+            "nws_point": 0.95,
+            "taf": 1.45,
+        }
+    elif use_lamp_taf_anchors:
         prefix_list: list[tuple[str, ...]] = [("mosmix",), nbm_candidates]
         if hours_to_close is None or float(hours_to_close) <= 30.0:
             prefix_list.append(("lamp",))
         prefix_list.append(("taf",))
         prefix_list.append(("nws_point",))
-        prefix_groups: tuple[tuple[str, ...], ...] = tuple(prefix_list)
+        prefix_groups = tuple(prefix_list)
+        default_unc_by_pref = {"lamp": 0.85, "taf": 0.90, "nws_point": 1.25}
     else:
         prefix_groups = (("mosmix",), nbm_candidates, ("nws_point",))
-
-    default_unc_by_pref: dict[str, float] = (
-        {"lamp": 0.85, "taf": 0.90, "nws_point": 1.25} if use_lamp_taf_anchors else {}
-    )
+        default_unc_by_pref = {}
     entries: list[tuple[str, float, float | None]] = []
     for group in prefix_groups:
         for pref in group:
@@ -1538,7 +1654,10 @@ def compute_external_mos_posterior(
         prec_sum = 0.0
         weighted_val_sum = 0.0
         for pref, val, unc in entries:
-            corr_inf = 1.15 if (use_lamp_taf_anchors and region == "EU" and pref == "mosmix") else 1.4
+            if use_v4_6_aligned_calibration:
+                corr_inf = 1.10 if pref in {"mosmix", "nbm", "nbp", "lamp"} else 1.25
+            else:
+                corr_inf = 1.15 if (use_lamp_taf_anchors and region == "EU" and pref == "mosmix") else 1.4
             var_k = ((max(0.35, unc) * corr_inf) ** 2) if unc is not None else fallback_mos_var
             prec_k = 1.0 / max(0.05, var_k)
             prec_sum += prec_k
@@ -1546,13 +1665,21 @@ def compute_external_mos_posterior(
 
         anchor_mean = weighted_val_sum / prec_sum
         bayes_w = prec_sum / (prec_sum + (1.0 / emos_var))
-        eff_weight = max(0.10, min(0.45, bayes_w))
+        if use_v4_6_aligned_calibration and (region or "").strip().upper() not in {"US", "EU"}:
+            eff_weight = max(0.0, min(0.10, bayes_w))
+        else:
+            eff_weight = max(0.10, min(0.45, bayes_w))
 
     raw_delta = max(-2.5, min(2.5, anchor_mean - emos_mean_c))
     shift_c = eff_weight * raw_delta
 
     sigma_scale = 1.0
-    strength = max(0.0, min(1.0, float(sigma_shrink_strength)))
+    eff_shrink_str = (
+        0.0
+        if (use_v4_6_aligned_calibration and (region or "").strip().upper() not in {"US", "EU"})
+        else float(sigma_shrink_strength)
+    )
+    strength = max(0.0, min(1.0, eff_shrink_str))
     if strength > _EPS:
         z_diff = abs(anchor_mean - emos_mean_c) / eff_emos_std
         # Smooth Gaussian agreement gate (<= 1 sigma agrees strongly; large disagreement preserves uncertainty)

@@ -229,6 +229,8 @@ R_TAKER_EDGE = "SELECTIVE_TAKER_NET_EDGE_OK"
 R_TAKER_UNFILLED = "TAKER_UNFILLED_IOC"
 R_STALE_EXIT_CANCEL = "STALE_EXIT_CANCEL_EDGE_RECOVERED"
 R_MODAL_NO_GUARD = "MODAL_BUCKET_NO_GUARD"
+R_HIGH_MAE_STATION_GUARD = "HIGH_MAE_STATION_HIGHEST_GUARD"
+R_INTRADAY_NO_GUARD = "INTRADAY_BUY_NO_ADVERSE_SELECTION_GUARD"
 
 
 # --------------------------------------------------------------------------------------------
@@ -319,6 +321,36 @@ class StrategyParams(BaseModel):
     market_shrinkage_premarket_highest: float | None = None
     max_trades_per_event: int | None = None
     max_event_exposure_usd: float | None = None
+    # V6.3.2 OOS selectivity: tighter shrinkage & extra edge on pre-OOS high-MAE HIGHEST stations
+    high_mae_highest_stations: tuple[str, ...] = ()
+    high_mae_highest_extra_edge: float = 0.0
+    high_mae_highest_shrinkage: float | None = None
+    # V6.3.4 Premarket-first Maker BUY NO: protect against intraday adverse selection & widen LOWEST premarket cap
+    forbid_intraday_buy_no: bool = False
+    intraday_buy_no_extra_edge: float = 0.0
+    lowest_premarket_max_buy_no_price: float | None = None
+    # V6.4.0 selective passive Post-Only Maker BUY YES (LOWEST sweet-spot + Post-Peak Lock)
+    enable_buy_yes_lowest: bool = False
+    lowest_buy_yes_min_price: float = 0.20
+    lowest_buy_yes_max_price: float = 0.55
+    enable_buy_yes_post_peak_lock: bool = False
+    post_peak_highest_local_hour: float = 16.5
+    post_peak_lowest_local_hour: float = 10.0
+    post_peak_min_raw_prob: float = 0.70
+    post_peak_min_price: float = 0.45
+    post_peak_max_price: float = 0.88
+    # V6.3.5 / V6.4.1 research upgrades (flag-gated; all default False to keep v6.3.3 unchanged)
+    fix_passive_limit_and_modal_quote: bool = False
+    use_log_opinion_market_shrinkage: bool = False
+    fix_multi_kelly_event_cap: bool = False
+    use_logit_as_edge: bool = False
+    enable_shoulder_buy_yes: bool = False
+    shoulder_yes_min_mode_mid: float = 0.50
+    shoulder_yes_min_price: float = 0.12
+    shoulder_yes_max_price: float = 0.35
+    shoulder_yes_min_edge: float = 0.07
+    shoulder_yes_min_hours_to_peak: float = 3.0
+    shoulder_yes_max_hours_to_peak: float = 10.0
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -326,6 +358,12 @@ class StrategyParams(BaseModel):
         known = {k: raw[k] for k in cls.model_fields if k in raw}
         if "clv_horizons_minutes" in known:
             known["clv_horizons_minutes"] = tuple(int(x) for x in known["clv_horizons_minutes"])
+        if "high_mae_highest_stations" in known:
+            known["high_mae_highest_stations"] = tuple(
+                str(x).strip().upper()
+                for x in known["high_mae_highest_stations"]
+                if str(x).strip()
+            )
         return cls(**known)
 
 
@@ -686,6 +724,234 @@ def v6_3_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
     )
 
 
+def v6_3_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.2 ``kelly-multi-strict-v6.3.2``: V6.3.1 + pre-OOS high-MAE HIGHEST station selectivity."""
+    v6_3_1_cfg = dict(v6_3_1_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.2",
+        description=(
+            "V6.3.2 OOS Selectivity: V6.3.1 + extra +4c required edge and 0.35 market shrinkage "
+            "on strictly pre-OOS (<= 2026-11-24) top-8 high-MAE HIGHEST stations while keeping LOWEST unpenalized"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_1_cfg,
+            "high_mae_highest_stations": [
+                "KATL",
+                "KDAL",
+                "KDEN",
+                "KLGA",
+                "KORD",
+                "LSZH",
+                "RJTT",
+                "UUWW",
+            ],
+            "high_mae_highest_extra_edge": 0.04,
+            "high_mae_highest_shrinkage": 0.35,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_3_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.3 ``kelly-multi-strict-v6.3.3``: V6.3.2 + 100% Pure Post-Only Maker (no IOC taker)."""
+    v6_3_2_cfg = dict(v6_3_2_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.3",
+        description=(
+            "V6.3.3 Pure Post-Only Maker: V6.3.2 OOS station selectivity + enable_selective_taker=False "
+            "(eliminates 10% weather_fees taker drag and negative taker CLV while keeping +2.3c maker CLV)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_2_cfg,
+            "enable_selective_taker": False,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_4_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.4 ``kelly-multi-strict-v6.3.4``: V6.3.3 + forbid_intraday_buy_no=True (Premarket-First Pure Maker)."""
+    v6_3_3_cfg = dict(v6_3_3_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.4",
+        description=(
+            "V6.3.4 Premarket-First Pure Maker: V6.3.3 + forbid_intraday_buy_no=True "
+            "(eliminates intraday passive BUY NO adverse selection; cancels resting Premarket NO orders on intraday start)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_3_cfg,
+            "forbid_intraday_buy_no": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_5_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.5 ``kelly-multi-strict-v6.3.5``: V6.3.3 + P0 execution/Kelly/log-pool fixes & active maker TP."""
+    v6_3_3_cfg = dict(v6_3_3_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.5",
+        description=(
+            "V6.3.5 P0+LogPool Maker: V6.3.3 + passive tick-join/modal quote fix, log-opinion market shrinkage, "
+            "open-inventory-aware Multi-Kelly ($6 event cap), and faster zero-fee Maker profit-take (+2c / <=1.5c rem)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_3_cfg,
+            "fix_passive_limit_and_modal_quote": True,
+            "use_log_opinion_market_shrinkage": True,
+            "fix_multi_kelly_event_cap": True,
+            "profit_take_min_profit": 0.02,
+            "convergence_edge": 0.015,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_6_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.6 ``kelly-multi-strict-v6.3.6``: V6.3.5 (P0+LogPool+TP) + V6.3.4 forbid_intraday_buy_no=True."""
+    v6_3_5_cfg = dict(v6_3_5_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.6",
+        description=(
+            "V6.3.6 Premarket-First LogPool Maker: V6.3.5 (tick-join/modal quote fix, log-opinion market shrinkage, "
+            "open-inventory-aware Multi-Kelly, faster +2c Maker TP) + V6.3.4 forbid_intraday_buy_no=True"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_5_cfg,
+            "forbid_intraday_buy_no": True,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_4_0_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.4.0 ``kelly-multi-strict-v6.4.0``: V6.3.3 + selective passive Maker BUY YES on LOWEST & Post-Peak Lock."""
+    v6_3_3_cfg = dict(v6_3_3_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.4.0",
+        description=(
+            "V6.4.0 Selective Maker BUY YES: V6.3.3 Pure Post-Only Maker + passive BUY YES strictly on "
+            "LOWEST polarity in [0.20, 0.55] and late intraday Post-Peak Lock in [0.45, 0.88] (raw >= 0.70)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_3_cfg,
+            "enable_buy_yes_lowest": True,
+            "lowest_buy_yes_min_price": 0.20,
+            "lowest_buy_yes_max_price": 0.55,
+            "enable_buy_yes_post_peak_lock": True,
+            "post_peak_highest_local_hour": 16.5,
+            "post_peak_lowest_local_hour": 10.0,
+            "post_peak_min_raw_prob": 0.70,
+            "post_peak_min_price": 0.45,
+            "post_peak_max_price": 0.88,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_4_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.4.1 ``kelly-multi-strict-v6.4.1``: V6.3.5 + FLB NO band [0.20, 0.80], logit-AS edge & shoulder/lock YES."""
+    v6_3_5_cfg = dict(v6_3_5_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.4.1",
+        description=(
+            "V6.4.1 FLB Pure Maker: V6.3.5 + expanded BUY NO [0.20, 0.80] capturing overpriced near-term favorites, "
+            "logit-AS edge scaling, 3-10h pre-peak shoulder BUY YES [0.12, 0.35], and Post-Peak Lock BUY YES (>=0.78)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_5_cfg,
+            "min_buy_no_price": 0.20,
+            "max_buy_no_price": 0.80,
+            "modal_no_kelly_multiplier": 0.70,
+            "use_logit_as_edge": True,
+            "enable_shoulder_buy_yes": True,
+            "shoulder_yes_min_mode_mid": 0.50,
+            "shoulder_yes_min_price": 0.12,
+            "shoulder_yes_max_price": 0.35,
+            "shoulder_yes_min_edge": 0.07,
+            "shoulder_yes_min_hours_to_peak": 3.0,
+            "shoulder_yes_max_hours_to_peak": 10.0,
+            "enable_buy_yes_post_peak_lock": True,
+            "post_peak_highest_local_hour": 16.5,
+            "post_peak_lowest_local_hour": 10.0,
+            "post_peak_min_raw_prob": 0.78,
+            "post_peak_min_price": 0.50,
+            "post_peak_max_price": 0.88,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------
@@ -793,6 +1059,10 @@ class StrategyStore:
         if prior is not None:
             left = prior.model_dump(exclude={"created_at_utc", "is_active"})
             right = record.model_dump(exclude={"created_at_utc", "is_active"})
+            if isinstance(left.get("config_json"), dict):
+                left["config_json"] = {k: v for k, v in left["config_json"].items() if k != "ui_hidden"}
+            if isinstance(right.get("config_json"), dict):
+                right["config_json"] = {k: v for k, v in right["config_json"].items() if k != "ui_hidden"}
             if left != right:
                 raise ValueError(
                     f"Strategy Version {record.strategy_version!r} is immutable; "
@@ -1668,7 +1938,7 @@ class StrategyStore:
         """Count distinct BUY entry order IDs (filled + currently resting) on *event_id*."""
         clauses_f = ["event_id = ?", "side = 'BUY'"]
         params_f: list[Any] = [event_id]
-        clauses_o = ["event_id = ?", "side = 'BUY'", "status IN ('OPEN', 'PARTIALLY_FILLED')"]
+        clauses_o = ["event_id = ?", "side = 'BUY'", "status IN ('OPEN', 'PARTIALLY_FILLED', 'PARTIAL')"]
         params_o: list[Any] = [event_id]
         if model_version is not None:
             clauses_f.append("model_version = ?")
@@ -1935,20 +2205,143 @@ class StrategyEngine:
             return max(base, self.params.modal_no_min_edge)
         return base
 
+    def _is_high_mae_highest_station(self, event: WeatherEvent) -> bool:
+        return (
+            event.polarity == Polarity.HIGHEST
+            and bool(self.params.high_mae_highest_stations)
+            and event.station.icao.strip().upper() in self.params.high_mae_highest_stations
+        )
+
+    def _effective_logit_edge(self, req_edge: float, limit_price: float) -> float:
+        if not self.params.use_logit_as_edge:
+            return req_edge
+        mult = max(0.65, min(1.15, 4.0 * limit_price * (1.0 - limit_price)))
+        return req_edge * mult
+
+    def _resolve_selective_yes_policy(
+        self,
+        event: WeatherEvent,
+        bucket_id: str,
+        ordered_buckets: Sequence[Any],
+        prob_by_bucket: Mapping[str, BucketFairProbability],
+        raw_fair_yes: float,
+        *,
+        intraday: bool,
+        now: datetime,
+        books: Mapping[str, OrderBookSnapshot] | None = None,
+    ) -> tuple[float, float, str] | None:
+        """Return ``(min_price, max_price, mode)`` if BUY YES is enabled for this bucket, else ``None``."""
+        if self.params.enable_buy_yes:
+            return (self.params.min_buy_price, 1.0 - self.params.tick_size, "GLOBAL")
+
+        try:
+            tz = ZoneInfo(event.station.timezone)
+        except (ZoneInfoNotFoundError, Exception):
+            tz = timezone.utc
+        local_dt = ensure_utc(now).astimezone(tz)
+        b_idx = next(
+            (i for i, bk in enumerate(ordered_buckets) if bk.bucket_id == bucket_id),
+            -1,
+        )
+
+        if (
+            self.params.enable_buy_yes_post_peak_lock
+            and intraday
+            and raw_fair_yes >= self.params.post_peak_min_raw_prob - _EPS
+            and local_dt.date() == event.local_date
+            and b_idx >= 0
+        ):
+            local_hour = local_dt.hour + local_dt.minute / 60.0
+            if event.polarity == Polarity.HIGHEST and local_hour >= self.params.post_peak_highest_local_hour - _EPS:
+                lower_ruled_out = all(
+                    bool(prob_by_bucket.get(bk.bucket_id) and prob_by_bucket[bk.bucket_id].is_impossible)
+                    for bk in ordered_buckets[:b_idx]
+                )
+                if lower_ruled_out:
+                    return (
+                        self.params.post_peak_min_price,
+                        self.params.post_peak_max_price,
+                        "POST_PEAK_LOCK",
+                    )
+            elif event.polarity == Polarity.LOWEST and local_hour >= self.params.post_peak_lowest_local_hour - _EPS:
+                upper_ruled_out = all(
+                    bool(prob_by_bucket.get(bk.bucket_id) and prob_by_bucket[bk.bucket_id].is_impossible)
+                    for bk in ordered_buckets[b_idx + 1 :]
+                )
+                if upper_ruled_out:
+                    return (
+                        self.params.post_peak_min_price,
+                        self.params.post_peak_max_price,
+                        "POST_PEAK_LOCK",
+                    )
+
+        if self.params.enable_shoulder_buy_yes and b_idx >= 0 and books is not None:
+            peak_hour = 15 if event.polarity == Polarity.HIGHEST else 6
+            peak_local = datetime(
+                event.local_date.year,
+                event.local_date.month,
+                event.local_date.day,
+                peak_hour,
+                0,
+                tzinfo=tz,
+            )
+            hours_to_peak = (peak_local.astimezone(timezone.utc) - ensure_utc(now)).total_seconds() / 3600.0
+            if (
+                self.params.shoulder_yes_min_hours_to_peak - _EPS
+                <= hours_to_peak
+                <= self.params.shoulder_yes_max_hours_to_peak + _EPS
+            ):
+                mode_idx = -1
+                mode_mid = -1.0
+                for idx_m, bk in enumerate(ordered_buckets):
+                    bk_book = books.get(bk.bucket_id)
+                    if bk_book is not None and not self._is_stale(bk_book, now) and bk_book.midpoint is not None:
+                        if float(bk_book.midpoint) > mode_mid:
+                            mode_mid = float(bk_book.midpoint)
+                            mode_idx = idx_m
+                if (
+                    mode_idx >= 0
+                    and mode_mid >= self.params.shoulder_yes_min_mode_mid - _EPS
+                    and abs(b_idx - mode_idx) == 1
+                ):
+                    return (
+                        self.params.shoulder_yes_min_price,
+                        self.params.shoulder_yes_max_price,
+                        "SHOULDER",
+                    )
+
+        if self.params.enable_buy_yes_lowest and event.polarity == Polarity.LOWEST:
+            return (
+                self.params.lowest_buy_yes_min_price,
+                self.params.lowest_buy_yes_max_price,
+                "LOWEST",
+            )
+        return None
+
     def _passive_buy_limit(
         self,
         book: OrderBookSnapshot,
         fair: float,
         *,
         allow_spread_inside: bool = True,
+        min_edge: float | None = None,
+        max_price: float | None = None,
     ) -> float | None:
         tick = resolve_tick_size(book, self.params.tick_size)
-        ceiling = math.floor((fair - self.manifest.min_edge) / tick + _EPS) * tick
+        eff_min_edge = self.manifest.min_edge if min_edge is None else min_edge
+        ceiling = math.floor((fair - eff_min_edge) / tick + _EPS) * tick
         upper = ceiling
+        if max_price is not None:
+            max_tick = math.floor(max_price / tick + _EPS) * tick
+            upper = min(upper, max_tick)
         if book.best_ask is not None:
             upper = min(upper, book.best_ask - tick)
         if book.best_bid is not None:
             base_target = book.best_bid + tick
+            if max_price is not None:
+                max_tick = math.floor(max_price / tick + _EPS) * tick
+                if book.best_bid <= max_tick + _EPS:
+                    base_target = min(base_target, max_tick)
             if (
                 allow_spread_inside
                 and self.params.spread_inside_edge_share > _EPS
@@ -2135,6 +2528,8 @@ class StrategyEngine:
         label_by_bucket = {b.bucket_id: b.label for b in event.buckets}
         bucket_by_id = {b.bucket_id: b for b in event.buckets}
         intraday = self._is_intraday(event, latest_metar, now)
+        high_mae_guard = self._is_high_mae_highest_station(event)
+        station_extra_edge = self.params.high_mae_highest_extra_edge if high_mae_guard else 0.0
 
         # Optional V2 Bayesian shrinkage toward de-vigged two-sided CLOB midpoints
         market_shrinkage_valid = True
@@ -2157,6 +2552,8 @@ class StrategyEngine:
                 and self.params.market_shrinkage_premarket_highest is not None
             ):
                 lam = max(lam, self.params.market_shrinkage_premarket_highest)
+            if high_mae_guard and self.params.high_mae_highest_shrinkage is not None:
+                lam = max(lam, self.params.high_mae_highest_shrinkage)
             valid_shrink_idx = [
                 i
                 for i in range(len(event.buckets))
@@ -2172,7 +2569,13 @@ class StrategyEngine:
                 valid_mid_sum < 0.95 or valid_mid_sum > 1.08
             ):
                 market_shrinkage_valid = False
-            shrunk = shrink_probabilities_to_market(raw_probs, mids, spreads, lambda_mkt=lam)
+            shrunk = shrink_probabilities_to_market(
+                raw_probs,
+                mids,
+                spreads,
+                lambda_mkt=lam,
+                use_log_opinion_pool=self.params.use_log_opinion_market_shrinkage,
+            )
             for idx, b in enumerate(event.buckets):
                 if b.bucket_id in prob_by_bucket and not prob_by_bucket[b.bucket_id].is_impossible:
                     prob_by_bucket[b.bucket_id] = prob_by_bucket[b.bucket_id].model_copy(
@@ -2286,6 +2689,8 @@ class StrategyEngine:
                 reasons = [R_PAUSED]
             elif is_zeroed and order.outcome_side == "YES":
                 reasons = [R_EDGE_LOST_CANCEL]
+            elif intraday and self.params.forbid_intraday_buy_no and order.outcome_side == "NO":
+                reasons = [R_INTRADAY_NO_GUARD]
             elif order_age_exceeded:
                 reasons = [R_TTL_EXPIRED]
             elif book is not None and prob is not None and (
@@ -2293,10 +2698,16 @@ class StrategyEngine:
             ):
                 if order.outcome_side == "NO":
                     eff_fair = 1.0 if prob.is_impossible else (1.0 - prob.fair_probability)
-                    req_buy_edge = self._required_no_edge(order.bucket_id, modal_bucket_ids, is_taker=False)
+                    intraday_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
+                    req_buy_edge = (
+                        self._required_no_edge(order.bucket_id, modal_bucket_ids, is_taker=False)
+                        + station_extra_edge
+                        + intraday_extra
+                    )
                 else:
                     eff_fair = 0.0 if prob.is_impossible else prob.fair_probability
-                    req_buy_edge = self.manifest.min_edge
+                    req_buy_edge = self.manifest.min_edge + station_extra_edge
+                req_buy_edge = self._effective_logit_edge(req_buy_edge, order.limit_price)
                 edge = calculate_net_edge(eff_fair, order.limit_price, side="BUY", is_maker=True, event=event)
                 # Adverse-selection crash guard: cancel if ask collapsed to floor or dropped sharply vs limit.
                 crash_thr = self.params.crash_cancel_ask_threshold
@@ -2413,6 +2824,7 @@ class StrategyEngine:
             await self._skip(result, event, "*", [blackout_reason], mv)
             return result
         phase = PHASE_INTRADAY if intraday else PHASE_PREMARKET
+        ordered_buckets = sorted(event.buckets, key=lambda b: b.outcome_index)
         candidates: list[_Candidate] = []
         for bucket in event.buckets:
             if R_SKIP_EXIT_NO_BID in result.skipped.get(bucket.bucket_id, ()):
@@ -2472,22 +2884,49 @@ class StrategyEngine:
                 and not intraday
                 and event.polarity == Polarity.HIGHEST
             )
-            if self.params.enable_buy_yes:
+            yes_policy = (
+                self._resolve_selective_yes_policy(
+                    event,
+                    bucket.bucket_id,
+                    ordered_buckets,
+                    prob_by_bucket,
+                    raw_fair_yes,
+                    intraday=intraday,
+                    now=now,
+                    books=books,
+                )
+                if not prob.is_impossible
+                else None
+            )
+            if yes_policy is not None:
+                yes_min_px, yes_max_px, yes_mode = yes_policy
                 allow_taker_yes = (
-                    "NO" not in held_sides
+                    yes_mode == "GLOBAL"
+                    and "NO" not in held_sides
                     and not in_blackout
                     and not speci_triggered
                     and not self.params.taker_no_only
                     and taker_shrinkage_ok
                     and taker_phase_ok
                 )
+                yes_extra_edge = 0.0 if yes_mode == "POST_PEAK_LOCK" else station_extra_edge
+                req_taker_yes_edge = self.params.taker_min_net_edge + yes_extra_edge
+                req_maker_yes_edge = self.manifest.min_edge + yes_extra_edge
+                if yes_mode == "SHOULDER":
+                    req_maker_yes_edge = max(req_maker_yes_edge, self.params.shoulder_yes_min_edge)
+                eff_yes_min_edge_for_quote = req_maker_yes_edge
+                if self.params.use_logit_as_edge and book.best_bid is not None:
+                    tick_y = resolve_tick_size(book, self.params.tick_size)
+                    est_lim_y = min(yes_max_px, book.best_bid + tick_y)
+                    eff_yes_min_edge_for_quote = self._effective_logit_edge(req_maker_yes_edge, est_lim_y)
                 taker_yes = (
                     self._evaluate_taker_buy(
                         book,
                         fair_yes,
                         event,
-                        min_price=self.params.min_buy_price,
-                        max_price=1.0 - resolve_tick_size(book, self.params.tick_size),
+                        min_price=yes_min_px,
+                        max_price=min(yes_max_px, 1.0 - resolve_tick_size(book, self.params.tick_size)),
+                        min_net_edge=req_taker_yes_edge,
                     )
                     if allow_taker_yes
                     else None
@@ -2512,22 +2951,46 @@ class StrategyEngine:
                         book,
                         fair_yes,
                         allow_spread_inside=self.params.spread_inside_buy_yes,
+                        min_edge=eff_yes_min_edge_for_quote,
+                        max_price=yes_max_px if self.params.fix_passive_limit_and_modal_quote else None,
                     )
                     if "NO" in held_sides:
                         limit_yes = None
                     if limit_yes is None:
-                        skip_reason = R_BELOW_EDGE
-                        skip_detail = {"fair": fair_yes, "best_bid": book.best_bid, "best_ask": book.best_ask}
-                    elif limit_yes < self.params.min_buy_price - _EPS:
+                        base_limit_yes = (
+                            self._passive_buy_limit(
+                                book,
+                                fair_yes,
+                                allow_spread_inside=self.params.spread_inside_buy_yes,
+                                min_edge=self.manifest.min_edge,
+                            )
+                            if (high_mae_guard and yes_extra_edge > _EPS and "NO" not in held_sides)
+                            else None
+                        )
+                        skip_reason = (
+                            R_HIGH_MAE_STATION_GUARD
+                            if base_limit_yes is not None
+                            else R_BELOW_EDGE
+                        )
+                        skip_detail = {
+                            "fair": fair_yes,
+                            "best_bid": book.best_bid,
+                            "best_ask": book.best_ask,
+                            "required_edge": eff_yes_min_edge_for_quote,
+                        }
+                    elif limit_yes < yes_min_px - _EPS or limit_yes > yes_max_px + _EPS:
                         skip_reason = R_CHEAP_TAIL
                         skip_detail = {
                             "limit_price": limit_yes,
-                            "min_buy_price": self.params.min_buy_price,
+                            "min_buy_price": yes_min_px,
+                            "max_buy_price": yes_max_px,
+                            "yes_mode": yes_mode,
                             "fair": fair_yes,
                         }
                     else:
                         edge_yes = calculate_net_edge(fair_yes, limit_yes, side="BUY", is_maker=True, event=event)
-                        if edge_yes >= self.manifest.min_edge - _EPS:
+                        eff_req_yes = self._effective_logit_edge(req_maker_yes_edge, limit_yes)
+                        if edge_yes >= eff_req_yes - _EPS:
                             bucket_cands.append(
                                 _Candidate(
                                     bucket_id=bucket.bucket_id,
@@ -2541,88 +3004,192 @@ class StrategyEngine:
                                 )
                             )
                         else:
-                            skip_reason = R_BELOW_EDGE
-                            skip_detail = {"edge": edge_yes}
+                            skip_reason = (
+                                R_HIGH_MAE_STATION_GUARD
+                                if (high_mae_guard and edge_yes >= self.manifest.min_edge - _EPS)
+                                else R_BELOW_EDGE
+                            )
+                            skip_detail = {"edge": edge_yes, "required_edge": eff_req_yes}
 
             # 2) Symmetric BUY NO on overheated buckets (feature flag: enable_buy_no)
             if self.params.enable_buy_no and not prob.is_impossible and "YES" not in held_sides:
-                no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
-                fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
-                req_taker_no_edge = self._required_no_edge(bucket.bucket_id, modal_bucket_ids, is_taker=True)
-                req_maker_no_edge = self._required_no_edge(bucket.bucket_id, modal_bucket_ids, is_taker=False)
-                taker_no = (
-                    self._evaluate_taker_buy(
-                        no_book,
-                        fair_no,
-                        event,
-                        min_price=self.params.min_buy_no_price,
-                        max_price=self.params.max_buy_no_price,
-                        min_net_edge=req_taker_no_edge,
-                    )
-                    if (not in_blackout and not speci_triggered and taker_shrinkage_ok and taker_phase_ok)
-                    else None
-                )
-                if taker_no is not None:
-                    t_lim_no, t_edge_no = taker_no
-                    bucket_cands.append(
-                        _Candidate(
-                            bucket_id=bucket.bucket_id,
-                            label=label_by_bucket.get(bucket.bucket_id, bucket.bucket_id),
-                            token_id=no_book.token_id,
-                            outcome_side="NO",
-                            fair=fair_no,
-                            limit=t_lim_no,
-                            edge=t_edge_no,
-                            model_version=prob.model_version,
-                            post_only=False,
-                        )
-                    )
+                if intraday and self.params.forbid_intraday_buy_no:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = R_INTRADAY_NO_GUARD
+                        skip_detail = {"phase": PHASE_INTRADAY}
                 else:
-                    limit_no = self._passive_buy_limit(
-                        no_book,
-                        fair_no,
-                        allow_spread_inside=self.params.spread_inside_buy_no,
-                    )
-                    if limit_no is not None:
+                    no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
+                    fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
+                    intraday_no_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
+                    effective_max_no_price = (
+                        self.params.lowest_premarket_max_buy_no_price
                         if (
-                            limit_no < self.params.min_buy_no_price - _EPS
-                            or limit_no > self.params.max_buy_no_price + _EPS
-                        ):
-                            if not bucket_cands and skip_reason is None:
-                                skip_reason = R_NO_PRICE_BOUNDS
-                                skip_detail = {
-                                    "limit_no": limit_no,
-                                    "min_buy_no_price": self.params.min_buy_no_price,
-                                    "max_buy_no_price": self.params.max_buy_no_price,
-                                    "fair_no": fair_no,
-                                }
-                        else:
-                            edge_no = calculate_net_edge(fair_no, limit_no, side="BUY", is_maker=True, event=event)
-                            if edge_no >= req_maker_no_edge - _EPS:
-                                bucket_cands.append(
-                                    _Candidate(
-                                        bucket_id=bucket.bucket_id,
-                                        label=label_by_bucket.get(bucket.bucket_id, bucket.bucket_id),
-                                        token_id=no_book.token_id,
-                                        outcome_side="NO",
-                                        fair=fair_no,
-                                        limit=limit_no,
-                                        edge=edge_no,
-                                        model_version=prob.model_version,
-                                    )
-                                )
-                            elif (
-                                bucket.bucket_id in modal_bucket_ids
-                                and edge_no >= self.manifest.min_edge - _EPS
-                                and not bucket_cands
-                                and skip_reason is None
+                            not intraday
+                            and event.polarity == Polarity.LOWEST
+                            and self.params.lowest_premarket_max_buy_no_price is not None
+                        )
+                        else self.params.max_buy_no_price
+                    )
+                    base_req_maker_no_edge = self._required_no_edge(
+                        bucket.bucket_id, modal_bucket_ids, is_taker=False
+                    )
+                    req_taker_no_edge = (
+                        self._required_no_edge(bucket.bucket_id, modal_bucket_ids, is_taker=True)
+                        + station_extra_edge
+                        + intraday_no_extra
+                    )
+                    req_maker_no_edge = base_req_maker_no_edge + station_extra_edge + intraday_no_extra
+                    taker_no = (
+                        self._evaluate_taker_buy(
+                            no_book,
+                            fair_no,
+                            event,
+                            min_price=self.params.min_buy_no_price,
+                            max_price=effective_max_no_price,
+                            min_net_edge=req_taker_no_edge,
+                        )
+                        if (not in_blackout and not speci_triggered and taker_shrinkage_ok and taker_phase_ok)
+                        else None
+                    )
+                    if taker_no is not None:
+                        t_lim_no, t_edge_no = taker_no
+                        bucket_cands.append(
+                            _Candidate(
+                                bucket_id=bucket.bucket_id,
+                                label=label_by_bucket.get(bucket.bucket_id, bucket.bucket_id),
+                                token_id=no_book.token_id,
+                                outcome_side="NO",
+                                fair=fair_no,
+                                limit=t_lim_no,
+                                edge=t_edge_no,
+                                model_version=prob.model_version,
+                                post_only=False,
+                            )
+                        )
+                    else:
+                        quote_min_edge = (
+                            req_maker_no_edge
+                            if self.params.fix_passive_limit_and_modal_quote
+                            else (self.manifest.min_edge + station_extra_edge + intraday_no_extra)
+                        )
+                        if self.params.use_logit_as_edge and no_book.best_bid is not None:
+                            tick_no = resolve_tick_size(no_book, self.params.tick_size)
+                            est_lim_no = min(effective_max_no_price, no_book.best_bid + tick_no)
+                            quote_min_edge = self._effective_logit_edge(quote_min_edge, est_lim_no)
+                        limit_no = self._passive_buy_limit(
+                            no_book,
+                            fair_no,
+                            allow_spread_inside=self.params.spread_inside_buy_no,
+                            min_edge=quote_min_edge,
+                            max_price=effective_max_no_price if self.params.fix_passive_limit_and_modal_quote else None,
+                        )
+                        if limit_no is not None:
+                            if (
+                                limit_no < self.params.min_buy_no_price - _EPS
+                                or limit_no > effective_max_no_price + _EPS
                             ):
-                                skip_reason = R_MODAL_NO_GUARD
+                                if not bucket_cands and skip_reason is None:
+                                    skip_reason = R_NO_PRICE_BOUNDS
+                                    skip_detail = {
+                                        "limit_no": limit_no,
+                                        "min_buy_no_price": self.params.min_buy_no_price,
+                                        "max_buy_no_price": effective_max_no_price,
+                                        "fair_no": fair_no,
+                                    }
+                            else:
+                                edge_no = calculate_net_edge(fair_no, limit_no, side="BUY", is_maker=True, event=event)
+                                eff_req_no = self._effective_logit_edge(req_maker_no_edge, limit_no)
+                                if edge_no >= eff_req_no - _EPS:
+                                    bucket_cands.append(
+                                        _Candidate(
+                                            bucket_id=bucket.bucket_id,
+                                            label=label_by_bucket.get(bucket.bucket_id, bucket.bucket_id),
+                                            token_id=no_book.token_id,
+                                            outcome_side="NO",
+                                            fair=fair_no,
+                                            limit=limit_no,
+                                            edge=edge_no,
+                                            model_version=prob.model_version,
+                                        )
+                                    )
+                                elif (
+                                    intraday_no_extra > _EPS
+                                    and edge_no >= base_req_maker_no_edge + station_extra_edge - _EPS
+                                    and not bucket_cands
+                                    and skip_reason is None
+                                ):
+                                    skip_reason = R_INTRADAY_NO_GUARD
+                                    skip_detail = {
+                                        "edge_no": edge_no,
+                                        "required_edge": req_maker_no_edge,
+                                        "limit_no": limit_no,
+                                        "fair_no": fair_no,
+                                    }
+                                elif (
+                                    high_mae_guard
+                                    and station_extra_edge > _EPS
+                                    and edge_no >= base_req_maker_no_edge - _EPS
+                                    and not bucket_cands
+                                    and skip_reason is None
+                                ):
+                                    skip_reason = R_HIGH_MAE_STATION_GUARD
+                                    skip_detail = {
+                                        "edge_no": edge_no,
+                                        "required_edge": req_maker_no_edge,
+                                        "limit_no": limit_no,
+                                        "fair_no": fair_no,
+                                    }
+                                elif (
+                                    bucket.bucket_id in modal_bucket_ids
+                                    and edge_no >= self.manifest.min_edge - _EPS
+                                    and not bucket_cands
+                                    and skip_reason is None
+                                ):
+                                    skip_reason = R_MODAL_NO_GUARD
+                                    skip_detail = {
+                                        "edge_no": edge_no,
+                                        "required_modal_edge": req_maker_no_edge,
+                                        "limit_no": limit_no,
+                                        "fair_no": fair_no,
+                                    }
+                        elif (
+                            intraday_no_extra > _EPS
+                            and not bucket_cands
+                            and skip_reason is None
+                        ):
+                            base_limit_no = self._passive_buy_limit(
+                                no_book,
+                                fair_no,
+                                allow_spread_inside=self.params.spread_inside_buy_no,
+                                min_edge=self.manifest.min_edge + station_extra_edge,
+                            )
+                            if base_limit_no is not None:
+                                skip_reason = R_INTRADAY_NO_GUARD
                                 skip_detail = {
-                                    "edge_no": edge_no,
-                                    "required_modal_edge": req_maker_no_edge,
-                                    "limit_no": limit_no,
                                     "fair_no": fair_no,
+                                    "best_bid_no": no_book.best_bid,
+                                    "best_ask_no": no_book.best_ask,
+                                    "required_edge": req_maker_no_edge,
+                                }
+                        elif (
+                            high_mae_guard
+                            and station_extra_edge > _EPS
+                            and not bucket_cands
+                            and skip_reason is None
+                        ):
+                            base_limit_no = self._passive_buy_limit(
+                                no_book,
+                                fair_no,
+                                allow_spread_inside=self.params.spread_inside_buy_no,
+                                min_edge=self.manifest.min_edge,
+                            )
+                            if base_limit_no is not None:
+                                skip_reason = R_HIGH_MAE_STATION_GUARD
+                                skip_detail = {
+                                    "fair_no": fair_no,
+                                    "best_bid_no": no_book.best_bid,
+                                    "best_ask_no": no_book.best_ask,
+                                    "required_edge": req_maker_no_edge,
                                 }
 
             if bucket_cands:
@@ -2661,6 +3228,27 @@ class StrategyEngine:
                         yes_px[pos_i] = eff_kelly_px
                     else:
                         no_px[pos_i] = eff_kelly_px
+            bankroll = max(self.manifest.reference_bankroll, _EPS)
+            kelly_cap_usd = (
+                min(self.manifest.max_city_exposure_usd, self.params.max_event_exposure_usd)
+                if (self.params.fix_multi_kelly_event_cap and self.params.max_event_exposure_usd is not None)
+                else self.manifest.max_city_exposure_usd
+            )
+            open_yes_pay: list[float] | None = None
+            open_no_pay: list[float] | None = None
+            open_cost_frac = 0.0
+            if self.params.fix_multi_kelly_event_cap and open_positions_after_fills:
+                open_yes_pay = [0.0] * len(event.buckets)
+                open_no_pay = [0.0] * len(event.buckets)
+                for op in open_positions_after_fills:
+                    pos_i = b_idx_map.get(op.bucket_id)
+                    if pos_i is None or op.shares <= _EPS:
+                        continue
+                    open_cost_frac += max(0.0, op.cost_basis_usd) / bankroll
+                    if op.outcome_side == "YES":
+                        open_yes_pay[pos_i] += op.shares / bankroll
+                    else:
+                        open_no_pay[pos_i] += op.shares / bankroll
             yes_fracs, no_fracs = solve_multi_outcome_kelly(
                 post_probs,
                 yes_px,
@@ -2668,9 +3256,12 @@ class StrategyEngine:
                 kelly_fraction=self.manifest.kelly_fraction,
                 max_total_fraction=min(
                     0.25,
-                    self.manifest.max_city_exposure_usd / max(self.manifest.reference_bankroll, _EPS),
+                    kelly_cap_usd / bankroll,
                 ),
                 model_prob_std=self.params.model_prob_std,
+                open_yes_payouts=open_yes_pay,
+                open_no_payouts=open_no_pay,
+                open_total_cost=open_cost_frac,
             )
             for idx, b in enumerate(event.buckets):
                 multi_kelly_usd[(b.bucket_id, "YES")] = yes_fracs[idx] * self.manifest.reference_bankroll

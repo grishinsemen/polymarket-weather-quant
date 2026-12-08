@@ -656,12 +656,14 @@ class ParquetArchiveStore:
         end_utc: datetime | None = None,
         event_ids: set[str] | None = None,
         max_ticks_per_chunk: int = 360,
+        include_subbar_extremes: bool = False,
     ) -> Iterator[tuple[int, int, list[OrderBookSnapshot]]]:
         """Yield coalesced OrderBookSnapshot chunks aligned to replay tick windows.
 
-        For each tick slice ``ticks[i0:i1]``, only the final snapshot per ``(tick_slot, event_id, bucket_id)``
-        in chronological sort order is materialized as a Pydantic object, preserving exact
-        simulation state while bounding memory to one chunk window.
+        For each tick slice ``ticks[i0:i1]``, materializes the final snapshot per ``(tick_slot, event_id, bucket_id)``
+        in chronological sort order; when ``include_subbar_extremes=True`` (used in ``replay_mode='fast'``),
+        also retains the real sub-bar ``min(best_ask)`` and ``max(best_bid)`` touch snapshots so resting
+        Post-Only maker fills inside 5-minute bars are preserved faithfully without decoding every tick.
         """
         if not ticks:
             return
@@ -671,8 +673,17 @@ class ParquetArchiveStore:
 
         bids_cache: dict[str, list[OrderLevel]] = {}
         asks_cache: dict[str, list[OrderLevel]] = {}
+        meta_cols = (
+            ["event_id", "bucket_id", "token_id", "ingested_at_utc", "best_bid", "best_ask"]
+            if include_subbar_extremes
+            else ["event_id", "bucket_id", "token_id", "ingested_at_utc"]
+        )
 
         for i0 in range(0, len(ticks), step):
+            if len(bids_cache) > 50_000:
+                bids_cache.clear()
+            if len(asks_cache) > 50_000:
+                asks_cache.clear()
             i1 = min(len(ticks), i0 + step)
             chunk_ticks = [_ensure_utc(t) for t in ticks[i0:i1]]
             win_start = _ensure_utc(ticks[i0 - 1]) if i0 > 0 else None
@@ -687,18 +698,17 @@ class ParquetArchiveStore:
                 yield i0, i1, []
                 continue
 
-            raw_rows: list[tuple[datetime, str, str, str, Path, int]] = []
+            raw_rows: list[tuple[datetime, str, str, str, float | None, float | None, Path, int]] = []
             for file_path in overlapping_files:
-                meta = pq.read_table(
-                    file_path,
-                    columns=["event_id", "bucket_id", "token_id", "ingested_at_utc"],
-                )
+                meta = pq.read_table(file_path, columns=meta_cols)
                 if meta.num_rows == 0:
                     continue
                 ev_c = meta.column("event_id").to_pylist()
                 bk_c = meta.column("bucket_id").to_pylist()
                 tk_c = meta.column("token_id").to_pylist()
                 in_c = meta.column("ingested_at_utc").to_pylist()
+                bb_c = meta.column("best_bid").to_pylist() if include_subbar_extremes else None
+                ba_c = meta.column("best_ask").to_pylist() if include_subbar_extremes else None
                 for idx in range(meta.num_rows):
                     ev_val = ev_c[idx]
                     if event_ids is not None and ev_val not in event_ids:
@@ -712,7 +722,18 @@ class ParquetArchiveStore:
                         continue
                     if end_norm is not None and ingested > end_norm:
                         continue
-                    raw_rows.append((ingested, ev_val, bk_c[idx], tk_c[idx], file_path, idx))
+                    raw_rows.append(
+                        (
+                            ingested,
+                            ev_val,
+                            bk_c[idx],
+                            tk_c[idx],
+                            bb_c[idx] if bb_c is not None else None,
+                            ba_c[idx] if ba_c is not None else None,
+                            file_path,
+                            idx,
+                        )
+                    )
 
             if not raw_rows:
                 yield i0, i1, []
@@ -720,16 +741,41 @@ class ParquetArchiveStore:
 
             raw_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
 
-            # Keep only the final snapshot per (tick_slot, event_id, bucket_id) before win_end
             latest_slot_idx: dict[tuple[int, str, str], int] = {}
-            for pos, (ingested, ev_val, bk_val, _tk, _fp, _ridx) in enumerate(raw_rows):
+            min_ask_slot: dict[tuple[int, str, str], tuple[float, int]] = {}
+            max_bid_slot: dict[tuple[int, str, str], tuple[float, int]] = {}
+            for pos, (ingested, ev_val, bk_val, _tk, bb_val, ba_val, _fp, _ridx) in enumerate(raw_rows):
                 slot = bisect_right(chunk_ticks, ingested)
-                latest_slot_idx[(slot, ev_val, bk_val)] = pos
+                s_key = (slot, ev_val, bk_val)
+                latest_slot_idx[s_key] = pos
+                if include_subbar_extremes:
+                    if ba_val is not None:
+                        f_ba = float(ba_val)
+                        prev_a = min_ask_slot.get(s_key)
+                        if prev_a is None or f_ba < prev_a[0]:
+                            min_ask_slot[s_key] = (f_ba, pos)
+                    if bb_val is not None:
+                        f_bb = float(bb_val)
+                        prev_b = max_bid_slot.get(s_key)
+                        if prev_b is None or f_bb > prev_b[0]:
+                            max_bid_slot[s_key] = (f_bb, pos)
 
-            surviving_positions = sorted(latest_slot_idx.values())
+            keep_set: set[int] = set(latest_slot_idx.values())
+            if include_subbar_extremes:
+                for s_key, (f_ba, min_pos) in min_ask_slot.items():
+                    lat_pos = latest_slot_idx[s_key]
+                    lat_ba = raw_rows[lat_pos][5]
+                    if lat_ba is None or f_ba < float(lat_ba) - 1e-6:
+                        keep_set.add(min_pos)
+                for s_key, (f_bb, max_pos) in max_bid_slot.items():
+                    lat_pos = latest_slot_idx[s_key]
+                    lat_bb = raw_rows[lat_pos][4]
+                    if lat_bb is None or f_bb > float(lat_bb) + 1e-6:
+                        keep_set.add(max_pos)
+            surviving_positions = sorted(keep_set)
             wanted_by_file: dict[Path, list[tuple[int, int]]] = defaultdict(list)
             for out_pos, raw_pos in enumerate(surviving_positions):
-                _ts, _ev, _bk, _tk, fp, ridx = raw_rows[raw_pos]
+                _ts, _ev, _bk, _tk, _bb, _ba, fp, ridx = raw_rows[raw_pos]
                 wanted_by_file[fp].append((ridx, out_pos))
 
             chunk_books: list[OrderBookSnapshot | None] = [None] * len(surviving_positions)

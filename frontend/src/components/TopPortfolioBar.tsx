@@ -314,11 +314,18 @@ export function TopPortfolioBar({
                 onChange={(e) => onFilterModelVersion(e.target.value)}
                 className="min-w-0 flex-1 w-full truncate bg-[#0a101b] text-sky-300 border border-[#25324a] rounded px-1.5 py-0.5 text-[11px] font-mono-tabular"
               >
-                {modelVersions.map((m) => (
-                  <option key={m.model_version} value={m.model_version}>
-                    {m.is_active ? `${m.model_version} (LIVE)` : m.model_version}
-                  </option>
-                ))}
+                {modelVersions
+                  .filter(
+                    (m) =>
+                      !Boolean(m.config_json?.ui_hidden) ||
+                      m.is_active ||
+                      m.model_version === selectedModelVersion
+                  )
+                  .map((m) => (
+                    <option key={m.model_version} value={m.model_version}>
+                      {m.is_active ? `${m.model_version} (LIVE)` : m.model_version}
+                    </option>
+                  ))}
               </select>
             </label>
             <label className="flex items-center gap-1.5 min-w-0 text-[10px] text-slate-500 uppercase">
@@ -329,11 +336,18 @@ export function TopPortfolioBar({
                 onChange={(e) => onFilterStrategyVersion(e.target.value)}
                 className="min-w-0 flex-1 w-full truncate bg-[#0a101b] text-amber-300 border border-[#25324a] rounded px-1.5 py-0.5 text-[11px] font-mono-tabular"
               >
-                {strategyVersions.map((s) => (
-                  <option key={s.strategy_version} value={s.strategy_version}>
-                    {s.is_active ? `${s.strategy_version} (LIVE)` : s.strategy_version}
-                  </option>
-                ))}
+                {strategyVersions
+                  .filter(
+                    (s) =>
+                      !Boolean(s.config_json?.ui_hidden) ||
+                      s.is_active ||
+                      s.strategy_version === selectedStrategyVersion
+                  )
+                  .map((s) => (
+                    <option key={s.strategy_version} value={s.strategy_version}>
+                      {s.is_active ? `${s.strategy_version} (LIVE)` : s.strategy_version}
+                    </option>
+                  ))}
               </select>
             </label>
           </div>

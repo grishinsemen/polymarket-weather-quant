@@ -18,6 +18,7 @@ from weather_quant.archive.parquet_store import ParquetArchiveStore
 from weather_quant.clob.orderbook_ws import ClobOrderBookStream
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, OrderBookSnapshot, Polarity, WeatherEvent
+from weather_quant.feeds.direct_nwp import DirectNwpShadowFeed, should_refresh_station_ensemble
 from weather_quant.feeds.hub import ExternalMosFeedHub, apply_date_mos_anchors
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
@@ -55,6 +56,7 @@ class AutonomousRuntime:
         ensemble_refresh_minutes: int = 180,
         max_ensemble_fetches_per_cycle: int = 4,
         ensemble_stagger_max_minutes: int = 30,
+        enable_cycle_aware_ensemble_refresh: bool = False,
         metar_shift_threshold_c: float = 1.5,
         stale_feed_alert_seconds: int = 120,
         metar_poll_interval_seconds: int = 20,
@@ -64,6 +66,7 @@ class AutonomousRuntime:
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
         self.max_ensemble_fetches_per_cycle = max(1, int(max_ensemble_fetches_per_cycle))
         self.ensemble_stagger_max_minutes = max(0, int(ensemble_stagger_max_minutes))
+        self.enable_cycle_aware_ensemble_refresh = bool(enable_cycle_aware_ensemble_refresh)
         self.metar_shift_threshold_c = metar_shift_threshold_c
         self.stale_feed_alert_seconds = stale_feed_alert_seconds
         self.metar_poll_interval_seconds = max(0, int(metar_poll_interval_seconds))
@@ -196,6 +199,16 @@ class AutonomousRuntime:
             self.app.state.shadow_feed_hub = hub
         return hub
 
+    def _get_direct_nwp_shadow_feed(self) -> DirectNwpShadowFeed:
+        feed = getattr(self.app.state, "direct_nwp_shadow_feed", None)
+        if not isinstance(feed, DirectNwpShadowFeed):
+            db: Database = self.app.state.db
+            clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+            is_live = db.db_path != ":memory:"
+            feed = DirectNwpShadowFeed(clock=clock, enabled=is_live)
+            self.app.state.direct_nwp_shadow_feed = feed
+        return feed
+
     async def _get_strategy_engine(self) -> StrategyEngine:
         engine: StrategyEngine | None = getattr(self.app.state, "strategy_engine", None)
         if engine is None:
@@ -313,6 +326,26 @@ class AutonomousRuntime:
         offset_min = digest[0] % (stagger_cap + 1)
         return timedelta(minutes=self.ensemble_refresh_minutes + offset_min)
 
+    def _is_station_ensemble_due(
+        self,
+        event: WeatherEvent,
+        cached: EnsembleSnapshot,
+        now_utc: datetime,
+        active_events: list[WeatherEvent],
+    ) -> bool:
+        if not _ensemble_covers_event_date(cached, event):
+            return True
+        if not self.enable_cycle_aware_ensemble_refresh or self.ensemble_refresh_minutes < 45:
+            age = ensure_utc(now_utc) - ensure_utc(cached.fetched_at_utc)
+            return age >= self._station_refresh_interval(event.station.icao)
+        return should_refresh_station_ensemble(
+            station=event.station,
+            last_fetched_utc=cached.fetched_at_utc,
+            now_utc=now_utc,
+            active_events=active_events,
+            far_premarket_ttl_minutes=float(self.ensemble_refresh_minutes),
+        )
+
     def _select_due_ensemble_stations(
         self,
         active_events: list[WeatherEvent],
@@ -328,8 +361,7 @@ class AutonomousRuntime:
             if cached is None:
                 candidates[icao] = None
                 continue
-            age = ensure_utc(now_utc) - ensure_utc(cached.fetched_at_utc)
-            if age >= self._station_refresh_interval(icao) or not _ensemble_covers_event_date(cached, event):
+            if self._is_station_ensemble_due(event, cached, now_utc, active_events):
                 candidates[icao] = ensure_utc(cached.fetched_at_utc)
         if not candidates:
             return set()
@@ -349,7 +381,9 @@ class AutonomousRuntime:
         *,
         mos_hub: ExternalMosFeedHub | None = None,
         shadow_hub: ShadowModelFeedHub | None = None,
+        direct_nwp_feed: DirectNwpShadowFeed | None = None,
         station_active_dates: list[Any] | None = None,
+        active_events: list[WeatherEvent] | None = None,
         allow_network_fetch: bool = True,
         inter_fetch_delay_seconds: float = 0.0,
     ) -> EnsembleSnapshot | None:
@@ -357,10 +391,13 @@ class AutonomousRuntime:
         target_dates = station_active_dates or [event.local_date]
         cached = self._ensemble_cache.get(icao)
         if cached is not None:
-            age = ensure_utc(now_utc) - ensure_utc(cached.fetched_at_utc)
-            if age < self._station_refresh_interval(icao) and _ensemble_covers_event_date(
-                cached, event
-            ):
+            is_due = self._is_station_ensemble_due(
+                event,
+                cached,
+                ensure_utc(now_utc),
+                active_events if active_events is not None else [event],
+            )
+            if not is_due:
                 prev_shadow_ts = ((cached.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 event_snap = (
                     cached
@@ -378,6 +415,13 @@ class AutonomousRuntime:
                 if shadow_hub is not None:
                     event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
                     self._ensemble_cache[icao] = event_snap
+                if direct_nwp_feed is not None:
+                    direct_payload = await direct_nwp_feed.get_shadow_payload(event.station)
+                    if direct_payload:
+                        merged_meta = dict(event_snap.metadata or {})
+                        merged_meta["direct_nwp"] = direct_payload
+                        event_snap = event_snap.model_copy(update={"metadata": merged_meta})
+                        self._ensemble_cache[icao] = event_snap
                 new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 shadow_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
                 if shadow_updated:
@@ -445,6 +489,12 @@ class AutonomousRuntime:
                 )
             if shadow_hub is not None:
                 snap = await shadow_hub.enrich_ensemble(snap, event.station)
+            if direct_nwp_feed is not None:
+                direct_payload = await direct_nwp_feed.get_shadow_payload(event.station)
+                if direct_payload:
+                    merged_meta = dict(snap.metadata or {})
+                    merged_meta["direct_nwp"] = direct_payload
+                    snap = snap.model_copy(update={"metadata": merged_meta})
             self._ensemble_cache[icao] = snap
             self._archived_ensemble_keys.add(
                 (icao, ensure_utc(snap.fetched_at_utc).isoformat())
@@ -620,6 +670,7 @@ class AutonomousRuntime:
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
+            direct_nwp_feed = self._get_direct_nwp_shadow_feed()
 
             # Build per-event station bias and cross-station hierarchical global bias pool by polarity
             event_metars_cache: dict[str, list[MetarObservation]] = {}
@@ -672,7 +723,9 @@ class AutonomousRuntime:
                     now_utc,
                     mos_hub=mos_hub,
                     shadow_hub=shadow_hub,
+                    direct_nwp_feed=direct_nwp_feed,
                     station_active_dates=active_dates_by_icao.get(ev_icao),
+                    active_events=active_events,
                     allow_network_fetch=can_fetch_here,
                     inter_fetch_delay_seconds=delay_sec,
                 )
@@ -1010,6 +1063,7 @@ class AutonomousRuntime:
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
+            direct_nwp_feed = self._get_direct_nwp_shadow_feed()
             fetcher = self._get_ensemble_fetcher()
             hist_ensembles = self._hist_ensembles_cache
             if not hist_ensembles:
