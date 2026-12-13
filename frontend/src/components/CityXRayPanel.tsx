@@ -351,6 +351,20 @@ export function CityXRayPanel({
     shares: p.shares,
     costBasisUsd: p.cost_basis_usd,
   }));
+  const selectedEventOrders = unifiedOrders.filter(
+    (item) =>
+      item.eventId === xray.event.event_id &&
+      item.stationIcao === selectedIcao &&
+      item.targetDate === selectedDate,
+  );
+  const orderMarkers = selectedEventOrders.map((item) => ({
+    orderId: item.order.order_id,
+    bucketLabel: item.bucketLabel,
+    side: item.order.side,
+    outcomeSide: item.outcomeSide,
+    limitPrice: item.order.limit_price,
+    sizeUsd: item.order.size_usd,
+  }));
 
   return (
     <section
@@ -660,7 +674,7 @@ export function CityXRayPanel({
                             data-testid={`bucket-pos-badge-${b.bucket_id}`}
                             className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700"
                           >
-                            POS {sidePrefix}{bucketPos.shares.toFixed(0)}sh / ${bucketPos.cost_basis_usd.toFixed(2)}
+                            POS {sidePrefix}{fmtPrice(bucketPos.avg_entry_price)} / ${bucketPos.cost_basis_usd.toFixed(2)}
                           </span>
                         );
                       })()}
@@ -681,6 +695,7 @@ export function CityXRayPanel({
         nowMs={effectiveNowMs}
         latestMetarTempInUnit={latestMetarTempInUnit}
         positionMarkers={positionMarkers}
+        orderMarkers={orderMarkers}
       />
 
       <div className="space-y-4">
@@ -891,41 +906,6 @@ export function CityXRayPanel({
           })()}
         </div>
 
-        <div className="rounded border border-[#1c2638] bg-[#0a101b] p-3">
-          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-2">
-            Structured Decision Audit Log ({xray.audit_log.length})
-          </h3>
-          {xray.audit_log.length === 0 ? (
-            <p className="text-xs text-slate-500">No strategy audit records for this filter.</p>
-          ) : (
-            <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
-              {xray.audit_log.map((entry) => (
-                <div
-                  key={entry.audit_id}
-                  className="rounded bg-[#0f1726] border border-[#1c2638] px-2.5 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <span className="font-mono-tabular font-semibold text-amber-300">
-                      {entry.decision}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {entry.reason_codes.map((code) => (
-                        <span
-                          key={code}
-                          className="font-mono-tabular text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700"
-                        >
-                          {code}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-slate-400 mt-1">{entry.explanation}</p>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
         {(() => {
           const currentPairClosed =
             selectedModelVersion && selectedStrategyVersion
@@ -1079,6 +1059,41 @@ export function CityXRayPanel({
             </div>
           );
         })()}
+
+        <div className="rounded border border-[#1c2638] bg-[#0a101b] p-3">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-2">
+            Structured Decision Audit Log ({xray.audit_log.length})
+          </h3>
+          {xray.audit_log.length === 0 ? (
+            <p className="text-xs text-slate-500">No strategy audit records for this filter.</p>
+          ) : (
+            <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+              {xray.audit_log.map((entry) => (
+                <div
+                  key={entry.audit_id}
+                  className="rounded bg-[#0f1726] border border-[#1c2638] px-2.5 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="font-mono-tabular font-semibold text-amber-300">
+                      {entry.decision}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {entry.reason_codes.map((code) => (
+                        <span
+                          key={code}
+                          className="font-mono-tabular text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700"
+                        >
+                          {code}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">{entry.explanation}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </section>
   );

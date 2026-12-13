@@ -17,6 +17,15 @@ export interface PositionEntryMarker {
   costBasisUsd: number;
 }
 
+export interface OrderMarker {
+  orderId: string;
+  bucketLabel: string;
+  side: string;
+  outcomeSide: string;
+  limitPrice: number;
+  sizeUsd: number;
+}
+
 interface EnsembleFanChartProps {
   fan: EnsembleFanSeries;
   stationTimezone?: string;
@@ -25,6 +34,7 @@ interface EnsembleFanChartProps {
   nowMs?: number;
   latestMetarTempInUnit?: number | null;
   positionMarkers?: PositionEntryMarker[];
+  orderMarkers?: OrderMarker[];
 }
 
 function clientToSvgCoords(
@@ -100,6 +110,7 @@ export function EnsembleFanChart({
   nowMs: controlledNowMs,
   latestMetarTempInUnit = null,
   positionMarkers = [],
+  orderMarkers = [],
 }: EnsembleFanChartProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoverPoint, setHoverPoint] = useState<{ x: number; y: number } | null>(null);
@@ -201,12 +212,24 @@ export function EnsembleFanChart({
     })
     .filter((m): m is NonNullable<typeof m> => m !== null);
 
+  const parsedOrderMarkers = orderMarkers
+    .map((order) => {
+      const targetTemp = parseBucketTargetTemp(order.bucketLabel);
+      if (targetTemp === null) return null;
+      return {
+        ...order,
+        targetTemp,
+      };
+    })
+    .filter((o): o is NonNullable<typeof o> => o !== null);
+
   const allVals = [
     ...fan.p10,
     ...fan.p90,
     ...adjustedVals,
     ...fan.metar_points.map((m) => m.temp_c),
     ...parsedMarkers.map((m) => m.targetTemp),
+    ...parsedOrderMarkers.map((m) => m.targetTemp),
     ...(currentTemp !== null ? [currentTemp] : []),
   ];
   const minT = Math.floor(Math.min(...allVals) - 1);
@@ -320,6 +343,15 @@ export function EnsembleFanChart({
     };
   });
 
+  const resolvedOrderMarkers = parsedOrderMarkers.map((order) => {
+    const cy = yForVal(order.targetTemp);
+    return {
+      ...order,
+      cy,
+      tempLabel: `${order.targetTemp.toFixed(1)}°${fan.unit}`,
+    };
+  });
+
   const activeTimeLabelXs: number[] = [
     ...resolvedMarkers.filter((m) => m.isSameChartDay).map((m) => m.timeLabelX),
     ...(showNowIndicator ? [timeLabelX] : []),
@@ -403,6 +435,15 @@ export function EnsembleFanChart({
             <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" />
             METAR
           </span>
+          {resolvedOrderMarkers.length > 0 && (
+            <span
+              data-testid="ensemble-order-legend"
+              className="flex items-center gap-1 text-sky-300"
+            >
+              <span className="inline-block w-3 h-0 border-t border-dashed border-sky-400" />
+              ORDER
+            </span>
+          )}
           {resolvedMarkers.length > 0 && (
             <span
               data-testid="ensemble-entry-legend"
@@ -544,6 +585,39 @@ export function EnsembleFanChart({
             </text>
           );
         })}
+
+        {resolvedOrderMarkers.map((m) => (
+          <g key={`order-${m.orderId}`} data-testid={`ensemble-order-marker-${m.orderId}`}>
+            <line
+              data-testid={`ensemble-order-line-${m.orderId}`}
+              x1={padL}
+              x2={width - padR}
+              y1={m.cy}
+              y2={m.cy}
+              stroke="#38bdf8"
+              strokeWidth={1}
+              strokeOpacity={0.75}
+              strokeDasharray="3 3"
+            />
+            <rect
+              x={2}
+              y={m.cy - 6.5}
+              width={padL - 5}
+              height={13}
+              rx={2}
+              fill="#0a101b"
+            />
+            <text
+              data-testid={`ensemble-order-temp-${m.orderId}`}
+              x={padL - 6}
+              y={m.cy + 3}
+              textAnchor="end"
+              className="fill-sky-400 text-[10px] font-semibold font-mono-tabular"
+            >
+              {m.tempLabel}
+            </text>
+          </g>
+        ))}
 
         {resolvedMarkers.map((m) => (
           <g key={`entry-${m.positionId}`} data-testid={`ensemble-position-marker-${m.positionId}`}>

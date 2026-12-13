@@ -1412,7 +1412,15 @@ class ParquetArchiveStore:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
             file_path = part_dir / f"part-{stamp}-{uuid4().hex[:8]}.parquet"
             table = pa.Table.from_pylist(rows, schema=schema)
-            pq.write_table(table, file_path, compression="zstd", compression_level=3)
+            # Atomic publish: write to a hidden .tmp (invisible to *.parquet globs), then swap in,
+            # so a crash/restart mid-write can never leave a footer-less corrupt part file.
+            tmp_path = part_dir / f".{file_path.name}.tmp"
+            try:
+                pq.write_table(table, tmp_path, compression="zstd", compression_level=3)
+                os.replace(tmp_path, file_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
             written.append(file_path)
         return written
 

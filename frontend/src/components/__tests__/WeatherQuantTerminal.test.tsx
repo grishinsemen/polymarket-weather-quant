@@ -1058,9 +1058,9 @@ describe("WeatherQuantTerminal", () => {
 
     // Locked $ strictly equals sum of open positions cost_basis for EDDM Nov 26 ($2.46)
     expect(screen.getByTestId("xray-locked-usd")).toHaveTextContent("Locked $2.46");
-    // Bucket table has POS badge ONLY for Nov 26's -1°C bucket (b4) with shares / dollar stake
+    // Bucket table has POS badge ONLY for Nov 26's -1°C bucket (b4) with entry cents / dollar stake
     expect(screen.getByTestId("bucket-pos-badge-evt-eddm-26-b4")).toHaveTextContent(
-      "POS 9sh / $2.46",
+      "POS 26¢ / $2.46",
     );
     expect(screen.queryByTestId("bucket-pos-badge-evt-eddm-26-b5")).not.toBeInTheDocument();
 
@@ -1281,6 +1281,12 @@ describe("WeatherQuantTerminal", () => {
     );
 
     expect(screen.getByTestId("ensemble-entry-legend")).toHaveTextContent("ENTRY");
+    expect(screen.getByTestId("ensemble-order-legend")).toHaveTextContent("ORDER");
+    expect(screen.getByTestId("ensemble-order-line-ord-evt-rksi-5")).toHaveAttribute(
+      "stroke",
+      "#38bdf8",
+    );
+    expect(screen.getByTestId("ensemble-order-temp-ord-evt-rksi-5")).toHaveTextContent("11.0°C");
     expect(screen.queryByTestId("ensemble-position-opened-panel")).not.toBeInTheDocument();
     expect(screen.getByTestId("ensemble-position-line-pos-evt-rksi-6")).toBeInTheDocument();
     // Opened on the same local date (2026-11-26 03:20 KST) -> pink dot, drop line, and pink time label
