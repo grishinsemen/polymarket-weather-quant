@@ -1275,6 +1275,21 @@ def v6_3_4b_m4_multi_kelly_strict_manifest(created_at_utc: datetime | None = Non
     )
 
 
+def v6_3_4b_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return canonical V6.3.4b ``kelly-multi-strict-v6.3.4b`` (proven F4 outer-flank winner on 10d 5m replay)."""
+    f4 = v6_3_4b_f4_multi_kelly_strict_manifest(created_at_utc)
+    return f4.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.3.4b",
+            "description": (
+                "V6.3.4b Flank Selectivity (canonical F4 winner): V6.3.4a (40% reserve) + blocks market modal bucket "
+                "(dist>=1 on LOWEST/OTHER_INTL, dist>=2 & |μ_mod-μ_mkt|<=0.8C on US/EU HIGHEST) "
+                "with premarket FLB BUY NO cap 0.88 for outer flanks"
+            ),
+        }
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------
