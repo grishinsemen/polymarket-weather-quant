@@ -118,7 +118,12 @@ class _BookState:
     tick_size: float | None = None
     updated_at_utc: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
-    def to_snapshot(self, *, is_stale: bool) -> OrderBookSnapshot:
+    def to_snapshot(
+        self,
+        *,
+        is_stale: bool,
+        ingested_at_utc: datetime | None = None,
+    ) -> OrderBookSnapshot:
         top_bids = [
             OrderLevel(price=price, size=size)
             for price, size in sorted(self.bids.items(), key=lambda kv: kv[0], reverse=True)[:TOP_DEPTH_LEVELS]
@@ -152,7 +157,7 @@ class _BookState:
             midpoint=midpoint,
             spread=spread,
             tick_size=self.tick_size,
-            ingested_at_utc=self.updated_at_utc,
+            ingested_at_utc=self.updated_at_utc if ingested_at_utc is None else ingested_at_utc,
             is_stale=is_stale,
         )
 
@@ -184,6 +189,7 @@ class ClobOrderBookStream:
         resync_books_fn: ResyncBooksFn | None = None,
         clock: Clock | None = None,
         stale_threshold_seconds: float = 30.0,
+        max_quiet_book_age_seconds: float = 600.0,
         ping_interval_seconds: float = 10.0,
         reconnect_delay_seconds: float = 1.0,
         max_reconnect_delay_seconds: float = 30.0,
@@ -194,6 +200,7 @@ class ClobOrderBookStream:
         self._resync_books_fn = resync_books_fn
         self.clock: Clock = clock or SystemClock()
         self.stale_threshold_seconds = stale_threshold_seconds
+        self.max_quiet_book_age_seconds = max(stale_threshold_seconds, float(max_quiet_book_age_seconds))
         self.ping_interval_seconds = ping_interval_seconds
         self.reconnect_delay_seconds = reconnect_delay_seconds
         self.max_reconnect_delay_seconds = max_reconnect_delay_seconds
@@ -204,6 +211,7 @@ class ClobOrderBookStream:
         self._events: dict[str, WeatherEvent] = {}
         self._books: dict[str, _BookState] = {}
         self._subscribed_tokens: set[str] = set()
+        self._ws_connected: bool = False
         self._subscription_changed = asyncio.Event()
         self._reconnect_requested = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -242,6 +250,32 @@ class ClobOrderBookStream:
     def get_event(self, event_id: str) -> WeatherEvent | None:
         return self._events.get(event_id)
 
+    def _effective_fresh_timestamp(
+        self,
+        token_id: str,
+        book: _BookState,
+        ref_now: datetime,
+        threshold: float,
+    ) -> datetime:
+        """Return effective freshness timestamp combining per-token update and live WS heartbeat.
+
+        When the WebSocket session is actively connected, subscribed to ``token_id``, and
+        receiving frames (e.g. PONG heartbeats or sibling token deltas) within ``threshold``,
+        a quiet book whose state has not changed remains fresh up to ``max_quiet_book_age_seconds``.
+        """
+        book_ts = _ensure_utc(book.updated_at_utc)
+        if (
+            self._ws_connected
+            and token_id in self._subscribed_tokens
+            and self.last_ws_message_at_utc is not None
+        ):
+            ws_ts = _ensure_utc(self.last_ws_message_at_utc)
+            ws_age = (ref_now - ws_ts).total_seconds()
+            book_age = (ref_now - book_ts).total_seconds()
+            if ws_age <= threshold and book_age <= self.max_quiet_book_age_seconds:
+                return max(book_ts, ws_ts)
+        return book_ts
+
     def is_stale(
         self,
         token_id: str,
@@ -258,7 +292,8 @@ class ClobOrderBookStream:
             if stale_threshold_seconds is None
             else stale_threshold_seconds
         )
-        age = (ref_now - _ensure_utc(book.updated_at_utc)).total_seconds()
+        eff_ts = self._effective_fresh_timestamp(token_id, book, ref_now, threshold)
+        age = (ref_now - eff_ts).total_seconds()
         return age > threshold
 
     def stale_token_ids(
@@ -289,7 +324,10 @@ class ClobOrderBookStream:
         for tid in targets:
             book = self._books.get(tid)
             if book is not None:
-                ages.append(max(0.0, (ref_now - _ensure_utc(book.updated_at_utc)).total_seconds()))
+                eff_ts = self._effective_fresh_timestamp(
+                    tid, book, ref_now, self.stale_threshold_seconds
+                )
+                ages.append(max(0.0, (ref_now - eff_ts).total_seconds()))
         return max(ages) if ages else None
 
     def request_reconnect(self) -> None:
@@ -313,12 +351,15 @@ class ClobOrderBookStream:
         book = self._books.get(token_id)
         if book is None:
             return None
-        stale = self.is_stale(
-            token_id,
-            now=now,
-            stale_threshold_seconds=stale_threshold_seconds,
+        ref_now = _ensure_utc(now) if now is not None else _ensure_utc(self.clock.now())
+        threshold = (
+            self.stale_threshold_seconds
+            if stale_threshold_seconds is None
+            else stale_threshold_seconds
         )
-        return book.to_snapshot(is_stale=stale)
+        eff_ts = self._effective_fresh_timestamp(token_id, book, ref_now, threshold)
+        stale = (ref_now - eff_ts).total_seconds() > threshold
+        return book.to_snapshot(is_stale=stale, ingested_at_utc=eff_ts)
 
     def list_snapshots(
         self,
@@ -659,6 +700,7 @@ class ClobOrderBookStream:
         self._subscribed_tokens.clear()
         self._reconnect_requested.clear()
         await self._send_subscribe(ws)
+        self._ws_connected = True
         session_done = asyncio.Event()
         ping_task = asyncio.create_task(self._ping_loop(ws, session_done))
         try:
@@ -712,6 +754,7 @@ class ClobOrderBookStream:
                     if not self._stop_event.is_set():
                         await self._send_subscribe(ws)
         finally:
+            self._ws_connected = False
             session_done.set()
             if not ping_task.done():
                 ping_task.cancel()
