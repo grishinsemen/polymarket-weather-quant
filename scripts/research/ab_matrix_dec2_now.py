@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend" / "src"))
 
 from weather_quant.archive.parquet_store import ParquetArchiveStore
@@ -29,8 +29,10 @@ from weather_quant.strategy.engine import (
     v6_3_2_multi_kelly_strict_manifest,
     v6_3_3_multi_kelly_strict_manifest,
     v6_3_4_multi_kelly_strict_manifest,
+    v6_3_4a_multi_kelly_strict_manifest,
     v6_3_5_multi_kelly_strict_manifest,
     v6_3_6_multi_kelly_strict_manifest,
+    v6_3_6a_multi_kelly_strict_manifest,
     v6_3_7_multi_kelly_strict_manifest,
     v6_3_8_multi_kelly_strict_manifest,
     v6_4_0_multi_kelly_strict_manifest,
@@ -116,12 +118,16 @@ async def main() -> None:
         "kelly-multi-strict-v6.3.3": v633,
         "v6.3.4": v634,
         "kelly-multi-strict-v6.3.4": v634,
+        "v6.3.4a": v6_3_4a_multi_kelly_strict_manifest(end_utc),
+        "kelly-multi-strict-v6.3.4a": v6_3_4a_multi_kelly_strict_manifest(end_utc),
         "v6.3.4-nointra70": v634_no_intra_70,
         "v6.3.4-extra4c75": v634_extra4c_75,
         "v6.3.5": v6_3_5_multi_kelly_strict_manifest(end_utc),
         "kelly-multi-strict-v6.3.5": v6_3_5_multi_kelly_strict_manifest(end_utc),
         "v6.3.6": v6_3_6_multi_kelly_strict_manifest(end_utc),
         "kelly-multi-strict-v6.3.6": v6_3_6_multi_kelly_strict_manifest(end_utc),
+        "v6.3.6a": v6_3_6a_multi_kelly_strict_manifest(end_utc),
+        "kelly-multi-strict-v6.3.6a": v6_3_6a_multi_kelly_strict_manifest(end_utc),
         "v6.3.7": v6_3_7_multi_kelly_strict_manifest(end_utc),
         "kelly-multi-strict-v6.3.7": v6_3_7_multi_kelly_strict_manifest(end_utc),
         "v6.3.8": v6_3_8_multi_kelly_strict_manifest(end_utc),

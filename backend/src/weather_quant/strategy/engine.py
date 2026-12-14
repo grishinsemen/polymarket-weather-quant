@@ -1096,6 +1096,74 @@ def v6_3_8_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
     )
 
 
+def v6_3_4a_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.4a ``kelly-multi-strict-v6.3.4a``: V6.3.4 + anti-fishing, <=24h premarket lead, reprice/SELL hygiene & smart early exit (40% reserve)."""
+    v6_3_4_cfg = dict(v6_3_4_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.4a",
+        description=(
+            "V6.3.4a Execution Hygiene: V6.3.4 (40% reserve) + reprice param fix & 3-tick SELL hysteresis, "
+            "two-sided <=15c NO book filter (anti-fishing), <=24h premarket lead cap (no D+2), "
+            "and smart EARLY_EXIT_METAR_EROSION (>=fair floor & no HIGHEST exit before 09:00 local)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_4_cfg,
+            "fix_reprice_pass_params": True,
+            "exit_reprice_hysteresis_ticks": 3,
+            "require_two_sided_buy_no": True,
+            "max_buy_no_spread": 0.15,
+            "max_premarket_lead_hours": 24.0,
+            "early_exit_min_fair_floor": True,
+            "early_exit_min_local_hour_highest": 9.0,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_6a_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.6a ``kelly-multi-strict-v6.3.6a``: V6.3.6 + anti-fishing, <=24h premarket lead, reprice/SELL hygiene & smart early exit (40% reserve)."""
+    v6_3_6_cfg = dict(v6_3_6_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.6a",
+        description=(
+            "V6.3.6a Execution Hygiene: V6.3.6 (40% reserve) + reprice param fix & 3-tick SELL hysteresis, "
+            "two-sided <=15c NO book filter (anti-fishing), <=24h premarket lead cap (no D+2), "
+            "and smart EARLY_EXIT_METAR_EROSION (>=fair floor & no HIGHEST exit before 09:00 local)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **v6_3_6_cfg,
+            "fix_reprice_pass_params": True,
+            "exit_reprice_hysteresis_ticks": 3,
+            "require_two_sided_buy_no": True,
+            "max_buy_no_spread": 0.15,
+            "max_premarket_lead_hours": 24.0,
+            "early_exit_min_fair_floor": True,
+            "early_exit_min_local_hour_highest": 9.0,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------

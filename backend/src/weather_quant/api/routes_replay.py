@@ -145,6 +145,8 @@ _REASON_EXPLANATIONS: dict[str, str] = {
     "SPECI_ADVERSE_SELECTION_CANCEL": "Cancelled passive BUY / blocked entries after SPECI rapid temperature jump alert.",
     "ANOMALY_DIVERGENCE_KILL_SWITCH": "Skipped entry because unshrunk model probability diverged abnormally from two-sided market midpoint.",
     "POST_ONLY_WOULD_CROSS": "Post-Only Maker Order rejected because limit price would cross opposing spread.",
+    "WIDE_SPREAD_OR_ONE_SIDED_NO": "Skipped or cancelled passive BUY NO on one-sided or wide-spread NO book to avoid unfillable fishing orders.",
+    "PREMARKET_LEAD_TOO_FAR": "Skipped premarket entry because hours until local event day exceeded max_premarket_lead_hours (D+2 guard).",
 }
 
 
