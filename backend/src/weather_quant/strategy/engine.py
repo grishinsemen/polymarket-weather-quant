@@ -47,6 +47,11 @@ from weather_quant.domain.models import (
     WeatherEvent,
 )
 from weather_quant.domain.ports import OrderExecutorPort
+from weather_quant.probability.engine import bucket_effective_bounds_c
+from weather_quant.probability.student_t_emos import (
+    map_student_t_cdf_to_probabilities,
+    region_of_station,
+)
 from weather_quant.storage.database import Database
 
 PHASE_PREMARKET = "PREMARKET_ENTRY"
@@ -234,6 +239,8 @@ R_INTRADAY_NO_GUARD = "INTRADAY_BUY_NO_ADVERSE_SELECTION_GUARD"
 R_WIDE_SPREAD_NO = "WIDE_SPREAD_OR_ONE_SIDED_NO"
 R_PREMARKET_LEAD_TOO_FAR = "PREMARKET_LEAD_TOO_FAR"
 R_CLUSTER_CAP = "SYNOPTIC_CLUSTER_CAP"
+R_BUY_NO_TOO_CLOSE_TO_MODE = "BUY_NO_TOO_CLOSE_TO_MARKET_MODE"
+R_BUY_NO_CENTER_DISAGREEMENT = "BUY_NO_CENTER_DISAGREEMENT"
 
 SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
     "KLGA": "US_EAST",
@@ -427,6 +434,11 @@ class StrategyParams(BaseModel):
     cheap_flb_min_buy_no_price: float = 0.15
     cheap_flb_max_hours_to_peak: float = 12.0
     cheap_flb_min_edge: float = 0.08
+    # Patch B: BUY NO market-mode distance guard, center disagreement gate & premarket μ-anchoring (all default None)
+    min_buy_no_dist_from_market_mode_by_segment: dict[str, int] | None = None
+    max_buy_no_center_disagreement_c_by_segment: dict[str, float] | None = None
+    buy_no_market_center_anchor_by_segment: dict[str, float] | None = None
+    buy_no_market_center_anchor_nu: float = 6.0
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -1158,6 +1170,105 @@ def v6_3_6a_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) 
             "max_premarket_lead_hours": 24.0,
             "early_exit_min_fair_floor": True,
             "early_exit_min_local_hour_highest": 9.0,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_4b_f1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.4b-F1 ``kelly-multi-strict-v6.3.4b-f1``: V6.3.4a + block BUY NO on market modal bucket (dist>=1)."""
+    base_cfg = dict(v6_3_4a_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.4b-f1",
+        description=(
+            "V6.3.4b-F1 Mode Guard: V6.3.4a + blocks BUY NO directly on the market modal bucket (dist>=1) "
+            "while preserving the 45-70c maker band and intraday exits"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **base_cfg,
+            "min_buy_no_dist_from_market_mode_by_segment": {"ALL": 1},
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_4b_f4_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.4b-F4 ``kelly-multi-strict-v6.3.4b-f4``: V6.3.4a + US/EU outer flanks (dist>=2, |Δμ|<=0.8C) & LOWEST/INTL dist>=1."""
+    base_cfg = dict(v6_3_4a_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.4b-f4",
+        description=(
+            "V6.3.4b-F4 Flank Selectivity: V6.3.4a + blocks market mode (dist>=1 on LOWEST/INTL, "
+            "dist>=2 & |μ_mod-μ_mkt|<=0.8C on US/EU HIGHEST) with premarket FLB cap 0.88 for outer flanks"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **base_cfg,
+            "min_buy_no_dist_from_market_mode_by_segment": {
+                "US_HIGHEST": 2,
+                "EU_HIGHEST": 2,
+                "OTHER_INTL_HIGHEST": 1,
+                "LOWEST": 1,
+            },
+            "max_buy_no_center_disagreement_c_by_segment": {
+                "US_HIGHEST": 0.8,
+                "EU_HIGHEST": 0.8,
+            },
+            "premarket_flb_max_buy_no_price": 0.88,
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v6_3_4b_m4_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.3.4b-M4 ``kelly-multi-strict-v6.3.4b-m4``: V6.3.4a + US/EU market-center μ-anchor (preserving σ) & dist>=1."""
+    base_cfg = dict(v6_3_4a_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.3.4b-m4",
+        description=(
+            "V6.3.4b-M4 Center-Anchored Flanks: V6.3.4a + premarket BUY NO center μ anchored to market on "
+            "US/EU HIGHEST (1.0) and OTHER_INTL (0.25) with LOWEST untouched (0.0), preserving σ_model, "
+            "blocking market modal bucket (dist>=1) with premarket FLB cap 0.88"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **base_cfg,
+            "min_buy_no_dist_from_market_mode_by_segment": {"ALL": 1},
+            "buy_no_market_center_anchor_by_segment": {
+                "US_HIGHEST": 1.0,
+                "EU_HIGHEST": 1.0,
+                "OTHER_INTL_HIGHEST": 0.25,
+                "LOWEST": 0.0,
+            },
+            "premarket_flb_max_buy_no_price": 0.88,
         },
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -2732,6 +2843,181 @@ class StrategyEngine:
             total += book.asks[0].price * book.asks[0].size
         return total
 
+    @staticmethod
+    def _event_segment_key(event: WeatherEvent) -> str:
+        if event.polarity == Polarity.LOWEST:
+            return "LOWEST"
+        reg = region_of_station(event.station)
+        if reg == "US":
+            return "US_HIGHEST"
+        if reg == "EU":
+            return "EU_HIGHEST"
+        return "OTHER_INTL_HIGHEST"
+
+    @staticmethod
+    def _lookup_segment_value(
+        mapping: Mapping[str, Any] | None,
+        segment_key: str,
+    ) -> Any:
+        if not mapping:
+            return None
+        if segment_key in mapping:
+            return mapping[segment_key]
+        return mapping.get("ALL")
+
+    def _compute_buy_no_market_context(
+        self,
+        event: WeatherEvent,
+        ordered_buckets: Sequence[Any],
+        raw_fair_by_bucket: Mapping[str, float],
+        prob_by_bucket: Mapping[str, BucketFairProbability],
+        books: Mapping[str, OrderBookSnapshot],
+        now: datetime,
+        *,
+        intraday: bool,
+    ) -> dict[str, Any]:
+        """Compute market modal bucket distance, center disagreement and optional μ-anchored BUY NO fairs.
+
+        No-op (empty dict) unless at least one Patch-B BUY NO flag is enabled.
+        """
+        need_dist = bool(self.params.min_buy_no_dist_from_market_mode_by_segment)
+        need_gap = bool(self.params.max_buy_no_center_disagreement_c_by_segment)
+        need_anchor = bool(self.params.buy_no_market_center_anchor_by_segment) and not intraday
+        if not (need_dist or need_gap or need_anchor) or not ordered_buckets:
+            return {}
+
+        seg_key = self._event_segment_key(event)
+        req_dist_raw = self._lookup_segment_value(
+            self.params.min_buy_no_dist_from_market_mode_by_segment, seg_key
+        )
+        max_gap_raw = self._lookup_segment_value(
+            self.params.max_buy_no_center_disagreement_c_by_segment, seg_key
+        )
+        anchor_alpha_raw = (
+            self._lookup_segment_value(self.params.buy_no_market_center_anchor_by_segment, seg_key)
+            if not intraday
+            else None
+        )
+        req_dist = int(req_dist_raw) if req_dist_raw is not None and int(req_dist_raw) > 0 else None
+        max_gap_c = float(max_gap_raw) if max_gap_raw is not None and float(max_gap_raw) > 0.0 else None
+        anchor_alpha = (
+            max(0.0, min(1.0, float(anchor_alpha_raw)))
+            if anchor_alpha_raw is not None and float(anchor_alpha_raw) > 0.0
+            else 0.0
+        )
+        if req_dist is None and max_gap_c is None and anchor_alpha <= _EPS:
+            return {}
+
+        n_b = len(ordered_buckets)
+        pos_by_id = {b.bucket_id: idx for idx, b in enumerate(ordered_buckets)}
+        mids: list[float | None] = []
+        valid_count = 0
+        mid_sum = 0.0
+        for b in ordered_buckets:
+            bk = books.get(b.bucket_id)
+            if (
+                bk is not None
+                and not self._is_stale(bk, now)
+                and bk.midpoint is not None
+                and bk.best_bid is not None
+                and bk.best_ask is not None
+                and bk.spread is not None
+                and float(bk.spread) <= 0.25 + _EPS
+                and float(bk.midpoint) >= 0.0
+            ):
+                mv_f = float(bk.midpoint)
+                mids.append(mv_f)
+                valid_count += 1
+                mid_sum += mv_f
+            else:
+                mids.append(None)
+
+        min_req_covered = max(3, int(0.60 * n_b))
+        valid_book_dist = valid_count >= min_req_covered and (0.80 - _EPS <= mid_sum <= 1.35 + _EPS)
+
+        mkt_mode_idx: int | None = None
+        if valid_book_dist:
+            mkt_mode_idx = max(
+                (i for i, m in enumerate(mids) if m is not None),
+                key=lambda i: float(mids[i]),  # type: ignore[arg-type]
+            )
+        elif valid_count >= 1:
+            # Fallback mode index for pure mode-distance guard when at least one clear leader exists
+            best_i = max(
+                (i for i, m in enumerate(mids) if m is not None),
+                key=lambda i: float(mids[i]),  # type: ignore[arg-type]
+            )
+            if float(mids[best_i]) >= 0.25 - _EPS:  # type: ignore[arg-type]
+                mkt_mode_idx = best_i
+
+        mu_mkt: float | None = None
+        mu_mod: float | None = None
+        sig_mod: float | None = None
+        anchored_yes_by_bucket: dict[str, float] = {}
+
+        if valid_book_dist and (max_gap_c is not None or anchor_alpha > _EPS):
+            bounds_c = [bucket_effective_bounds_c(b) for b in ordered_buckets]
+            finite_widths = [
+                hi - lo for lo, hi, _ in bounds_c if math.isfinite(lo) and math.isfinite(hi)
+            ]
+            if finite_widths:
+                finite_widths.sort()
+                step_c = finite_widths[len(finite_widths) // 2]
+            else:
+                step_c = 1.0
+            centers_c: list[float] = []
+            for lo, hi, _ in bounds_c:
+                if math.isfinite(lo) and math.isfinite(hi):
+                    centers_c.append(0.5 * (lo + hi))
+                elif math.isfinite(hi):
+                    centers_c.append(hi - 0.5 * step_c)
+                elif math.isfinite(lo):
+                    centers_c.append(lo + 0.5 * step_c)
+                else:
+                    centers_c.append(0.0)
+
+            p_mkt_raw = [max(1e-4, float(m) / mid_sum) if m is not None else 1e-4 for m in mids]
+            s_mkt = sum(p_mkt_raw)
+            p_mkt = [x / s_mkt for x in p_mkt_raw]
+            mu_mkt = sum(p * c for p, c in zip(p_mkt, centers_c))
+
+            p_mod_raw = [
+                max(0.0, float(raw_fair_by_bucket.get(b.bucket_id, 0.0))) for b in ordered_buckets
+            ]
+            s_mod = sum(p_mod_raw)
+            if s_mod > _EPS:
+                p_mod = [x / s_mod for x in p_mod_raw]
+                mu_mod = sum(p * c for p, c in zip(p_mod, centers_c))
+                var_mod = sum(p * ((c - mu_mod) ** 2) for p, c in zip(p_mod, centers_c))
+                sig_mod = math.sqrt(max(0.0, var_mod))
+
+            if anchor_alpha > _EPS and mu_mkt is not None and mu_mod is not None and sig_mod is not None:
+                mu_eff = (1.0 - anchor_alpha) * mu_mod + anchor_alpha * mu_mkt
+                impossible_mask = [
+                    bool(prob_by_bucket.get(b.bucket_id) is not None and prob_by_bucket[b.bucket_id].is_impossible)
+                    for b in ordered_buckets
+                ]
+                anchored_probs = map_student_t_cdf_to_probabilities(
+                    mu_c=mu_eff,
+                    sigma_c=max(0.35, sig_mod),
+                    nu=max(2.5, float(self.params.buy_no_market_center_anchor_nu)),
+                    bounds_c=bounds_c,
+                    impossible_mask=impossible_mask,
+                )
+                for b, ap in zip(ordered_buckets, anchored_probs):
+                    anchored_yes_by_bucket[b.bucket_id] = ap
+
+        return {
+            "segment": seg_key,
+            "pos_by_id": pos_by_id,
+            "mkt_mode_idx": mkt_mode_idx,
+            "req_dist": req_dist,
+            "max_gap_c": max_gap_c,
+            "mu_mkt": mu_mkt,
+            "mu_mod": mu_mod,
+            "anchored_yes_by_bucket": anchored_yes_by_bucket,
+        }
+
     def _is_intraday(self, event: WeatherEvent, metar: MetarObservation | None, now: datetime) -> bool:
         if metar is None or not metar.is_routine or metar.observed_at_utc > now:
             return False
@@ -2826,6 +3112,16 @@ class StrategyEngine:
 
         modal_bucket_ids = self._resolve_modal_bucket_ids(
             event, raw_fair_by_bucket, prob_by_bucket, books, now
+        )
+        ordered_buckets_all = sorted(event.buckets, key=lambda b: b.outcome_index)
+        buy_no_mkt_ctx = self._compute_buy_no_market_context(
+            event,
+            ordered_buckets_all,
+            raw_fair_by_bucket,
+            prob_by_bucket,
+            books,
+            now,
+            intraday=intraday,
         )
 
         close_at = settlement_close_utc(event)
@@ -2939,7 +3235,9 @@ class StrategyEngine:
                 not self._is_stale(book, now) or self.params.enforce_fresh_executor_books
             ):
                 if order.outcome_side == "NO":
-                    eff_fair = 1.0 if prob.is_impossible else (1.0 - prob.fair_probability)
+                    anchored_yes_rest = buy_no_mkt_ctx.get("anchored_yes_by_bucket", {}).get(order.bucket_id)
+                    eff_yes_for_no = anchored_yes_rest if anchored_yes_rest is not None else prob.fair_probability
+                    eff_fair = 1.0 if prob.is_impossible else (1.0 - eff_yes_for_no)
                     intraday_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
                     req_buy_edge = (
                         self._required_no_edge(order.bucket_id, modal_bucket_ids, is_taker=False)
@@ -2951,6 +3249,22 @@ class StrategyEngine:
                     req_buy_edge = self.manifest.min_edge + station_extra_edge
                 req_buy_edge = self._effective_logit_edge(req_buy_edge, order.limit_price)
                 edge = calculate_net_edge(eff_fair, order.limit_price, side="BUY", is_maker=True, event=event)
+                # Patch B: check resting BUY NO against market-mode distance & center disagreement guards
+                resting_no_mode_blocked = False
+                resting_no_center_blocked = False
+                if order.outcome_side == "NO" and buy_no_mkt_ctx:
+                    req_dist_r = buy_no_mkt_ctx.get("req_dist")
+                    mode_idx_r = buy_no_mkt_ctx.get("mkt_mode_idx")
+                    b_pos_r = buy_no_mkt_ctx.get("pos_by_id", {}).get(order.bucket_id)
+                    if req_dist_r is not None and mode_idx_r is not None and b_pos_r is not None:
+                        if abs(b_pos_r - mode_idx_r) < req_dist_r:
+                            resting_no_mode_blocked = True
+                    max_gap_r = buy_no_mkt_ctx.get("max_gap_c")
+                    mu_m_r = buy_no_mkt_ctx.get("mu_mod")
+                    mu_k_r = buy_no_mkt_ctx.get("mu_mkt")
+                    if max_gap_r is not None and mu_m_r is not None and mu_k_r is not None:
+                        if abs(mu_m_r - mu_k_r) > max_gap_r + _EPS:
+                            resting_no_center_blocked = True
                 # Adverse-selection crash guard: cancel if ask collapsed to floor or dropped sharply vs limit.
                 crash_thr = self.params.crash_cancel_ask_threshold
                 drop_ratio = self.params.crash_cancel_drop_ratio
@@ -2978,6 +3292,10 @@ class StrategyEngine:
                 )
                 if is_crash_ask:
                     reasons = [R_CRASH_CANCEL]
+                elif resting_no_mode_blocked:
+                    reasons = [R_BUY_NO_TOO_CLOSE_TO_MODE]
+                elif resting_no_center_blocked:
+                    reasons = [R_BUY_NO_CENTER_DISAGREEMENT]
                 elif edge < req_buy_edge - _EPS:
                     reasons = [R_EDGE_LOST_CANCEL]
                 elif no_book_wide_or_one_sided:
@@ -3328,6 +3646,24 @@ class StrategyEngine:
                         premarket_too_far = True
 
                 no_book: OrderBookSnapshot | None = None
+                mode_dist_blocked = False
+                center_gap_blocked = False
+                b_dist_from_mode: int | None = None
+                if buy_no_mkt_ctx:
+                    req_dist_e = buy_no_mkt_ctx.get("req_dist")
+                    mode_idx_e = buy_no_mkt_ctx.get("mkt_mode_idx")
+                    b_pos_e = buy_no_mkt_ctx.get("pos_by_id", {}).get(bucket.bucket_id)
+                    if mode_idx_e is not None and b_pos_e is not None:
+                        b_dist_from_mode = abs(b_pos_e - mode_idx_e)
+                        if req_dist_e is not None and b_dist_from_mode < req_dist_e:
+                            mode_dist_blocked = True
+                    max_gap_e = buy_no_mkt_ctx.get("max_gap_c")
+                    mu_m_e = buy_no_mkt_ctx.get("mu_mod")
+                    mu_k_e = buy_no_mkt_ctx.get("mu_mkt")
+                    if max_gap_e is not None and mu_m_e is not None and mu_k_e is not None:
+                        if abs(mu_m_e - mu_k_e) > max_gap_e + _EPS:
+                            center_gap_blocked = True
+
                 if intraday and self.params.forbid_intraday_buy_no:
                     if not bucket_cands and skip_reason is None:
                         skip_reason = R_INTRADAY_NO_GUARD
@@ -3336,6 +3672,23 @@ class StrategyEngine:
                     if not bucket_cands and skip_reason is None:
                         skip_reason = R_PREMARKET_LEAD_TOO_FAR
                         skip_detail = {"max_premarket_lead_hours": self.params.max_premarket_lead_hours}
+                elif mode_dist_blocked:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = R_BUY_NO_TOO_CLOSE_TO_MODE
+                        skip_detail = {
+                            "dist_from_market_mode": b_dist_from_mode,
+                            "min_dist": buy_no_mkt_ctx.get("req_dist"),
+                            "segment": buy_no_mkt_ctx.get("segment"),
+                        }
+                elif center_gap_blocked:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = R_BUY_NO_CENTER_DISAGREEMENT
+                        skip_detail = {
+                            "mu_model_c": round(float(buy_no_mkt_ctx["mu_mod"]), 3),
+                            "mu_market_c": round(float(buy_no_mkt_ctx["mu_mkt"]), 3),
+                            "max_gap_c": buy_no_mkt_ctx.get("max_gap_c"),
+                            "segment": buy_no_mkt_ctx.get("segment"),
+                        }
                 else:
                     cand_no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
                     no_book_blocked = (
@@ -3360,7 +3713,11 @@ class StrategyEngine:
                     else:
                         no_book = cand_no_book
                 if no_book is not None:
-                    fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
+                    anchored_yes_entry = buy_no_mkt_ctx.get("anchored_yes_by_bucket", {}).get(bucket.bucket_id)
+                    eff_yes_for_entry_no = (
+                        anchored_yes_entry if anchored_yes_entry is not None else prob.fair_probability
+                    )
+                    fair_no = max(0.0, min(1.0, 1.0 - eff_yes_for_entry_no))
                     intraday_no_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
                     effective_min_no_price = self.params.min_buy_no_price
                     cheap_flb_active = False
