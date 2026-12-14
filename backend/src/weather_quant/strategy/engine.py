@@ -231,6 +231,8 @@ R_STALE_EXIT_CANCEL = "STALE_EXIT_CANCEL_EDGE_RECOVERED"
 R_MODAL_NO_GUARD = "MODAL_BUCKET_NO_GUARD"
 R_HIGH_MAE_STATION_GUARD = "HIGH_MAE_STATION_HIGHEST_GUARD"
 R_INTRADAY_NO_GUARD = "INTRADAY_BUY_NO_ADVERSE_SELECTION_GUARD"
+R_WIDE_SPREAD_NO = "WIDE_SPREAD_OR_ONE_SIDED_NO"
+R_PREMARKET_LEAD_TOO_FAR = "PREMARKET_LEAD_TOO_FAR"
 R_CLUSTER_CAP = "SYNOPTIC_CLUSTER_CAP"
 
 SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
@@ -267,10 +269,23 @@ SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
     "RKSI": "ASIA_NE",
     "RKPK": "ASIA_NE",
     "RJTT": "ASIA_NE",
+    "ZBAA": "ASIA_NE",
+    "ZSQD": "ASIA_NE",
     "ZSPD": "ASIA_NE",
-    "ZGGG": "ASIA_NE",
+    "ZHHH": "ASIA_CN_INLAND",
+    "ZUCK": "ASIA_CN_INLAND",
+    "ZUUU": "ASIA_CN_INLAND",
+    "ZGGG": "ASIA_SE",
+    "ZGSZ": "ASIA_SE",
+    "RCSS": "ASIA_SE",
+    "RPLL": "ASIA_SE",
+    "WMKK": "ASIA_SE",
     "WSSS": "ASIA_SE",
     "RCTP": "ASIA_SE",
+    "OEJN": "MENA",
+    "OPKC": "SOUTH_ASIA",
+    "FACT": "AFRICA_S",
+    "MPMG": "LATAM",
 }
 
 
@@ -400,6 +415,18 @@ class StrategyParams(BaseModel):
     compounding_floor_usd: float = 50.0
     compounding_cap_usd: float = 500.0
     premarket_flb_max_buy_no_price: float | None = None
+    # Points 3 & 4: targeted reprice fix, SELL hysteresis, hygiene ablation & cheap near-term FLB BUY NO
+    fix_reprice_pass_params: bool = False
+    exit_reprice_hysteresis_ticks: int = 0
+    require_two_sided_buy_no: bool = False
+    max_buy_no_spread: float | None = None
+    max_premarket_lead_hours: float | None = None
+    early_exit_min_fair_floor: bool = False
+    early_exit_min_local_hour_highest: float | None = None
+    enable_cheap_flb_buy_no: bool = False
+    cheap_flb_min_buy_no_price: float = 0.15
+    cheap_flb_max_hours_to_peak: float = 12.0
+    cheap_flb_min_edge: float = 0.08
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -2863,10 +2890,30 @@ class StrategyEngine:
                     (order.limit_price >= 0.06 - _EPS and book.best_ask <= crash_thr + _EPS)
                     or (drop_ratio is not None and book.best_ask <= order.limit_price * drop_ratio + _EPS)
                 )
+                no_book_wide_or_one_sided = (
+                    order.outcome_side == "NO"
+                    and order.post_only
+                    and not self._is_stale(book, now)
+                    and (
+                        (
+                            self.params.require_two_sided_buy_no
+                            and (book.best_bid is None or book.best_ask is None)
+                        )
+                        or (
+                            self.params.max_buy_no_spread is not None
+                            and (
+                                book.spread is None
+                                or book.spread > self.params.max_buy_no_spread + _EPS
+                            )
+                        )
+                    )
+                )
                 if is_crash_ask:
                     reasons = [R_CRASH_CANCEL]
                 elif edge < req_buy_edge - _EPS:
                     reasons = [R_EDGE_LOST_CANCEL]
+                elif no_book_wide_or_one_sided:
+                    reasons = [R_WIDE_SPREAD_NO]
                 elif (
                     self.params.spread_inside_reprice_ticks > 0
                     and order.post_only
@@ -2874,14 +2921,48 @@ class StrategyEngine:
                     and not in_blackout
                     and not self._is_stale(book, now)
                 ):
-                    new_limit = self._passive_buy_limit(book, eff_fair)
-                    if (
-                        new_limit is not None
-                        and abs(new_limit - order.limit_price)
-                        >= self.params.spread_inside_reprice_ticks * tick - _EPS
-                        and (book.best_ask is None or new_limit < book.best_ask - _EPS)
-                    ):
-                        reasons = [R_REPRICE_SPREAD]
+                    if self.params.fix_reprice_pass_params:
+                        # Only reprice on liquid two-sided books with the exact placement params
+                        if book.best_bid is not None and book.best_ask is not None:
+                            eff_reprice_max: float | None = None
+                            if order.outcome_side == "NO":
+                                if (
+                                    not intraday
+                                    and event.polarity == Polarity.LOWEST
+                                    and self.params.lowest_premarket_max_buy_no_price is not None
+                                ):
+                                    eff_reprice_max = self.params.lowest_premarket_max_buy_no_price
+                                elif not intraday and self.params.premarket_flb_max_buy_no_price is not None:
+                                    eff_reprice_max = self.params.premarket_flb_max_buy_no_price
+                                else:
+                                    eff_reprice_max = self.params.max_buy_no_price
+                            new_limit = self._passive_buy_limit(
+                                book,
+                                eff_fair,
+                                allow_spread_inside=(
+                                    self.params.spread_inside_buy_no
+                                    if order.outcome_side == "NO"
+                                    else self.params.spread_inside_buy_yes
+                                ),
+                                min_edge=req_buy_edge,
+                                max_price=eff_reprice_max,
+                            )
+                            if (
+                                new_limit is not None
+                                and abs(new_limit - order.limit_price)
+                                >= self.params.spread_inside_reprice_ticks * tick - _EPS
+                                and new_limit < book.best_ask - _EPS
+                            ):
+                                reasons = [R_REPRICE_SPREAD]
+                    else:
+                        new_limit = self._passive_buy_limit(book, eff_fair)
+                        if (
+                            new_limit is not None
+                            and abs(new_limit - order.limit_price)
+                            >= self.params.spread_inside_reprice_ticks * tick - _EPS
+                            and (book.best_ask is None or new_limit < book.best_ask - _EPS)
+                        ):
+                            reasons = [R_REPRICE_SPREAD]
             if reasons:
                 await executor.cancel_order(order.order_id)
                 result.cancelled.append(order.order_id)
@@ -3160,14 +3241,85 @@ class StrategyEngine:
 
             # 2) Symmetric BUY NO on overheated buckets (feature flag: enable_buy_no)
             if self.params.enable_buy_no and not prob.is_impossible and "YES" not in held_sides:
+                premarket_too_far = False
+                if not intraday and self.params.max_premarket_lead_hours is not None:
+                    try:
+                        tz_lead: Any = ZoneInfo(event.station.timezone)
+                    except (ZoneInfoNotFoundError, Exception):
+                        tz_lead = timezone.utc
+                    day_start_lead = datetime(
+                        event.local_date.year,
+                        event.local_date.month,
+                        event.local_date.day,
+                        0,
+                        0,
+                        tzinfo=tz_lead,
+                    ).astimezone(timezone.utc)
+                    hrs_before_day = (day_start_lead - ensure_utc(now)).total_seconds() / 3600.0
+                    if hrs_before_day > self.params.max_premarket_lead_hours + _EPS:
+                        premarket_too_far = True
+
+                no_book: OrderBookSnapshot | None = None
                 if intraday and self.params.forbid_intraday_buy_no:
                     if not bucket_cands and skip_reason is None:
                         skip_reason = R_INTRADAY_NO_GUARD
                         skip_detail = {"phase": PHASE_INTRADAY}
+                elif premarket_too_far:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = R_PREMARKET_LEAD_TOO_FAR
+                        skip_detail = {"max_premarket_lead_hours": self.params.max_premarket_lead_hours}
                 else:
-                    no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
+                    cand_no_book = derive_no_book(book, no_token_id=bucket.no_token_id)
+                    no_book_blocked = (
+                        self.params.require_two_sided_buy_no
+                        and (cand_no_book.best_bid is None or cand_no_book.best_ask is None)
+                    ) or (
+                        self.params.max_buy_no_spread is not None
+                        and (
+                            cand_no_book.spread is None
+                            or cand_no_book.spread > self.params.max_buy_no_spread + _EPS
+                        )
+                    )
+                    if no_book_blocked:
+                        if not bucket_cands and skip_reason is None:
+                            skip_reason = R_WIDE_SPREAD_NO
+                            skip_detail = {
+                                "best_bid_no": cand_no_book.best_bid,
+                                "best_ask_no": cand_no_book.best_ask,
+                                "spread_no": cand_no_book.spread,
+                                "max_buy_no_spread": self.params.max_buy_no_spread,
+                            }
+                    else:
+                        no_book = cand_no_book
+                if no_book is not None:
                     fair_no = max(0.0, min(1.0, 1.0 - prob.fair_probability))
                     intraday_no_extra = self.params.intraday_buy_no_extra_edge if intraday else 0.0
+                    effective_min_no_price = self.params.min_buy_no_price
+                    cheap_flb_active = False
+                    if (
+                        self.params.enable_cheap_flb_buy_no
+                        and no_book.best_bid is not None
+                        and no_book.best_ask is not None
+                    ):
+                        try:
+                            tz_flb: Any = ZoneInfo(event.station.timezone)
+                        except (ZoneInfoNotFoundError, Exception):
+                            tz_flb = timezone.utc
+                        peak_hr_flb = 15 if event.polarity == Polarity.HIGHEST else 6
+                        peak_utc_flb = datetime(
+                            event.local_date.year,
+                            event.local_date.month,
+                            event.local_date.day,
+                            peak_hr_flb,
+                            0,
+                            tzinfo=tz_flb,
+                        ).astimezone(timezone.utc)
+                        hrs_to_peak_flb = (peak_utc_flb - ensure_utc(now)).total_seconds() / 3600.0
+                        if 1.0 - _EPS <= hrs_to_peak_flb <= self.params.cheap_flb_max_hours_to_peak + _EPS:
+                            effective_min_no_price = min(
+                                effective_min_no_price, self.params.cheap_flb_min_buy_no_price
+                            )
+                            cheap_flb_active = True
                     if (
                         not intraday
                         and event.polarity == Polarity.LOWEST
@@ -3240,20 +3392,22 @@ class StrategyEngine:
                         )
                         if limit_no is not None:
                             if (
-                                limit_no < self.params.min_buy_no_price - _EPS
+                                limit_no < effective_min_no_price - _EPS
                                 or limit_no > effective_max_no_price + _EPS
                             ):
                                 if not bucket_cands and skip_reason is None:
                                     skip_reason = R_NO_PRICE_BOUNDS
                                     skip_detail = {
                                         "limit_no": limit_no,
-                                        "min_buy_no_price": self.params.min_buy_no_price,
+                                        "min_buy_no_price": effective_min_no_price,
                                         "max_buy_no_price": effective_max_no_price,
                                         "fair_no": fair_no,
                                     }
                             else:
                                 edge_no = calculate_net_edge(fair_no, limit_no, side="BUY", is_maker=True, event=event)
                                 eff_req_no = self._effective_logit_edge(req_maker_no_edge, limit_no)
+                                if cheap_flb_active and limit_no < self.params.min_buy_no_price - _EPS:
+                                    eff_req_no = max(eff_req_no, self.params.cheap_flb_min_edge)
                                 if edge_no >= eff_req_no - _EPS:
                                     bucket_cands.append(
                                         _Candidate(
@@ -3792,7 +3946,23 @@ class StrategyEngine:
         reasons: list[str] = []
         exit_limit: float | None = passive_sell
         fair_below_market = book.best_bid is not None and fair < book.best_bid - _EPS
-        if metar_fresh and (
+        early_exit_time_ok = True
+        if (
+            self.params.early_exit_min_local_hour_highest is not None
+            and event.polarity == Polarity.HIGHEST
+        ):
+            try:
+                tz_ex: Any = ZoneInfo(event.station.timezone)
+            except (ZoneInfoNotFoundError, Exception):
+                tz_ex = timezone.utc
+            local_dt_ex = ensure_utc(now).astimezone(tz_ex)
+            if local_dt_ex.date() < event.local_date:
+                early_exit_time_ok = False
+            elif local_dt_ex.date() == event.local_date:
+                local_hr_ex = local_dt_ex.hour + local_dt_ex.minute / 60.0
+                if local_hr_ex < self.params.early_exit_min_local_hour_highest - _EPS:
+                    early_exit_time_ok = False
+        if early_exit_time_ok and metar_fresh and (
             (
                 (entry_fair - fair) >= self.params.erosion_threshold - _EPS
                 and residual < self.manifest.min_edge - _EPS
@@ -3801,6 +3971,13 @@ class StrategyEngine:
         ):
             reasons = [R_EARLY_EXIT]
             exit_limit = passive_sell
+            if self.params.early_exit_min_fair_floor and not is_zeroed and exit_limit is not None:
+                fair_floor = math.ceil(fair / tick - _EPS) * tick
+                if book.best_bid is not None:
+                    fair_floor = max(fair_floor, book.best_bid + tick)
+                floored = clamp_order_price(min(max(exit_limit, fair_floor), 1.0 - tick), tick)
+                if floored is not None:
+                    exit_limit = floored
         elif self.params.enable_dynamic_take_profit:
             tp_limit = self._dynamic_take_profit_limit(book, pos.avg_entry_price, fair)
             if tp_limit is not None:
@@ -3941,7 +4118,12 @@ class StrategyEngine:
                 )
             return
 
-        if any(abs(o.limit_price - exit_limit) < _EPS and o.size_shares >= pos.shares - _EPS for o in existing):
+        exit_tol = (
+            max(_EPS, self.params.exit_reprice_hysteresis_ticks * tick - _EPS)
+            if self.params.exit_reprice_hysteresis_ticks > 0
+            else _EPS
+        )
+        if any(abs(o.limit_price - exit_limit) < exit_tol and o.size_shares >= pos.shares - _EPS for o in existing):
             return
         for o in existing:
             await self.executor.cancel_order(o.order_id)
