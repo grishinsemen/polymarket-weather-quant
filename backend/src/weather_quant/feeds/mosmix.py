@@ -50,6 +50,22 @@ ICAO_TO_DWD_STATION_ID: dict[str, str] = {
     "UUWW": "P0567",
     "LTFM": "F9731",
     "LLBG": "40180",
+    # Verified Non-US expansion (HTTP 200 on DWD MOSMIX_L_LATEST_{id}.kmz)
+    "FACT": "68816",
+    "MPMG": "78792",
+    "OEJN": "41024",
+    "OPKC": "41780",
+    "RCSS": "58968",
+    "RPLL": "98429",
+    "WMKK": "48647",
+    "ZBAA": "54511",
+    "ZGGG": "59287",
+    "ZGSZ": "59493",
+    "ZHHH": "57494",
+    "ZSPD": "58362",
+    "ZSQD": "54857",
+    "ZUCK": "57516",
+    "ZUUU": "56187",
 }
 # P95 publication latency for DWD MOSMIX_S/L (~60 min after issue time)
 MOSMIX_PUB_LATENCY_MINUTES = 60

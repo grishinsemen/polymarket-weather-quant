@@ -46,6 +46,22 @@ _STATIONS: list[Station] = [
     Station(icao="UUWW", name="Vnukovo International Airport", city="Moscow Vnukovo", country="RU", lat=55.5920, lon=37.2610, elevation_m=195.0, timezone="Europe/Moscow"),
     Station(icao="LTFM", name="Istanbul Airport", city="Istanbul", country="TR", lat=41.2620, lon=28.7400, elevation_m=99.0, timezone="Europe/Istanbul"),
     Station(icao="LLBG", name="Ben Gurion Airport", city="Tel Aviv", country="IL", lat=32.0110, lon=34.8870, elevation_m=35.0, timezone="Asia/Jerusalem"),
+    # Verified Non-US expansion (AWC stationinfo + Routine METAR + IEM archive + DWD MOSMIX_L)
+    Station(icao="FACT", name="Cape Town International Airport", city="Cape Town", country="ZA", lat=-33.9650, lon=18.6020, elevation_m=48.0, timezone="Africa/Johannesburg"),
+    Station(icao="MPMG", name="Marcos A. Gelabert International Airport", city="Panama City", country="PA", lat=8.9670, lon=-79.5550, elevation_m=6.0, timezone="America/Panama"),
+    Station(icao="OEJN", name="King Abdulaziz International Airport", city="Jeddah", country="SA", lat=21.6850, lon=39.1660, elevation_m=8.0, timezone="Asia/Riyadh"),
+    Station(icao="OPKC", name="Jinnah International Airport", city="Karachi", country="PK", lat=24.9020, lon=67.1390, elevation_m=20.0, timezone="Asia/Karachi"),
+    Station(icao="RCSS", name="Taipei Songshan Airport", city="Taipei", country="TW", lat=25.0690, lon=121.5520, elevation_m=8.0, timezone="Asia/Taipei"),
+    Station(icao="RPLL", name="Ninoy Aquino International Airport", city="Manila", country="PH", lat=14.5070, lon=121.0040, elevation_m=15.0, timezone="Asia/Manila"),
+    Station(icao="WMKK", name="Kuala Lumpur International Airport", city="Kuala Lumpur", country="MY", lat=2.7470, lon=101.7140, elevation_m=21.0, timezone="Asia/Kuala_Lumpur"),
+    Station(icao="ZBAA", name="Beijing Capital International Airport", city="Beijing", country="CN", lat=40.0820, lon=116.6030, elevation_m=31.0, timezone="Asia/Shanghai"),
+    Station(icao="ZGGG", name="Guangzhou Baiyun International Airport", city="Guangzhou", country="CN", lat=23.3920, lon=113.3070, elevation_m=11.0, timezone="Asia/Shanghai"),
+    Station(icao="ZGSZ", name="Shenzhen Bao'an International Airport", city="Shenzhen", country="CN", lat=22.6390, lon=113.8030, elevation_m=18.0, timezone="Asia/Shanghai"),
+    Station(icao="ZHHH", name="Wuhan Tianhe International Airport", city="Wuhan", country="CN", lat=30.7830, lon=114.2050, elevation_m=33.0, timezone="Asia/Shanghai"),
+    Station(icao="ZSPD", name="Shanghai Pudong International Airport", city="Shanghai", country="CN", lat=31.1460, lon=121.8000, elevation_m=4.0, timezone="Asia/Shanghai"),
+    Station(icao="ZSQD", name="Qingdao Jiaodong International Airport", city="Qingdao", country="CN", lat=36.3620, lon=120.0870, elevation_m=2.0, timezone="Asia/Shanghai"),
+    Station(icao="ZUCK", name="Chongqing Jiangbei International Airport", city="Chongqing", country="CN", lat=29.7180, lon=106.6390, elevation_m=416.0, timezone="Asia/Shanghai"),
+    Station(icao="ZUUU", name="Chengdu Shuangliu International Airport", city="Chengdu", country="CN", lat=30.5760, lon=103.9500, elevation_m=494.0, timezone="Asia/Shanghai"),
 ]
 
 STATION_CATALOG: dict[str, Station] = {s.icao: s for s in _STATIONS}

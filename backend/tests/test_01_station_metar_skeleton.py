@@ -339,36 +339,36 @@ def test_station_catalog_and_gamma_rule_parser() -> None:
 
     # Uncataloged METAR station with aviationweather ids=XXXX must report UNKNOWN_ICAO_STATION (not MISSING)
     unknown_ids_payload = {
-        "id": "evt-zbaa-2026-12-01",
-        "slug": "highest-temperature-in-beijing-on-december-1",
-        "title": "Highest temperature in Beijing on December 1?",
+        "id": "evt-bikf-2026-12-01",
+        "slug": "highest-temperature-in-reykjavik-on-december-1",
+        "title": "Highest temperature in Reykjavik on December 1?",
         "description": (
             "This market will resolve to the temperature range that contains the highest "
-            "temperature reported at Beijing Capital International Airport (ZBAA) on 1 Dec '26 "
+            "temperature reported at Keflavik International Airport (BIKF) on 1 Dec '26 "
             "via routine hourly METAR reports."
         ),
-        "resolutionSource": "https://aviationweather.gov/api/data/metar?ids=ZBAA&format=raw",
-        "markets": [{"id": "mkt-pek-1", "groupItemTitle": "8°C", "clobTokenIds": '["a","b"]'}],
+        "resolutionSource": "https://aviationweather.gov/api/data/metar?ids=BIKF&format=raw",
+        "markets": [{"id": "mkt-kef-1", "groupItemTitle": "4°C", "clobTokenIds": '["a","b"]'}],
     }
     q_unknown_ids = parse_gamma_event(unknown_ids_payload, discovered_at_utc=now)
     assert isinstance(q_unknown_ids, QuarantinedEvent)
     assert q_unknown_ids.reason_code == "UNKNOWN_ICAO_STATION"
-    assert "ZBAA" in q_unknown_ids.reason_detail
+    assert "BIKF" in q_unknown_ids.reason_detail
 
     # Uncataloged METAR station specified only as (XXXX) in description must report UNKNOWN_ICAO_STATION
     unknown_paren_payload = {
-        "id": "evt-fact-2026-12-01",
-        "slug": "highest-temperature-in-cape-town-on-december-1",
-        "title": "Highest temperature in Cape Town on December 1?",
+        "id": "evt-yssy-2026-12-01",
+        "slug": "highest-temperature-in-sydney-on-december-1",
+        "title": "Highest temperature in Sydney on December 1?",
         "description": (
-            "Resolves using routine hourly METAR reports from Cape Town International Airport (FACT) on 1 Dec '26."
+            "Resolves using routine hourly METAR reports from Sydney Kingsford Smith Airport (YSSY) on 1 Dec '26."
         ),
-        "markets": [{"id": "mkt-cpt-1", "groupItemTitle": "22°C", "clobTokenIds": '["a","b"]'}],
+        "markets": [{"id": "mkt-syd-1", "groupItemTitle": "22°C", "clobTokenIds": '["a","b"]'}],
     }
     q_unknown_paren = parse_gamma_event(unknown_paren_payload, discovered_at_utc=now)
     assert isinstance(q_unknown_paren, QuarantinedEvent)
     assert q_unknown_paren.reason_code == "UNKNOWN_ICAO_STATION"
-    assert "FACT" in q_unknown_paren.reason_detail
+    assert "YSSY" in q_unknown_paren.reason_detail
 
     # Non-ICAO parenthetical acronyms like (NOAA) must still quarantine as MISSING_ICAO_STATION
     missing_icao_payload = {

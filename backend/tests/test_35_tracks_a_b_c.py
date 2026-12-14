@@ -437,7 +437,15 @@ def test_track_c_url_builders_and_parsers() -> None:
     )
     assert (
         build_dwd_icon_d2_url(cyc, 3)
-        == "https://opendata.dwd.de/weather/nwp/icon-d2/grib/06/t_2m/icon-d2_germany_regular-lat-lon_single-level_2026120606_003_2d_t_2m.grib2.bz2"
+        == "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/T_2M/r/2026-12-06T06%3A00/s/PT003H00M.grib2"
+    )
+    assert (
+        build_dwd_icon_d2_url(cyc, 12, param="TMAX_2M")
+        == "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/TMAX_2M/r/2026-12-06T06%3A00/s/PT012H00M.grib2"
+    )
+    assert (
+        build_dwd_icon_d2_url(cyc, 6, param="TMIN_2M")
+        == "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/TMIN_2M/r/2026-12-06T06%3A00/s/PT006H00M.grib2"
     )
     assert parse_subh_offset_minutes("15 min fcst") == 15
     assert parse_subh_offset_minutes("1 hour fcst") == 60

@@ -37,21 +37,31 @@ DEFAULT_USER_AGENT = "weather-quant/0.2 (https://polymarket.com)"
 
 # High-resolution (1.3-5km) national meteorological service models on Open-Meteo for non-US stations
 NATIONAL_LOCAL_MODEL_BY_STATION: dict[str, str] = {
-    "EGLC": "ukmo_seamless",          # Met Office UKV 2km
-    "EDDM": "icon_d2",                # DWD ICON-D2 2km
-    "LIMC": "icon_d2",                # DWD ICON-D2 2km
-    "LSZH": "icon_d2",                # DWD ICON-D2 2km
-    "LFPB": "meteofrance_seamless",   # Meteo-France AROME 1.3km
-    "LEMD": "meteofrance_seamless",   # Meteo-France AROME/ARPEGE
-    "EHAM": "knmi_seamless",          # KNMI HARMONIE-AROME 2km
-    "CYYZ": "gem_hrdps_continental",  # ECCC HRDPS 2.5km
-    "RJTT": "jma_seamless",           # JMA MSM 5km
+    "EGLC": "ukmo_seamless",                # Met Office UKV 2km
+    "EGLL": "ukmo_seamless",                # Met Office UKV 2km
+    "EDDM": "icon_d2",                      # DWD ICON-D2 2km
+    "LIMC": "icon_d2",                      # DWD ICON-D2 2km
+    "LSZH": "icon_d2",                      # DWD ICON-D2 2km
+    "LOWW": "icon_d2",                      # DWD ICON-D2 2km
+    "EPWA": "icon_eu",                      # DWD ICON-EU 7km
+    "LFPB": "meteofrance_seamless",         # Meteo-France AROME 1.3km
+    "LFPG": "meteofrance_seamless",         # Meteo-France AROME 1.3km
+    "LEMD": "meteofrance_seamless",         # Meteo-France AROME/ARPEGE
+    "EHAM": "knmi_seamless",                # KNMI HARMONIE-AROME 2km
+    "EFHK": "metno_seamless",               # MET Norway MEPS 2.5km
+    "LIRF": "italia_meteo_arpae_icon_2i",   # ItaliaMeteo ARPAE ICON-2I 2.2km
+    "CYYZ": "gem_hrdps_continental",        # ECCC HRDPS 2.5km
+    "RJTT": "jma_seamless",                 # JMA MSM 5km
+    "RKSI": "jma_seamless",                 # JMA MSM 5km (Korea domain)
+    "RKPK": "jma_seamless",                 # JMA MSM 5km (Korea domain)
+    "ZSPD": "jma_seamless",                 # JMA MSM 5km (East China Sea domain)
+    "ZBAA": "cma_grapes_global",            # CMA GRAPES
 }
 
 HRRR_S3_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 NBM_S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
 ECMWF_OPENDATA_BASE = "https://data.ecmwf.int/forecasts"
-DWD_ICON_D2_BASE = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
+DWD_ICON_D2_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
 ICON_D2_DOMAIN_STATIONS = frozenset({"EDDM", "LFPB", "LFPG", "EGLC", "EGLL", "EHAM", "LIMC", "LSZH", "LOWW"})
 
 # Synoptic release marks (UTC hour, minute) when global ECMWF/GFS cycles land in Open-Meteo
@@ -250,16 +260,15 @@ def build_ecmwf_aifs_url(
 def build_dwd_icon_d2_url(
     cycle_init_utc: datetime,
     step_hours: int,
+    *,
+    param: str = "T_2M",
 ) -> str:
-    """Build public DWD Open Data regular-lat-lon ICON-D2 2m temperature URL."""
+    """Build public DWD Open Data v1 ICON-D2 URL (supports ``T_2M``, ``TMAX_2M``, ``TMIN_2M``)."""
     c = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
-    ymd = c.strftime("%Y%m%d")
-    hh = f"{c.hour:02d}"
+    run_iso = f"{c.strftime('%Y-%m-%d')}T{c.hour:02d}%3A00"
     step = max(0, int(step_hours))
-    return (
-        f"{DWD_ICON_D2_BASE}/{hh}/t_2m/"
-        f"icon-d2_germany_regular-lat-lon_single-level_{ymd}{hh}_{step:03d}_2d_t_2m.grib2.bz2"
-    )
+    p_clean = param.strip().upper() or "T_2M"
+    return f"{DWD_ICON_D2_BASE}/{p_clean}/r/{run_iso}/s/PT{step:03d}H00M.grib2"
 
 
 def parse_subh_offset_minutes(forecast_str: str) -> int | None:
@@ -1167,6 +1176,8 @@ class DwdIconD2ProbeClient:
                     "fetched_at_utc": now_u.isoformat(),
                     "source_latency_min": latency_min,
                     "probe_url": url,
+                    "tmax_probe_url": build_dwd_icon_d2_url(cyc, step_hours, param="TMAX_2M"),
+                    "tmin_probe_url": build_dwd_icon_d2_url(cyc, step_hours, param="TMIN_2M"),
                     "content_length": int(raw_len) if raw_len and raw_len.isdigit() else None,
                 }
             return None
