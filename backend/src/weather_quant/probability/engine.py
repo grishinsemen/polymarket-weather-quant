@@ -50,7 +50,9 @@ from weather_quant.probability.student_t_emos import (
     compute_external_mos_posterior,
     compute_horizon_adjusted_family_weights,
     compute_horizon_sigma_multiplier,
+    compute_nbp_relative_spread_scale,
     compute_phys_ai_mean_and_var,
+    compute_tsemos_ar1_shift_c,
     compute_weighted_nwp_mean_and_var,
     extract_ai_ensemble_daily_std_c,
     extract_minutely_15_peak_delta_c,
@@ -482,6 +484,11 @@ class EnsembleProbabilityEngine:
         use_clean_direct_nwp_slots: bool = False,
         use_direct_nwp_anchor: bool = False,
         bucket_temperature_scale_by_season: Mapping[str, float] | None = None,
+        use_tsemos_ar1: bool = False,
+        tsemos_ar1_phi_by_segment: Mapping[str, float] | None = None,
+        use_nbp_rel_spread: bool = False,
+        nbp_rel_spread_alpha: float = 0.35,
+        nbp_rel_spread_ref_span_c: float = 2.78,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -541,6 +548,15 @@ class EnsembleProbabilityEngine:
         self.use_d1_boundary_v2 = bool(use_d1_boundary_v2)
         self.use_clean_direct_nwp_slots = bool(use_clean_direct_nwp_slots)
         self.use_direct_nwp_anchor = bool(use_direct_nwp_anchor)
+        self.use_tsemos_ar1 = bool(use_tsemos_ar1)
+        self.tsemos_ar1_phi_by_segment: dict[str, float] | None = (
+            {str(k).strip().upper(): float(v) for k, v in tsemos_ar1_phi_by_segment.items()}
+            if tsemos_ar1_phi_by_segment
+            else None
+        )
+        self.use_nbp_rel_spread = bool(use_nbp_rel_spread)
+        self.nbp_rel_spread_alpha = max(0.0, min(0.8, float(nbp_rel_spread_alpha)))
+        self.nbp_rel_spread_ref_span_c = max(0.5, float(nbp_rel_spread_ref_span_c))
         self.bucket_temperature_scale_by_season: dict[str, float] | None = (
             {
                 str(k).strip().upper(): max(0.25, min(3.0, float(v)))
@@ -688,6 +704,11 @@ class EnsembleProbabilityEngine:
             use_clean_direct_nwp_slots=bool(cfg.get("use_clean_direct_nwp_slots", False)),
             use_direct_nwp_anchor=bool(cfg.get("use_direct_nwp_anchor", False)),
             bucket_temperature_scale_by_season=cfg.get("bucket_temperature_scale_by_season"),
+            use_tsemos_ar1=bool(cfg.get("use_tsemos_ar1", False)),
+            tsemos_ar1_phi_by_segment=cfg.get("tsemos_ar1_phi_by_segment"),
+            use_nbp_rel_spread=bool(cfg.get("use_nbp_rel_spread", False)),
+            nbp_rel_spread_alpha=float(cfg.get("nbp_rel_spread_alpha", 0.35)),
+            nbp_rel_spread_ref_span_c=float(cfg.get("nbp_rel_spread_ref_span_c", 2.78)),
         )
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
@@ -1674,8 +1695,40 @@ class EnsembleProbabilityEngine:
                 use_direct_nwp_anchor=self.use_direct_nwp_anchor,
                 station_timezone=station.timezone,
             )
-            mu_c = base_mu_c + anchor_shift_c
-            sigma_c = max(0.35, sigma_prior_c * sigma_scale)
+            ar1_shift_c = 0.0
+            if self.use_tsemos_ar1:
+                ar1_seg_key = (
+                    "LOWEST"
+                    if event.polarity == Polarity.LOWEST
+                    else (
+                        "US_HIGHEST"
+                        if station_region == "US"
+                        else ("EU_HIGHEST" if station_region == "EU" else "OTHER_INTL_HIGHEST")
+                    )
+                )
+                ar1_shift_c = compute_tsemos_ar1_shift_c(
+                    recent_bias_obs=eff_recent_bias,
+                    station_bias_c=bias_c,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    segment_key=ar1_seg_key,
+                    phi_by_segment=self.tsemos_ar1_phi_by_segment,
+                    strict_temporal=strict_temporal,
+                )
+            nbp_rel_scale = (
+                compute_nbp_relative_spread_scale(
+                    ensemble=ensemble,
+                    polarity=event.polarity,
+                    region=station_region,
+                    local_date=event.local_date,
+                    alpha=self.nbp_rel_spread_alpha,
+                    ref_span_c=self.nbp_rel_spread_ref_span_c,
+                )
+                if self.use_nbp_rel_spread
+                else 1.0
+            )
+            mu_c = base_mu_c + anchor_shift_c + ar1_shift_c
+            sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
 
             bounds_c = [
                 bucket_effective_bounds_c(b, remark_tenths_enabled=event.remark_tenths_enabled)

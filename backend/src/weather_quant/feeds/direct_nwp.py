@@ -142,6 +142,7 @@ def should_refresh_station_ensemble(
     now_utc: datetime,
     active_events: Sequence[WeatherEvent] = (),
     far_premarket_ttl_minutes: float = 180.0,
+    far_premarket_hours_to_close: float = 30.0,
     us_cycle_minute: int = 50,
     us_min_floor_minutes: float = 20.0,
     us_fallback_ttl_minutes: float = 45.0,
@@ -150,10 +151,12 @@ def should_refresh_station_ensemble(
 ) -> bool:
     """Cycle-aware refresh decision for AutonomousRuntime station ensemble caching.
 
-    - Far premarket (>24h to settlement close): keeps ``far_premarket_ttl_minutes`` (180m).
-    - US stations within 24h of close: refreshes right after hourly ``:50`` NOAA HRRR/NBM/LAMP
-      publication mark (respecting ``us_min_floor_minutes``), capped by ``us_fallback_ttl_minutes``.
-    - INTL stations within 24h of close: refreshes after global synoptic release marks
+    - Far premarket (>30h to settlement close, i.e., >6h before local midnight of D):
+      keeps ``far_premarket_ttl_minutes`` (180m).
+    - US stations within 30h of close (including the critical h6..h1 evening premarket):
+      refreshes right after hourly ``:50`` NOAA HRRR/NBM/LAMP publication mark
+      (respecting ``us_min_floor_minutes``), capped by ``us_fallback_ttl_minutes``.
+    - INTL stations within 30h of close: refreshes after global synoptic release marks
       (``03:45/09:45/15:45/21:45 UTC``), capped by ``intl_fallback_ttl_minutes``.
     """
     now_u = ensure_utc(now_utc)
@@ -165,7 +168,7 @@ def should_refresh_station_ensemble(
         return False
 
     hrs_to_close = _min_hours_to_settlement_close(station, active_events, now_u)
-    if hrs_to_close is not None and hrs_to_close > 24.0:
+    if hrs_to_close is not None and hrs_to_close > far_premarket_hours_to_close:
         return elapsed_min >= far_premarket_ttl_minutes
 
     is_us = station.country.strip().upper() == "US"

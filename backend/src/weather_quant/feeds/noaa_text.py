@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Sequence
@@ -160,13 +161,17 @@ def parse_noaa_text_bulletin(
         if not tokens:
             continue
         label = tokens[0].upper()
-        if label in {"TMP", "TSD", "TXN", "XND"} and label not in rows_by_label:
+        if label in {"TMP", "TSD", "TXN", "XND", "DPT", "SKY", "WDR", "WSP"} and label not in rows_by_label:
             rows_by_label[label] = _extract_aligned_row(line, hour_cols, len(hours_row))
 
     tmp_row = rows_by_label.get("TMP")
     txn_row = rows_by_label.get("TXN")
     xnd_row = rows_by_label.get("XND")
     tsd_row = rows_by_label.get("TSD")
+    dpt_row = rows_by_label.get("DPT")
+    sky_row = rows_by_label.get("SKY")
+    wdr_row = rows_by_label.get("WDR")
+    wsp_row = rows_by_label.get("WSP")
     if not tmp_row and not txn_row:
         return None
 
@@ -177,6 +182,12 @@ def parse_noaa_text_bulletin(
     day_temps_c: list[float] = []
     hourly_map: dict[str, float] = {}
     tsd_vals_c: list[float] = []
+    day_wind_ms: list[float] = []
+    day_wdir_sin: list[float] = []
+    day_wdir_cos: list[float] = []
+    day_dpt_c: list[float] = []
+    day_rh_pct: list[float] = []
+    day_sky_pct: list[float] = []
     txn_high_c: float | None = None
     txn_low_c: float | None = None
     xnd_high_c: float | None = None
@@ -190,6 +201,22 @@ def parse_noaa_text_bulletin(
                 hourly_map[cur_dt.isoformat()] = temp_c
                 if tsd_row and idx < len(tsd_row) and tsd_row[idx] is not None and tsd_row[idx] > 0:
                     tsd_vals_c.append(_f_delta_to_c(float(tsd_row[idx])))
+                if dpt_row and idx < len(dpt_row) and dpt_row[idx] is not None:
+                    td_c = _f_to_c(float(dpt_row[idx]))
+                    day_dpt_c.append(td_c)
+                    rh = 100.0 * math.exp((17.625 * td_c) / (243.04 + td_c) - (17.625 * temp_c) / (243.04 + temp_c))
+                    day_rh_pct.append(max(0.0, min(100.0, rh)))
+                if sky_row and idx < len(sky_row) and sky_row[idx] is not None:
+                    day_sky_pct.append(max(0.0, min(100.0, float(sky_row[idx]))))
+                if wsp_row and idx < len(wsp_row) and wsp_row[idx] is not None and float(wsp_row[idx]) >= 0.0:
+                    day_wind_ms.append(float(wsp_row[idx]) * 0.514444)
+                if wdr_row and idx < len(wdr_row) and wdr_row[idx] is not None:
+                    # NOAA NBS/LAV encodes WDR in tens of degrees (01..36 -> 10..360 deg)
+                    wdr_raw = float(wdr_row[idx])
+                    deg = wdr_raw * 10.0 if wdr_raw <= 36.0 else wdr_raw
+                    rad_ang = math.radians(deg)
+                    day_wdir_sin.append(math.sin(rad_ang))
+                    day_wdir_cos.append(math.cos(rad_ang))
 
         if txn_row and idx < len(txn_row) and txn_row[idx] is not None:
             xnd_val = float(xnd_row[idx]) if (xnd_row and idx < len(xnd_row) and xnd_row[idx] is not None) else None
@@ -230,6 +257,20 @@ def parse_noaa_text_bulletin(
         meta["xnd_low_c"] = xnd_low_c
     if tsd_mean_c is not None:
         meta["tsd_mean_c"] = tsd_mean_c
+    atmo: dict[str, float] = {}
+    if day_wind_ms:
+        atmo["wind_speed_mean_ms"] = round(sum(day_wind_ms) / len(day_wind_ms), 3)
+    if day_wdir_sin and day_wdir_cos:
+        atmo["wind_dir_sin"] = round(sum(day_wdir_sin) / len(day_wdir_sin), 4)
+        atmo["wind_dir_cos"] = round(sum(day_wdir_cos) / len(day_wdir_cos), 4)
+    if day_dpt_c:
+        atmo["dewpoint_mean_c"] = round(sum(day_dpt_c) / len(day_dpt_c), 3)
+    if day_rh_pct:
+        atmo["relative_humidity_mean"] = round(sum(day_rh_pct) / len(day_rh_pct), 2)
+    if day_sky_pct:
+        atmo["cloud_cover_mean"] = round(sum(day_sky_pct) / len(day_sky_pct), 2)
+    if atmo:
+        meta["atmo_covariates"] = atmo
 
     return ExternalMosForecast(
         source=source,
