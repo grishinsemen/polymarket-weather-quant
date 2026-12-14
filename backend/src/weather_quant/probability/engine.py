@@ -34,6 +34,7 @@ from weather_quant.probability.intraday_nowcast import (
     compute_kalman_nowcast_weight,
     extract_intraday_metar_features,
 )
+from weather_quant.probability.atmo_corrector import compute_atmo_residual_lgb_shift_c
 from weather_quant.probability.student_t_emos import (
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_HET_VAR,
@@ -489,6 +490,9 @@ class EnsembleProbabilityEngine:
         use_nbp_rel_spread: bool = False,
         nbp_rel_spread_alpha: float = 0.35,
         nbp_rel_spread_ref_span_c: float = 2.78,
+        use_atmo_residual_lgb: bool = False,
+        atmo_residual_weight: float = 0.5,
+        atmo_residual_clip_c: float = 1.5,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -557,6 +561,9 @@ class EnsembleProbabilityEngine:
         self.use_nbp_rel_spread = bool(use_nbp_rel_spread)
         self.nbp_rel_spread_alpha = max(0.0, min(0.8, float(nbp_rel_spread_alpha)))
         self.nbp_rel_spread_ref_span_c = max(0.5, float(nbp_rel_spread_ref_span_c))
+        self.use_atmo_residual_lgb = bool(use_atmo_residual_lgb)
+        self.atmo_residual_weight = max(0.0, min(1.5, float(atmo_residual_weight)))
+        self.atmo_residual_clip_c = max(0.1, min(3.0, float(atmo_residual_clip_c)))
         self.bucket_temperature_scale_by_season: dict[str, float] | None = (
             {
                 str(k).strip().upper(): max(0.25, min(3.0, float(v)))
@@ -709,6 +716,9 @@ class EnsembleProbabilityEngine:
             use_nbp_rel_spread=bool(cfg.get("use_nbp_rel_spread", False)),
             nbp_rel_spread_alpha=float(cfg.get("nbp_rel_spread_alpha", 0.35)),
             nbp_rel_spread_ref_span_c=float(cfg.get("nbp_rel_spread_ref_span_c", 2.78)),
+            use_atmo_residual_lgb=bool(cfg.get("use_atmo_residual_lgb", False)),
+            atmo_residual_weight=float(cfg.get("atmo_residual_weight", 0.5)),
+            atmo_residual_clip_c=float(cfg.get("atmo_residual_clip_c", 1.5)),
         )
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
@@ -1414,6 +1424,7 @@ class EnsembleProbabilityEngine:
             )
             hours_to_peak: float | None = None
             hours_to_close: float | None = None
+            peak_utc: datetime | None = None
             if day_trajectories and day_indices:
                 n_h = len(day_indices)
                 mean_curve = [
@@ -1727,7 +1738,25 @@ class EnsembleProbabilityEngine:
                 if self.use_nbp_rel_spread
                 else 1.0
             )
-            mu_c = base_mu_c + anchor_shift_c + ar1_shift_c
+            atmo_lgb_shift_c = (
+                compute_atmo_residual_lgb_shift_c(
+                    station=station,
+                    local_date=event.local_date,
+                    polarity=event.polarity,
+                    ensemble=ensemble,
+                    base_mu_c=base_mu_c,
+                    raw_std_c=raw_std_c,
+                    peak_utc=peak_utc,
+                    recent_bias_obs=eff_recent_bias,
+                    station_bias_c=bias_c,
+                    decision_time=decision_time,
+                    weight=self.atmo_residual_weight,
+                    clip_c=self.atmo_residual_clip_c,
+                )
+                if self.use_atmo_residual_lgb
+                else 0.0
+            )
+            mu_c = base_mu_c + anchor_shift_c + ar1_shift_c + atmo_lgb_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
 
             bounds_c = [

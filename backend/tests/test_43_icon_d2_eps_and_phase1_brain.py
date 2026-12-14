@@ -155,3 +155,100 @@ async def test_direct_nwp_shadow_feed_attaches_and_caches_icon_d2_eps(monkeypatc
     assert p_eglc["dwd_icon_d2_eps"]["by_date"]["2026-12-14"]["high_mean_c"] == 9.2
     assert "dwd_icon_d2_eps" not in p_epwa
     assert isinstance(feed._dwd_icon_d2_eps, DwdIconD2EpsShadowClient)
+
+
+def test_atmo_residual_lgb_corrector_strictly_causal_and_bounded() -> None:
+    from dataclasses import dataclass
+    from datetime import date
+
+    from weather_quant.domain.models import EnsembleSnapshot, Polarity
+    from weather_quant.probability.atmo_corrector import (
+        DEFAULT_ATMO_LGB_MODEL_PATH,
+        build_atmo_feature_vector,
+        compute_atmo_residual_lgb_shift_c,
+    )
+    from weather_quant.probability.engine import EnsembleProbabilityEngine
+
+    assert DEFAULT_ATMO_LGB_MODEL_PATH.exists()
+
+    @dataclass
+    class _BiasObs:
+        local_date: date
+        observed_at_utc: datetime
+        observed_temp_c: float
+        forecast_extreme_c: float
+
+    st = STATION_CATALOG["KLGA"]
+    dec_t = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    ens = EnsembleSnapshot(
+        event_id="ev1",
+        station_icao="KLGA",
+        fetched_at_utc=datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc),
+        ingested_at_utc=datetime(2026, 12, 10, 11, 1, tzinfo=timezone.utc),
+        models=["ecmwf_ifs025"],
+        member_count=1,
+        hourly_timestamps_utc=[datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc)],
+        member_temps_c=[[10.0]],
+        metadata={
+            "cloud_cover": [80.0, 90.0],
+            "cloud_cover_timestamps_utc": [
+                "2026-12-11T15:00:00+00:00",
+                "2026-12-11T18:00:00+00:00",
+            ],
+            "model_spread_c": 1.2,
+            "mos_anchors_by_date": {
+                "2026-12-11": {
+                    "nbm_atmo_wind_speed_mean_ms": 5.0,
+                    "nbm_atmo_wind_dir_sin": 0.5,
+                    "nbm_atmo_wind_dir_cos": -0.866,
+                }
+            },
+        },
+    )
+    # Include one valid past obs and one future obs (must be ignored!)
+    obs_list = [
+        _BiasObs(date(2026, 12, 9), datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc), 12.0, 10.5),
+        _BiasObs(date(2026, 12, 10), datetime(2026, 12, 11, 5, 0, tzinfo=timezone.utc), 25.0, 10.0),
+    ]
+
+    x = build_atmo_feature_vector(
+        station=st,
+        local_date=date(2026, 12, 11),
+        polarity=Polarity.HIGHEST,
+        ensemble=ens,
+        base_mu_c=10.0,
+        raw_std_c=1.1,
+        peak_utc=datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc),
+        recent_bias_obs=obs_list,
+        station_bias_c=0.2,
+        decision_time=dec_t,
+    )
+    assert x.shape == (1, 20)
+    assert abs(float(x[0, 0]) - 85.0) < 1e-3  # cloud_cover_mean
+    assert abs(float(x[0, 1]) - 1.3) < 1e-3   # lag1_res = (12.0 - 10.5) - 0.2 (ignored Dec 10 future obs!)
+    assert abs(float(x[0, 15]) - 18.0) < 1e-3  # 5.0 m/s -> 18.0 km/h
+
+    shift = compute_atmo_residual_lgb_shift_c(
+        station=st,
+        local_date=date(2026, 12, 11),
+        polarity=Polarity.HIGHEST,
+        ensemble=ens,
+        base_mu_c=10.0,
+        raw_std_c=1.1,
+        peak_utc=datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc),
+        recent_bias_obs=obs_list,
+        station_bias_c=0.2,
+        decision_time=dec_t,
+        weight=0.5,
+        clip_c=1.0,
+    )
+    assert -1.0 <= shift <= 1.0
+    assert shift != 0.0
+
+    # Verify strict default=False gating in EnsembleProbabilityEngine
+    eng_default = EnsembleProbabilityEngine.from_model_config({})
+    assert eng_default.use_atmo_residual_lgb is False
+    eng_on = EnsembleProbabilityEngine.from_model_config({"use_atmo_residual_lgb": True, "atmo_residual_weight": 0.4})
+    assert eng_on.use_atmo_residual_lgb is True
+    assert eng_on.atmo_residual_weight == 0.4
+
