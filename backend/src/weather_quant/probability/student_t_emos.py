@@ -57,6 +57,7 @@ DEFAULT_REGIONAL_FAMILY_HET_VAR: dict[str, tuple[float, float, float]] = {
 }
 
 AI_SHADOW_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
+CLEAN_DNWP_AI_MODELS: tuple[str, ...] = ("dnwp_ecmwf_aifs",)
 # Pure 1.3-3km convection-allowing physical NWP models (never mixed with statistical MOS or 10-55km globals)
 CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
     "gfs_hrrr",
@@ -67,8 +68,10 @@ CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
     "knmi_harmonie_arome_europe",
     "jma_msm",
 )
+CLEAN_DNWP_HIGHRES_MODELS: tuple[str, ...] = ("dnwp_national_local", "dnwp_hrrr")
 # Statistical MOS models present in shadow_models (handled separately via MOS pool to avoid double counting)
 MOS_SHADOW_MODELS: tuple[str, ...] = ("ncep_nbm_conus",)
+CLEAN_DNWP_MOS_MODELS: tuple[str, ...] = ("dnwp_nws_gridpoints", "dnwp_nws_wfo", "dnwp_nbm")
 # Coarser 10-55km regional/global synoptic models (used only as fallback when no convective HighRes exists)
 SYNOPTIC_SHADOW_MODELS: tuple[str, ...] = (
     "icon_eu",
@@ -126,6 +129,13 @@ DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
     "ukmo_global_deterministic_10km": 0.2665,
     "kma_gdps": 0.1979,
     "jma_gsm": 0.0913,
+    # Clean independent Direct NWP slot weights (only active when use_clean_direct_nwp_slots=True)
+    "dnwp_nws_gridpoints": 1.5000,
+    "dnwp_nws_wfo": 0.8000,
+    "dnwp_national_local": 1.0000,
+    "dnwp_ecmwf_aifs": 0.5500,
+    "dnwp_hrrr": 0.4500,
+    "dnwp_nbm": 0.5500,
 }
 
 
@@ -319,6 +329,102 @@ def extract_direct_nwp_extremes_c(
     return out
 
 
+def extract_clean_direct_nwp_slots_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_tz: timezone | ZoneInfo,
+    polarity: Polarity,
+) -> dict[str, float]:
+    """Extract independent ``metadata['direct_nwp']`` sources into dedicated never-colliding model slots.
+
+    Unlike ``extract_direct_nwp_extremes_c`` (which overwrites ``gfs_hrrr`` / ``ncep_nbm_conus``),
+    each source receives its own key (``dnwp_nws_gridpoints``, ``dnwp_nws_wfo``, ``dnwp_national_local``,
+    ``dnwp_ecmwf_aifs``, ``dnwp_hrrr``, ``dnwp_nbm``) so per-model EWMA bias is never contaminated.
+    """
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    dnwp = meta.get("direct_nwp")
+    if not isinstance(dnwp, dict):
+        return {}
+
+    def _extract_series(entry: Any, *, min_req_high: int = 10, min_req_low: int = 16) -> float | None:
+        if not isinstance(entry, dict):
+            return None
+        ts_list = entry.get("hourly_timestamps_utc")
+        vals_list = entry.get("hourly_c")
+        if not isinstance(ts_list, list) or not isinstance(vals_list, list):
+            return None
+        day_vals: list[float] = []
+        day_hours: set[int] = set()
+        for raw_ts, raw_v in zip(ts_list, vals_list):
+            dt = _parse_shadow_ts(str(raw_ts))
+            if dt is None:
+                continue
+            loc = dt.astimezone(station_tz)
+            if loc.date() != local_date:
+                continue
+            try:
+                fv = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                day_vals.append(fv)
+                day_hours.add(loc.hour)
+        if not day_vals:
+            return None
+        core_hours = {13, 14, 15, 16} if polarity == Polarity.HIGHEST else {4, 5, 6, 7}
+        has_core = len(day_hours & core_hours) >= 3
+        min_req = min_req_high if polarity == Polarity.HIGHEST else min_req_low
+        if has_core and len(day_vals) >= min_req:
+            return max(day_vals) if polarity == Polarity.HIGHEST else min(day_vals)
+        return None
+
+    out: dict[str, float] = {}
+    for src_key, slot_key in (
+        ("nws_gridpoints_hourly", "dnwp_nws_gridpoints"),
+        ("national_local_hourly", "dnwp_national_local"),
+        ("hrrr_direct_hourly", "dnwp_hrrr"),
+        ("nbm_direct_hourly", "dnwp_nbm"),
+    ):
+        val = _extract_series(dnwp.get(src_key))
+        if val is not None:
+            out[slot_key] = val
+
+    # ECMWF AIFS direct uses 6-hourly steps (4 steps/day) -> allow >= 3 points covering local day
+    aifs_entry = dnwp.get("ecmwf_aifs_direct_hourly")
+    if isinstance(aifs_entry, dict):
+        ts_list = aifs_entry.get("hourly_timestamps_utc")
+        vals_list = aifs_entry.get("hourly_c")
+        if isinstance(ts_list, list) and isinstance(vals_list, list):
+            day_vals = []
+            for raw_ts, raw_v in zip(ts_list, vals_list):
+                dt = _parse_shadow_ts(str(raw_ts))
+                if dt is not None and dt.astimezone(station_tz).date() == local_date:
+                    try:
+                        fv = float(raw_v)
+                        if math.isfinite(fv):
+                            day_vals.append(fv)
+                    except (TypeError, ValueError):
+                        pass
+            if len(day_vals) >= 4:
+                out["dnwp_ecmwf_aifs"] = max(day_vals) if polarity == Polarity.HIGHEST else min(day_vals)
+
+    wfo = dnwp.get("nws_wfo_minmax")
+    if isinstance(wfo, dict):
+        fld = "max_c_by_date" if polarity == Polarity.HIGHEST else "min_c_by_date"
+        by_date = wfo.get(fld)
+        if isinstance(by_date, dict):
+            raw_v = by_date.get(local_date.isoformat())
+            if raw_v is not None:
+                try:
+                    fv = float(raw_v)
+                    if math.isfinite(fv):
+                        out["dnwp_nws_wfo"] = fv
+                except (TypeError, ValueError):
+                    pass
+
+    return out
+
+
 def extract_shadow_model_extremes_c(
     ensemble: EnsembleSnapshot,
     local_date: date,
@@ -328,6 +434,7 @@ def extract_shadow_model_extremes_c(
     min_hours: int = 12,
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
+    use_clean_direct_nwp_slots: bool = False,
 ) -> dict[str, float]:
     """Extract per-model local-date extremes from ``ensemble.metadata['shadow_models']``."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
@@ -378,6 +485,16 @@ def extract_shadow_model_extremes_c(
             polarity=polarity,
         )
         for k, v in direct_ext.items():
+            out[k] = v
+
+    if use_clean_direct_nwp_slots:
+        clean_slots = extract_clean_direct_nwp_slots_c(
+            ensemble=ensemble,
+            local_date=local_date,
+            station_tz=station_tz,
+            polarity=polarity,
+        )
+        for k, v in clean_slots.items():
             out[k] = v
     return out
 
@@ -856,6 +973,7 @@ def compute_debiased_per_model_details(
     location_nu: float = 6.0,
     extra_highres_models: Sequence[str] = (),
     skip_synoptic_fallback: bool = False,
+    use_clean_direct_nwp_slots: bool = False,
 ) -> PerModelDebiasResult:
     """Debias each physical/AI model independently before clean family aggregation.
 
@@ -935,17 +1053,24 @@ def compute_debiased_per_model_details(
 
     seen_hr: set[str] = set()
     hr_pool: list[str] = []
-    for m_name in (*CONVECTIVE_HIGHRES_MODELS, *extra_highres_models):
+    hr_sources = (
+        (*CONVECTIVE_HIGHRES_MODELS, *CLEAN_DNWP_HIGHRES_MODELS, *extra_highres_models)
+        if use_clean_direct_nwp_slots
+        else (*CONVECTIVE_HIGHRES_MODELS, *extra_highres_models)
+    )
+    for m_name in hr_sources:
         if m_name not in seen_hr:
             seen_hr.add(m_name)
             hr_pool.append(m_name)
     raw_hr, d_hr, b_hr = _agg_pool(hr_pool)
-    raw_ai, d_ai, b_ai = _agg_pool(AI_SHADOW_MODELS)
+    ai_pool = (*AI_SHADOW_MODELS, *CLEAN_DNWP_AI_MODELS) if use_clean_direct_nwp_slots else AI_SHADOW_MODELS
+    raw_ai, d_ai, b_ai = _agg_pool(ai_pool)
     raw_mos: float | None = None
     d_mos: float | None = None
     b_mos: float | None = None
     if w_mos > _EPS:
-        raw_mos, d_mos, b_mos = _agg_pool(MOS_SHADOW_MODELS)
+        mos_pool = (*MOS_SHADOW_MODELS, *CLEAN_DNWP_MOS_MODELS) if use_clean_direct_nwp_slots else MOS_SHADOW_MODELS
+        raw_mos, d_mos, b_mos = _agg_pool(mos_pool)
     raw_syn: float | None = None
     d_syn: float | None = None
     b_syn: float | None = None
@@ -1616,6 +1741,8 @@ def compute_external_mos_posterior(
     region: str | None = None,
     use_v4_6_aligned_calibration: bool = False,
     dedupe_nbm_anchor: bool = False,
+    use_direct_nwp_anchor: bool = False,
+    station_timezone: str | None = None,
 ) -> tuple[float, float]:
     """Blend external $0 MOS/TAF/LAMP anchors and contract sigma_c smoothly on agreement.
 
@@ -1628,8 +1755,11 @@ def compute_external_mos_posterior(
     if local_date is not None and isinstance(by_date, dict) and by_date:
         day_meta = by_date.get(local_date.isoformat())
         if not isinstance(day_meta, dict) or not day_meta:
-            return 0.0, 1.0
-        src_meta = day_meta
+            if not use_direct_nwp_anchor:
+                return 0.0, 1.0
+            src_meta = {}
+        else:
+            src_meta = day_meta
     else:
         src_meta = meta
 
@@ -1717,6 +1847,22 @@ def compute_external_mos_posterior(
                 unc_val = default_unc_by_pref[pref]
             entries.append((pref, val, unc_val))
             break
+
+    if use_direct_nwp_anchor and local_date is not None:
+        try:
+            st_tz: timezone | ZoneInfo = ZoneInfo(station_timezone) if station_timezone else timezone.utc
+        except Exception:
+            st_tz = timezone.utc
+        dnwp_slots = extract_clean_direct_nwp_slots_c(ensemble, local_date, st_tz, polarity)
+        reg_u_dn = (region or "").strip().upper()
+        if reg_u_dn == "US":
+            if "dnwp_nws_gridpoints" in dnwp_slots:
+                entries.append(("dnwp_nws_gridpoints", dnwp_slots["dnwp_nws_gridpoints"], 0.65))
+            if "dnwp_nws_wfo" in dnwp_slots:
+                entries.append(("dnwp_nws_wfo", dnwp_slots["dnwp_nws_wfo"], 0.75))
+        else:
+            if "dnwp_national_local" in dnwp_slots:
+                entries.append(("dnwp_national_local", dnwp_slots["dnwp_national_local"], 0.80))
 
     if not entries:
         return 0.0, 1.0

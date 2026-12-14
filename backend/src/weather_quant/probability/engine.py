@@ -478,6 +478,10 @@ class EnsembleProbabilityEngine:
         bucket_temperature_scale: float = 1.0,
         use_shash_cdf: bool = False,
         shash_params_by_polarity: Mapping[str, Sequence[float]] | None = None,
+        use_d1_boundary_v2: bool = False,
+        use_clean_direct_nwp_slots: bool = False,
+        use_direct_nwp_anchor: bool = False,
+        bucket_temperature_scale_by_season: Mapping[str, float] | None = None,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -534,6 +538,18 @@ class EnsembleProbabilityEngine:
             else 1.0
         )
         self.use_shash_cdf = bool(use_shash_cdf)
+        self.use_d1_boundary_v2 = bool(use_d1_boundary_v2)
+        self.use_clean_direct_nwp_slots = bool(use_clean_direct_nwp_slots)
+        self.use_direct_nwp_anchor = bool(use_direct_nwp_anchor)
+        self.bucket_temperature_scale_by_season: dict[str, float] | None = (
+            {
+                str(k).strip().upper(): max(0.25, min(3.0, float(v)))
+                for k, v in bucket_temperature_scale_by_season.items()
+                if float(v) > 0.0
+            }
+            if bucket_temperature_scale_by_season
+            else None
+        )
         self.shash_params_by_polarity: dict[str, tuple[float, float, float]] = {}
         if shash_params_by_polarity:
             for pk, vals in shash_params_by_polarity.items():
@@ -668,6 +684,10 @@ class EnsembleProbabilityEngine:
             bucket_temperature_scale=float(cfg.get("bucket_temperature_scale", 1.0)),
             use_shash_cdf=bool(cfg.get("use_shash_cdf", False)),
             shash_params_by_polarity=cfg.get("shash_params_by_polarity"),
+            use_d1_boundary_v2=bool(cfg.get("use_d1_boundary_v2", False)),
+            use_clean_direct_nwp_slots=bool(cfg.get("use_clean_direct_nwp_slots", False)),
+            use_direct_nwp_anchor=bool(cfg.get("use_direct_nwp_anchor", False)),
+            bucket_temperature_scale_by_season=cfg.get("bucket_temperature_scale_by_season"),
         )
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
@@ -1481,9 +1501,13 @@ class EnsembleProbabilityEngine:
                         polarity=event.polarity,
                         use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
                         use_direct_nwp_override=self.use_direct_nwp_override,
+                        use_clean_direct_nwp_slots=self.use_clean_direct_nwp_slots,
                     )
                     if self.use_horizon_family_weights:
-                        has_mos_shadow = any(m in shadow_ext_map for m in MOS_SHADOW_MODELS)
+                        has_mos_shadow = any(m in shadow_ext_map for m in MOS_SHADOW_MODELS) or (
+                            self.use_clean_direct_nwp_slots
+                            and any(k.startswith("dnwp_n") for k in shadow_ext_map)
+                        )
                         fam_w_pm = compute_horizon_adjusted_family_weights(
                             fam_w_pm, hours_to_peak, has_mos=has_mos_shadow
                         )
@@ -1504,6 +1528,7 @@ class EnsembleProbabilityEngine:
                         location_nu=self.student_t_df,
                         extra_highres_models=extra_hr,
                         skip_synoptic_fallback=self.use_v4_6_aligned_calibration,
+                        use_clean_direct_nwp_slots=self.use_clean_direct_nwp_slots,
                     )
                     per_family_mu_c = pm_res.debiased_mean_c
                     per_family_bias_c = pm_res.effective_bias_c
@@ -1640,12 +1665,14 @@ class EnsembleProbabilityEngine:
                 mos_anchor_weight=self.mos_anchor_weight,
                 sigma_shrink_strength=self.mos_sigma_shrink_strength,
                 skip_nbm_anchor=mos_shadow_used,
-                local_date=event.local_date if self.use_v4_4_calibration else None,
+                local_date=event.local_date if (self.use_v4_4_calibration or self.use_direct_nwp_anchor) else None,
                 use_lamp_taf_anchors=self.use_lamp_taf_anchors,
                 hours_to_close=hours_to_close,
                 region=station_region,
                 use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
                 dedupe_nbm_anchor=self.dedupe_nbm_anchor,
+                use_direct_nwp_anchor=self.use_direct_nwp_anchor,
+                station_timezone=station.timezone,
             )
             mu_c = base_mu_c + anchor_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale)
@@ -1834,13 +1861,25 @@ class EnsembleProbabilityEngine:
 
         f_obs_raw = _ens_mean_at(obs_u)
         f_mid_raw = _ens_mean_at(day_start_utc)
+        # Bug fix #1 (use_d1_boundary_v2): METAR spike-guard (|ΔT| >= 5°C vs ensemble, e.g. SAEZ 28°C glitch)
+        if self.use_d1_boundary_v2 and f_obs_raw is not None and abs(t_obs - f_obs_raw) >= 5.0:
+            return list(layer2.bias_probs)
+
         diurnal_step = (
             max(-3.0, min(3.0, f_mid_raw - f_obs_raw))
             if (f_mid_raw is not None and f_obs_raw is not None)
             else 0.0
         )
         mu_00 = t_obs + diurnal_step
-        sig_00 = max(0.35, 0.45 * math.sqrt(max(0.25, hrs_before_mid)))
+        if self.use_d1_boundary_v2:
+            # Bug fix #2: heavy-tailed Student-t(df=4.5) midnight boundary with wider floor >= 0.65°C
+            sig_00 = max(0.65, 0.55 * math.sqrt(max(0.25, hrs_before_mid)))
+            nu_00 = 4.5
+            scale_00 = sig_00 * math.sqrt((nu_00 - 2.0) / nu_00)
+        else:
+            sig_00 = max(0.35, 0.45 * math.sqrt(max(0.25, hrs_before_mid)))
+            nu_00 = None
+            scale_00 = sig_00
 
         mu_day = layer2.mu_c
         nu = layer2.student_t_nu
@@ -1850,13 +1889,35 @@ class EnsembleProbabilityEngine:
             for b in event.buckets
         ]
 
+        # Bug fix #3: preserve SHASH CDF when use_shash_cdf=True instead of overwriting with Student-t
+        use_shash_day = self.use_d1_boundary_v2 and self.use_shash_cdf
+        if use_shash_day:
+            pol_key = event.polarity.value.upper()
+            sh_skew, sh_tail, sh_scale_mult = self.shash_params_by_polarity.get(
+                pol_key, (0.0, 0.85, 1.0)
+            )
+            sh_eff_scale = max(0.20, float(layer2.sigma_c) * sh_scale_mult)
+            sh_eff_tail = max(0.25, float(sh_tail))
+            sh_eff_skew = float(sh_skew)
+        else:
+            sh_eff_scale = 1.0
+            sh_eff_tail = 1.0
+            sh_eff_skew = 0.0
+
         rho = self.d1_boundary_corr
 
         def _cdf(x: float) -> float:
             if not math.isfinite(x):
                 return 0.0 if x < 0.0 else 1.0
-            f_day = float(stats.t.cdf((x - mu_day) / scale_t, df=nu))
-            f_00 = float(stats.norm.cdf((x - mu_00) / sig_00))
+            if use_shash_day:
+                z_sh = math.sinh(sh_eff_tail * math.asinh((x - mu_day) / sh_eff_scale) - sh_eff_skew)
+                f_day = float(stats.norm.cdf(z_sh))
+            else:
+                f_day = float(stats.t.cdf((x - mu_day) / scale_t, df=nu))
+            if nu_00 is not None:
+                f_00 = float(stats.t.cdf((x - mu_00) / scale_00, df=nu_00))
+            else:
+                f_00 = float(stats.norm.cdf((x - mu_00) / sig_00))
             if event.polarity == Polarity.HIGHEST:
                 f_ind = f_day * f_00
                 if rho <= 0.0:
@@ -2007,11 +2068,20 @@ class EnsembleProbabilityEngine:
                 layer2=layer2,
             )
 
-        if abs(self.bucket_temperature_scale - 1.0) > 1e-6:
+        eff_temp_scale = self.bucket_temperature_scale
+        if self.bucket_temperature_scale_by_season:
+            m_num = event.local_date.month
+            season_key = (
+                "DJF"
+                if m_num in (12, 1, 2)
+                else ("MAM" if m_num in (3, 4, 5) else ("JJA" if m_num in (6, 7, 8) else "SON"))
+            )
+            eff_temp_scale = self.bucket_temperature_scale_by_season.get(season_key, eff_temp_scale)
+        if abs(eff_temp_scale - 1.0) > 1e-6:
             intraday_probs = apply_bucket_temperature_scale(
                 intraday_probs,
                 impossible_mask,
-                self.bucket_temperature_scale,
+                eff_temp_scale,
             )
 
         bucket_records = [
@@ -2446,6 +2516,7 @@ def build_daily_bias_observations_from_history(
                 local_date=d,
                 station_timezone=station.timezone,
                 polarity=polarity,
+                use_clean_direct_nwp_slots=True,
             )
             obs_shadow_ext = {k: round(float(v), 4) for k, v in sh_map.items()} if sh_map else None
             raw_basis_c = obs_old3_c

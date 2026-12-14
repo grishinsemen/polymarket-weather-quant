@@ -14,6 +14,7 @@ import argparse
 import bisect
 import json
 import math
+import pickle
 import sqlite3
 import sys
 import time
@@ -43,7 +44,11 @@ from weather_quant.domain.models import (
 from weather_quant.probability.engine import (
     DailyBiasObservation,
     EnsembleProbabilityEngine,
-    resolve_winning_bucket_id,
+    bucket_distance,
+    bucket_effective_bounds,
+    build_daily_bias_observations_from_history,
+    round_half_away,
+    to_event_unit,
 )
 from weather_quant.probability.student_t_emos import (
     _parse_shadow_ts,
@@ -110,17 +115,24 @@ def load_events_and_models_ro(db_path: Path) -> tuple[list[WeatherEvent], dict[s
     models: dict[str, ModelVersionRecord] = {}
     for row in cur.execute(
         """
-        SELECT model_version, description, artifact_path, config_json, is_active, created_at_utc
+        SELECT model_version, model_type, description, feature_schema_hash,
+               train_start_utc, train_end_utc, brier_score, pinball_loss,
+               config_json, is_active, created_at_utc
         FROM model_versions
         """
     ).fetchall():
         models[row[0]] = ModelVersionRecord(
             model_version=row[0],
-            description=row[1] or "",
-            artifact_path=row[2],
-            config_json=json.loads(row[3]) if row[3] else {},
-            is_active=bool(row[4]),
-            created_at_utc=datetime.fromisoformat(row[5]),
+            model_type=row[1] or "emos",
+            description=row[2] or "",
+            feature_schema_hash=row[3] or "",
+            train_start_utc=datetime.fromisoformat(row[4]) if row[4] else None,
+            train_end_utc=datetime.fromisoformat(row[5]) if row[5] else None,
+            brier_score=float(row[6]) if row[6] is not None else None,
+            pinball_loss=float(row[7]) if row[7] is not None else None,
+            config_json=json.loads(row[8]) if row[8] else {},
+            is_active=bool(row[9]),
+            created_at_utc=datetime.fromisoformat(row[10]),
         )
 
     conn.close()
@@ -132,6 +144,20 @@ def _local_day_start_utc(event: WeatherEvent) -> datetime:
     return datetime(
         event.local_date.year, event.local_date.month, event.local_date.day, 0, 0, tzinfo=tz
     ).astimezone(timezone.utc)
+
+
+def _resolve_winning_bucket_id(event: WeatherEvent, extreme_c: float) -> str | None:
+    if not event.buckets:
+        return None
+    extreme_unit = to_event_unit(extreme_c, event.unit)
+    bounds = [bucket_effective_bounds(b) for b in event.buckets]
+    is_integer = any(b[2] for b in bounds)
+    test_val = float(round_half_away(extreme_unit)) if is_integer else extreme_unit
+    for idx, (low, high, _) in enumerate(bounds):
+        if low <= test_val < high:
+            return event.buckets[idx].bucket_id
+    best_i = min(range(len(bounds)), key=lambda i: bucket_distance(test_val, bounds[i][0], bounds[i][1]))
+    return event.buckets[best_i].bucket_id
 
 
 def resolve_settled_truth(
@@ -146,7 +172,7 @@ def resolve_settled_truth(
         day_obs: list[MetarObservation] = []
         hours_seen: set[int] = set()
         for m in metars_by_station.get(icao, ()):
-            if not m.is_routine:
+            if not m.is_routine or m.raw_report.strip().upper().startswith("SPECI"):
                 continue
             loc = m.observed_at_utc.astimezone(tz)
             if loc.date() == ev.local_date:
@@ -156,15 +182,13 @@ def resolve_settled_truth(
         if len(hours_seen) < 18:
             continue
         temps = [
-            float(m.remark_tenths_c)
-            if (ev.remark_tenths_enabled and m.has_remark_tenths and m.remark_tenths_c is not None)
-            else float(m.temp_c)
+            EnsembleProbabilityEngine.obs_settlement_temp_c(m, ev.remark_tenths_enabled)
             for m in day_obs
         ]
         if not temps:
             continue
         ext_c = max(temps) if ev.polarity == Polarity.HIGHEST else min(temps)
-        win_id = resolve_winning_bucket_id(ev, ext_c)
+        win_id = _resolve_winning_bucket_id(ev, ext_c)
         if win_id is not None:
             truth[ev.event_id] = (win_id, ext_c)
     return truth
@@ -335,7 +359,7 @@ def evaluate_model_brain_only(
     horizons_hours: Sequence[float],
 ) -> dict[str, Any]:
     """Run leak-free multi-horizon Brain-Only evaluation for one ModelVersionRecord."""
-    engine = EnsembleProbabilityEngine.from_model_version(model_rec)
+    engine = EnsembleProbabilityEngine.from_model_config(model_rec.config_json)
     # Pre-sort ensembles and metars by timestamp for bisect
     ens_ts_by_st: dict[str, list[float]] = {
         ic: [e.ingested_at_utc.timestamp() for e in arr] for ic, arr in ensembles_by_station.items()
@@ -343,51 +367,40 @@ def evaluate_model_brain_only(
     met_ts_by_st: dict[str, list[float]] = {
         ic: [m.observed_at_utc.timestamp() for m in arr] for ic, arr in metars_by_station.items()
     }
+    station_by_icao: dict[str, Station] = {e.station.icao.strip().upper(): e.station for e in bias_events}
 
-    # Build chronological DailyBiasObservation per (station, polarity) from ALL settled events
-    # using freshest premarket ensemble before local_date start (strictly causal per event!)
-    bias_by_st_pol: dict[tuple[str, Polarity], list[DailyBiasObservation]] = defaultdict(list)
-    global_bias_by_pol: dict[Polarity, list[DailyBiasObservation]] = defaultdict(list)
+    # Cache causal bias observations per (icao, polarity, local_date) using exact production builder
+    rolling_bias_cache: dict[tuple[str, str, date], list[DailyBiasObservation]] = {}
 
-    for ev in bias_events:
-        if ev.event_id not in truth:
-            continue
-        _, actual_c = truth[ev.event_id]
-        icao = ev.station.icao.strip().upper()
-        d0_ts = _local_day_start_utc(ev).timestamp()
-        e_arr = ensembles_by_station.get(icao, [])
-        e_tss = ens_ts_by_st.get(icao, [])
-        idx = bisect.bisect_left(e_tss, d0_ts) - 1
-        if idx < 0:
-            continue
-        ens = e_arr[idx]
-        tz = ZoneInfo(ev.station.timezone)
-        day_indices = [
-            i for i, ts in enumerate(ens.hourly_timestamps_utc) if ts.astimezone(tz).date() == ev.local_date
-        ]
-        if len(day_indices) < 12:
-            continue
-        raw_ext = [
-            (max(tr[i] for i in day_indices) if ev.polarity == Polarity.HIGHEST else min(tr[i] for i in day_indices))
-            for tr in ens.member_temps_c
-            if len(tr) > max(day_indices)
-        ]
-        if not raw_ext:
-            continue
-        day_end_utc = (_local_day_start_utc(ev) + timedelta(days=1))
-        obs = engine.build_bias_observation(
-            station=ev.station,
-            local_date=ev.local_date,
-            polarity=ev.polarity,
-            ensemble=ens,
-            day_indices=day_indices,
-            raw_extremes_c=raw_ext,
-            actual_extreme_c=actual_c,
-            observed_at_utc=day_end_utc,
-        )
-        if obs is not None:
-            bias_by_st_pol[(icao, ev.polarity)].append(obs)
-            global_bias_by_pol[ev.polarity].append(obs)
+    def _get_bias(st: Station, pol: Polarity, ldate: date, rmk: bool, dec_time: datetime) -> list[DailyBiasObservation]:
+        ic = st.icao.strip().upper()
+        ck = (ic, pol.value, ldate)
+        if ck not in rolling_bias_cache:
+            dec_ts = dec_time.timestamp()
+            e_arr = ensembles_by_station.get(ic, [])
+            e_hi = bisect.bisect_left(ens_ts_by_st.get(ic, []), dec_ts)
+            m_arr = metars_by_station.get(ic, [])
+            m_hi = bisect.bisect_left(met_ts_by_st.get(ic, []), dec_ts)
+            rolling_bias_cache[ck] = build_daily_bias_observations_from_history(
+                station=st,
+                polarity=pol,
+                remark_tenths_enabled=rmk,
+                ensembles=e_arr[:e_hi],
+                metars=m_arr[:m_hi],
+                before_local_date=ldate,
+                window_days=engine.bias_window_days,
+                decision_time_utc=dec_time,
+                use_regional_nwp_weights=engine.use_regional_nwp_weights,
+                regional_nwp_weights=engine.regional_nwp_weights,
+                use_shadow_phys_ai=engine.use_shadow_phys_ai,
+                regional_family_weights=engine.regional_family_weights,
+                shadow_model_weights=engine.shadow_model_weights,
+                use_family_variance=engine.use_family_variance,
+                regional_het_var=engine.regional_het_var,
+                regional_family_het_var=engine.regional_family_het_var,
+                select_freshest_premarket=engine.use_freshest_premarket_bias,
+            )
+        return rolling_bias_cache[ck]
 
     out_by_horizon: dict[str, Any] = {}
     for h in horizons_hours:
@@ -408,16 +421,20 @@ def evaluate_model_brain_only(
             if idx < 0:
                 continue
             ens = e_arr[idx]
-            # Strict temporal check
             if ens.ingested_at_utc >= dec_time:
                 continue
 
-            # Prior routine METARs (for D-1 boundary / intraday)
             m_arr = metars_by_station.get(icao, [])
             m_tss = met_ts_by_st.get(icao, [])
             m_hi = bisect.bisect_left(m_tss, dec_ts)
             m_lo = bisect.bisect_left(m_tss, dec_ts - 48 * 3600.0)
             recent_metars = m_arr[m_lo:m_hi]
+
+            s_bias = _get_bias(ev.station, ev.polarity, ev.local_date, ev.remark_tenths_enabled, dec_time)
+            g_bias: list[DailyBiasObservation] = []
+            for other_ic, other_st in station_by_icao.items():
+                if other_ic != icao:
+                    g_bias.extend(_get_bias(other_st, ev.polarity, ev.local_date, ev.remark_tenths_enabled, dec_time))
 
             clock = VirtualClock(dec_time)
             try:
@@ -425,12 +442,12 @@ def evaluate_model_brain_only(
                     station=ev.station,
                     event=ev,
                     ensemble=ens,
-                    recent_bias_obs=bias_by_st_pol.get((icao, ev.polarity), ()),
+                    recent_bias_obs=s_bias,
                     intraday_metars=recent_metars,
                     clock=clock,
                     model_version=model_rec.model_version,
                     strict_temporal=True,
-                    global_bias_obs=global_bias_by_pol.get(ev.polarity, ()),
+                    global_bias_obs=g_bias,
                 )
             except Exception:
                 continue
@@ -442,7 +459,21 @@ def evaluate_model_brain_only(
             pw = p_mod.get(win_id, _PROB_FLOOR)
             ll_mod = -math.log(max(_PROB_FLOOR, pw))
             brier_mod = sum(((1.0 if bid == win_id else 0.0) - p) ** 2 for bid, p in p_mod.items())
-            p50 = snap.p50_temp_c
+            # Implied mean temperature in C from finite bucket bounds
+            ev_b_by_id = {b.bucket_id: b for b in ev.buckets}
+            w_t_num = 0.0
+            w_t_den = 0.0
+            for bid, p_val in p_mod.items():
+                bk = ev_b_by_id.get(bid)
+                if bk is None:
+                    continue
+                lo_c, hi_c, _ = bucket_effective_bounds(bk)
+                if math.isfinite(lo_c) and math.isfinite(hi_c):
+                    mid_u = 0.5 * (lo_c + hi_c)
+                    mid_c = (mid_u - 32.0) * 5.0 / 9.0 if ev.unit.upper() == "F" else mid_u
+                    w_t_num += p_val * mid_c
+                    w_t_den += p_val
+            p50 = (w_t_num / w_t_den) if w_t_den > 0.25 else None
             err_c = (p50 - actual_c) if p50 is not None else None
 
             mkt_dist = markets.get(ev.event_id, {}).get(hkey)
@@ -661,12 +692,54 @@ def audit_direct_nwp_sources(
     return summary
 
 
+def build_contour1_candidates(base_rec: ModelVersionRecord) -> list[ModelVersionRecord]:
+    """Build in-memory Contour 1 ablation candidates strictly on top of v4.6.2 (zero DB edits)."""
+    base_cfg = dict(base_rec.config_json or {})
+    djf_season_map = {"DJF": 1.0712, "MAM": 0.9869, "JJA": 0.8726, "SON": 0.9077}
+
+    def _mk(name: str, overrides: dict[str, Any]) -> ModelVersionRecord:
+        return base_rec.model_copy(
+            update={"model_version": name, "config_json": {**base_cfg, **overrides}, "is_active": False}
+        )
+
+    return [
+        base_rec,
+        _mk("v4.6.2+d1v2", {"use_d1_boundary_v2": True}),
+        _mk(
+            "v4.6.2+djf_tau",
+            {"bucket_temperature_scale_by_season": djf_season_map, "mos_sigma_shrink_strength": 0.0},
+        ),
+        _mk("v4.6.2+dnwp_slots", {"use_clean_direct_nwp_slots": True}),
+        _mk("v4.6.2+dnwp_anchor", {"use_direct_nwp_anchor": True}),
+        _mk(
+            "v4.6.2+d1v2+djf+dnwp_anchor",
+            {
+                "use_d1_boundary_v2": True,
+                "bucket_temperature_scale_by_season": djf_season_map,
+                "mos_sigma_shrink_strength": 0.0,
+                "use_direct_nwp_anchor": True,
+            },
+        ),
+        _mk(
+            "v4.6.2+d1v2+djf+dnwp_all",
+            {
+                "use_d1_boundary_v2": True,
+                "bucket_temperature_scale_by_season": djf_season_map,
+                "mos_sigma_shrink_strength": 0.0,
+                "use_clean_direct_nwp_slots": True,
+                "use_direct_nwp_anchor": True,
+            },
+        ),
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fast multi-horizon Brain-Only evaluator")
     parser.add_argument("--start-date", default="2026-12-02")
     parser.add_argument("--end-date", default="2026-12-13")
     parser.add_argument("--horizons", default="24,12,6,1")
     parser.add_argument("--models", default="emos-phys-ai-v4.6.2")
+    parser.add_argument("--suite", choices=("", "contour1"), default="")
     parser.add_argument("--audit-dnwp", action="store_true")
     parser.add_argument("--out-json", default="")
     args = parser.parse_args()
@@ -681,12 +754,21 @@ def main() -> None:
     horizons = [float(x.strip()) for x in args.horizons.split(",") if x.strip()]
 
     archive = ParquetArchiveStore(data_dir / "archive")
-    # Load ensembles & metars covering 14 days prior for causal bias warm-up
-    load_start = datetime(d_start.year, d_start.month, d_start.day, tzinfo=timezone.utc) - timedelta(days=14)
+    # Load ensembles & metars covering 7 days prior (warmstart covers 365d <= Nov 24) and cache pickle locally
+    load_start = datetime(d_start.year, d_start.month, d_start.day, tzinfo=timezone.utc) - timedelta(days=7)
     load_end = datetime(d_end.year, d_end.month, d_end.day, 23, 59, 59, tzinfo=timezone.utc) + timedelta(days=2)
 
-    all_ens = archive.read_ensembles(start_utc=load_start, end_utc=load_end)
-    all_met = archive.read_metars(start_utc=load_start, end_utc=load_end)
+    scratch_dir = WORKTREE_ROOT / ".scratch" / "overnight-rd"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    pkl_path = scratch_dir / f"ens_met_{load_start.date()}_{d_end}.pkl"
+    if pkl_path.exists():
+        with pkl_path.open("rb") as fh:
+            all_ens, all_met = pickle.load(fh)
+    else:
+        all_ens = archive.read_ensemble_snapshots(start_utc=load_start, end_utc=load_end)
+        all_met = archive.read_metar_observations(start_utc=load_start, end_utc=load_end)
+        with pkl_path.open("wb") as fh:
+            pickle.dump((all_ens, all_met), fh, protocol=pickle.HIGHEST_PROTOCOL)
 
     ens_by_st: dict[str, list[EnsembleSnapshot]] = defaultdict(list)
     for e in all_ens:
@@ -700,12 +782,11 @@ def main() -> None:
     for arr in met_by_st.values():
         arr.sort(key=lambda x: x.observed_at_utc)
 
-    # Resolve truth for all events up to d_end (including prior 14d for causal bias)
-    prior_events = [e for e in events_all if (d_start - timedelta(days=14)) <= e.local_date <= d_end]
+    prior_events = [e for e in events_all if (d_start - timedelta(days=7)) <= e.local_date <= d_end]
     truth = resolve_settled_truth(prior_events, met_by_st)
     target_settled = [e for e in events if e.event_id in truth]
 
-    cache_path = WORKTREE_ROOT / ".scratch" / "overnight-rd" / f"brain_markets_{d_start}_{d_end}.json"
+    cache_path = scratch_dir / f"brain_markets_{d_start}_{d_end}.json"
     markets = extract_or_load_market_horizon_cache(
         archive_dir=data_dir / "archive",
         events=target_settled,
@@ -725,13 +806,16 @@ def main() -> None:
         "models": {},
     }
 
-    for mv in [m.strip() for m in args.models.split(",") if m.strip()]:
-        if mv not in models_db:
-            print(f"[WARN] Model {mv} not in DB, skipping")
-            continue
+    if args.suite == "contour1":
+        model_recs = build_contour1_candidates(models_db["emos-phys-ai-v4.6.2"])
+    else:
+        model_recs = [models_db[m.strip()] for m in args.models.split(",") if m.strip() and m.strip() in models_db]
+
+    for mrec in model_recs:
+        mv = mrec.model_version
         t1 = time.perf_counter()
         res = evaluate_model_brain_only(
-            model_rec=models_db[mv],
+            model_rec=mrec,
             eval_events=target_settled,
             bias_events=prior_events,
             truth=truth,
