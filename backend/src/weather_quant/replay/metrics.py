@@ -141,6 +141,14 @@ class StrategyContourMetrics(BaseModel):
     total_traded_stations: int = 0
     best_station: StationPnlSummary | None = None
     worst_station: StationPnlSummary | None = None
+    # Point 6: Settled vs Open PnL separation & daily block-bootstrap 95% CI
+    settled_pnl_usd: float = 0.0
+    open_unrealized_pnl_usd: float = 0.0
+    settled_position_count: int = 0
+    open_position_count: int = 0
+    bootstrap_pnl_ci95_low: float | None = None
+    bootstrap_pnl_ci95_high: float | None = None
+    bootstrap_prob_positive: float | None = None
 
 
 class ReplayDiagnostics(BaseModel):
@@ -716,12 +724,33 @@ def compute_strategy_contour_metrics(
         station_pnl.setdefault(icao, 0.0)
 
     pos_pnls: list[float] = []
+    settled_pnl_usd = 0.0
+    open_unrealized_pnl_usd = 0.0
+    settled_position_count = 0
+    open_position_count = 0
     for p in positions:
         pnl = float(p.realized_pnl_usd) + float(p.unrealized_pnl_usd)
+        if p.status in ("CLOSED", "SETTLED"):
+            settled_pnl_usd += float(p.realized_pnl_usd)
+            settled_position_count += 1
+        elif p.status == "OPEN":
+            open_unrealized_pnl_usd += float(p.unrealized_pnl_usd)
+            open_position_count += 1
         if abs(pnl) > _EPS or p.status in ("CLOSED", "SETTLED"):
             pos_pnls.append(pnl)
         icao = p.station_icao.strip().upper()
         station_pnl[icao] = station_pnl.get(icao, 0.0) + pnl
+
+    # Daily PnL increments for calendar-day block bootstrap 95% CI
+    daily_pnl_deltas: list[float] = []
+    if by_day:
+        ordered_days = sorted(by_day)
+        prev_eq = initial_bankroll
+        for dkey in ordered_days:
+            cur_eq = by_day[dkey]
+            daily_pnl_deltas.append(cur_eq - prev_eq)
+            prev_eq = cur_eq
+    boot_lo, boot_hi, boot_pos = compute_daily_block_bootstrap_ci(daily_pnl_deltas)
 
     total_pos_pnl = sum(pos_pnls)
     top3_share: float | None = None
@@ -764,7 +793,41 @@ def compute_strategy_contour_metrics(
         total_traded_stations=len(station_summaries),
         best_station=best_station,
         worst_station=worst_station,
+        settled_pnl_usd=round(settled_pnl_usd, 4),
+        open_unrealized_pnl_usd=round(open_unrealized_pnl_usd, 4),
+        settled_position_count=settled_position_count,
+        open_position_count=open_position_count,
+        bootstrap_pnl_ci95_low=boot_lo,
+        bootstrap_pnl_ci95_high=boot_hi,
+        bootstrap_prob_positive=boot_pos,
     )
+
+
+def compute_daily_block_bootstrap_ci(
+    daily_pnls: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 42,
+) -> tuple[float | None, float | None, float | None]:
+    """Deterministic calendar-day block bootstrap 95% CI for total PnL (or summed daily metric)."""
+    vals = [float(x) for x in daily_pnls if math.isfinite(float(x))]
+    n = len(vals)
+    if n < 3 or n_resamples < 50:
+        return None, None, None
+    import random
+
+    rng = random.Random(seed)
+    totals: list[float] = []
+    for _ in range(n_resamples):
+        total = 0.0
+        for _ in range(n):
+            total += vals[rng.randrange(n)]
+        totals.append(total)
+    totals.sort()
+    lo_idx = max(0, int(0.025 * (n_resamples - 1)))
+    hi_idx = min(n_resamples - 1, int(0.975 * (n_resamples - 1)))
+    prob_pos = sum(1 for t in totals if t > _EPS) / float(n_resamples)
+    return round(totals[lo_idx], 4), round(totals[hi_idx], 4), round(prob_pos, 4)
 
 
 def evaluate_replay_gates(
