@@ -1516,7 +1516,7 @@ class DirectNwpShadowFeed:
         station_cache_minutes: int = 30,
         s3_probe_cache_minutes: int = 20,
         enable_grib2_decode: bool = True,
-        enable_icon_d2_eps_shadow: bool = True,
+        enable_icon_d2_eps_shadow: bool = False,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self.enabled = bool(enabled)
