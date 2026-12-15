@@ -62,7 +62,11 @@ HRRR_S3_BASE = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 NBM_S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
 ECMWF_OPENDATA_BASE = "https://data.ecmwf.int/forecasts"
 DWD_ICON_D2_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
+DWD_ICON_D2_EPS_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2-eps/p"
 ICON_D2_DOMAIN_STATIONS = frozenset({"EDDM", "LFPB", "LFPG", "EGLC", "EGLL", "EHAM", "LIMC", "LSZH", "LOWW"})
+ICON_D2_EPS_MEMBER_COUNT = 20
+ICON_D2_EPS_MAX_CELL_DIST_KM = 10.0
+ICON_D2_EPS_6H_STEPS: tuple[int, ...] = (6, 12, 18, 24, 30, 36, 42, 48)
 
 # Synoptic release marks (UTC hour, minute) when global ECMWF/GFS cycles land in Open-Meteo
 _GLOBAL_SYNOPTIC_MARKS_UTC: tuple[tuple[int, int], ...] = (
@@ -142,6 +146,7 @@ def should_refresh_station_ensemble(
     now_utc: datetime,
     active_events: Sequence[WeatherEvent] = (),
     far_premarket_ttl_minutes: float = 180.0,
+    far_premarket_hours_to_close: float = 30.0,
     us_cycle_minute: int = 50,
     us_min_floor_minutes: float = 20.0,
     us_fallback_ttl_minutes: float = 45.0,
@@ -150,10 +155,12 @@ def should_refresh_station_ensemble(
 ) -> bool:
     """Cycle-aware refresh decision for AutonomousRuntime station ensemble caching.
 
-    - Far premarket (>24h to settlement close): keeps ``far_premarket_ttl_minutes`` (180m).
-    - US stations within 24h of close: refreshes right after hourly ``:50`` NOAA HRRR/NBM/LAMP
-      publication mark (respecting ``us_min_floor_minutes``), capped by ``us_fallback_ttl_minutes``.
-    - INTL stations within 24h of close: refreshes after global synoptic release marks
+    - Far premarket (>30h to settlement close, i.e., >6h before local midnight of D):
+      keeps ``far_premarket_ttl_minutes`` (180m).
+    - US stations within 30h of close (including the critical h6..h1 evening premarket):
+      refreshes right after hourly ``:50`` NOAA HRRR/NBM/LAMP publication mark
+      (respecting ``us_min_floor_minutes``), capped by ``us_fallback_ttl_minutes``.
+    - INTL stations within 30h of close: refreshes after global synoptic release marks
       (``03:45/09:45/15:45/21:45 UTC``), capped by ``intl_fallback_ttl_minutes``.
     """
     now_u = ensure_utc(now_utc)
@@ -165,7 +172,7 @@ def should_refresh_station_ensemble(
         return False
 
     hrs_to_close = _min_hours_to_settlement_close(station, active_events, now_u)
-    if hrs_to_close is not None and hrs_to_close > 24.0:
+    if hrs_to_close is not None and hrs_to_close > far_premarket_hours_to_close:
         return elapsed_min >= far_premarket_ttl_minutes
 
     is_us = station.country.strip().upper() == "US"
@@ -269,6 +276,31 @@ def build_dwd_icon_d2_url(
     step = max(0, int(step_hours))
     p_clean = param.strip().upper() or "T_2M"
     return f"{DWD_ICON_D2_BASE}/{p_clean}/r/{run_iso}/s/PT{step:03d}H00M.grib2"
+
+
+def build_dwd_icon_d2_eps_url(
+    cycle_init_utc: datetime,
+    member_idx: int,
+    step_hours: int,
+    *,
+    param: str = "TMAX_2M",
+) -> str:
+    """Build public DWD Open Data v1 ICON-D2-EPS (20-member 2.2 km) GRIB2 URL."""
+    c = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+    run_iso = f"{c.strftime('%Y-%m-%d')}T{c.hour:02d}%3A00"
+    mem = max(1, min(ICON_D2_EPS_MEMBER_COUNT, int(member_idx)))
+    step = max(0, int(step_hours))
+    p_clean = param.strip().upper() or "TMAX_2M"
+    return f"{DWD_ICON_D2_EPS_BASE}/{p_clean}/r/{run_iso}/e/{mem:02d}/s/PT{step:03d}H00M.grib2"
+
+
+def build_dwd_icon_d2_eps_coord_url(
+    cycle_init_utc: datetime,
+    *,
+    coord: Literal["CLAT", "CLON"],
+) -> str:
+    """Build DWD Open Data v1 ICON-D2-EPS static icosahedral cell coordinate (``CLAT``/``CLON``) URL."""
+    return build_dwd_icon_d2_eps_url(cycle_init_utc, member_idx=1, step_hours=0, param=coord)
 
 
 def parse_subh_offset_minutes(forecast_str: str) -> int | None:
@@ -565,6 +597,153 @@ def decode_grib2_2m_temp_for_stations(
                     eccodes.codes_release(gid)
                 except Exception:
                     pass
+
+
+def decode_unstructured_grib2_values(grib2_bytes: bytes) -> np.ndarray | None:
+    """Decode raw 1D float64 value array from an unstructured GRIB2 message (e.g., DWD ICON-D2-EPS)."""
+    if not grib2_bytes:
+        return None
+    try:
+        import eccodes  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    with _ECCODES_LOCK:
+        gid = None
+        try:
+            gid = eccodes.codes_new_from_message(grib2_bytes)
+            return np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+        except Exception as exc:
+            logger.debug("Unstructured GRIB2 decode failed: %s", exc)
+            return None
+        finally:
+            if gid is not None:
+                try:
+                    eccodes.codes_release(gid)
+                except Exception:
+                    pass
+
+
+def match_unstructured_grid_stations(
+    cell_lats: np.ndarray,
+    cell_lons: np.ndarray,
+    stations: Sequence[Station],
+    *,
+    max_dist_km: float = ICON_D2_EPS_MAX_CELL_DIST_KM,
+) -> dict[str, tuple[int, float]]:
+    """Match stations to nearest unstructured icosahedral cells within ``max_dist_km``.
+
+    Explicitly rejects out-of-domain stations (e.g. ``EPWA`` at ~115.8 km outside ICON-D2's
+    eastern boundary ``20.54°E``) so boundary sentinel values are never ingested.
+    """
+    n = min(len(cell_lats), len(cell_lons))
+    if n == 0 or not stations:
+        return {}
+    lats = np.asarray(cell_lats[:n], dtype=np.float64)
+    lons = np.asarray(cell_lons[:n], dtype=np.float64)
+    out: dict[str, tuple[int, float]] = {}
+    for st in stations:
+        icao = st.icao.strip().upper()
+        cos_lat = max(0.05, math.cos(math.radians(st.lat)))
+        dlat_km = (lats - st.lat) * 111.32
+        dlon_deg = ((lons - st.lon + 180.0) % 360.0) - 180.0
+        dlon_km = dlon_deg * 111.32 * cos_lat
+        dist2 = dlat_km * dlat_km + dlon_km * dlon_km
+        best_idx = int(np.argmin(dist2))
+        best_km = math.sqrt(float(dist2[best_idx]))
+        if best_km <= max_dist_km:
+            out[icao] = (best_idx, round(best_km, 3))
+    return out
+
+
+def extract_unstructured_2m_temps_c(
+    values: np.ndarray,
+    station_indices: dict[str, tuple[int, float]],
+) -> dict[str, float]:
+    """Extract sanity-checked 2m temperatures in °C from an unstructured GRIB2 Kelvin array.
+
+    Rejects DWD missing sentinels (e.g. ``9999.0 K``) via strict ``[-60°C, +60°C]`` guard.
+    """
+    n_vals = len(values)
+    out: dict[str, float] = {}
+    for icao, (idx, _dist_km) in station_indices.items():
+        if not (0 <= idx < n_vals):
+            continue
+        val_k = float(values[idx])
+        if not math.isfinite(val_k) or not (213.15 <= val_k <= 333.15):
+            continue
+        out[icao] = round(val_k - 273.15, 3)
+    return out
+
+
+def aggregate_icon_d2_eps_daily(
+    station: Station,
+    cycle_init_utc: datetime,
+    member_step_tmax_c: dict[int, dict[int, float]],
+    member_step_tmin_c: dict[int, dict[int, float]],
+    *,
+    fetched_at_utc: datetime,
+    min_members: int = 5,
+) -> dict[str, Any] | None:
+    """Aggregate 6-hourly ``TMAX_2M``/``TMIN_2M`` across 20 ICON-D2-EPS members into daily stats.
+
+    Each 6-hour interval ``[S-6h, S]`` is mapped to local calendar date using its midpoint
+    ``cycle_init_utc + (S - 3)h`` so continuous 6-hour blocks align cleanly with station days.
+    """
+    tz = ZoneInfo(station.timezone)
+    cyc = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+    fetched_u = ensure_utc(fetched_at_utc)
+
+    highs_by_date: dict[str, dict[int, float]] = {}
+    for mem, step_map in member_step_tmax_c.items():
+        for step_h, val_c in step_map.items():
+            mid_utc = cyc + timedelta(hours=int(step_h) - 3)
+            d_iso = mid_utc.astimezone(tz).date().isoformat()
+            prev = highs_by_date.setdefault(d_iso, {}).get(mem)
+            if prev is None or val_c > prev:
+                highs_by_date[d_iso][mem] = val_c
+
+    lows_by_date: dict[str, dict[int, float]] = {}
+    for mem, step_map in member_step_tmin_c.items():
+        for step_h, val_c in step_map.items():
+            mid_utc = cyc + timedelta(hours=int(step_h) - 3)
+            d_iso = mid_utc.astimezone(tz).date().isoformat()
+            prev = lows_by_date.setdefault(d_iso, {}).get(mem)
+            if prev is None or val_c < prev:
+                lows_by_date[d_iso][mem] = val_c
+
+    all_dates = sorted(set(highs_by_date.keys()) | set(lows_by_date.keys()))
+    by_date: dict[str, dict[str, Any]] = {}
+    for d_iso in all_dates:
+        entry: dict[str, Any] = {}
+        h_vals = list(highs_by_date.get(d_iso, {}).values())
+        if len(h_vals) >= min_members:
+            arr = np.asarray(h_vals, dtype=np.float64)
+            entry["high_mean_c"] = round(float(np.mean(arr)), 3)
+            entry["high_std_c"] = round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 3)
+            entry["high_p10_c"] = round(float(np.percentile(arr, 10)), 3)
+            entry["high_p90_c"] = round(float(np.percentile(arr, 90)), 3)
+            entry["high_member_count"] = len(h_vals)
+        l_vals = list(lows_by_date.get(d_iso, {}).values())
+        if len(l_vals) >= min_members:
+            arr = np.asarray(l_vals, dtype=np.float64)
+            entry["low_mean_c"] = round(float(np.mean(arr)), 3)
+            entry["low_std_c"] = round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 3)
+            entry["low_p10_c"] = round(float(np.percentile(arr, 10)), 3)
+            entry["low_p90_c"] = round(float(np.percentile(arr, 90)), 3)
+            entry["low_member_count"] = len(l_vals)
+        if entry:
+            by_date[d_iso] = entry
+
+    if not by_date:
+        return None
+    latency_min = round(max(0.0, (fetched_u - cyc).total_seconds() / 60.0), 1)
+    return {
+        "model": "dwd_icon_d2_eps",
+        "cycle_init_utc": cyc.isoformat(),
+        "fetched_at_utc": fetched_u.isoformat(),
+        "source_latency_min": latency_min,
+        "by_date": by_date,
+    }
 
 
 class NoaaS3Grib2PointClient:
@@ -1186,6 +1365,134 @@ class DwdIconD2ProbeClient:
                 await client.aclose()
 
 
+class DwdIconD2EpsShadowClient:
+    """Fleet-shared shadow client for DWD Open Data 20-member 2.2 km ICON-D2-EPS.
+
+    Downloads static icosahedral ``CLAT``/``CLON`` coordinates once per process, caches
+    nearest in-domain cell indices (``dist_km <= 10.0``), and fetches 6-hourly continuous
+    ``TMAX_2M``/``TMIN_2M`` across members ``01..20`` once per 3-hour cycle.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        clock: Clock | None = None,
+        timeout_seconds: float = 15.0,
+        max_concurrency: int = 4,
+    ) -> None:
+        self._external_client = client
+        self._clock: Clock = clock or SystemClock()
+        self._timeout_seconds = timeout_seconds
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._cell_coords: tuple[np.ndarray, np.ndarray] | None = None
+        self._station_indices_cache: dict[str, tuple[int, float]] = {}
+
+    async def _ensure_station_indices(
+        self,
+        client: httpx.AsyncClient,
+        cycle_init_utc: datetime,
+        stations: Sequence[Station],
+    ) -> dict[str, tuple[int, float]]:
+        missing = [s for s in stations if s.icao.strip().upper() not in self._station_indices_cache]
+        if not missing:
+            return {
+                s.icao.strip().upper(): self._station_indices_cache[s.icao.strip().upper()]
+                for s in stations
+                if s.icao.strip().upper() in self._station_indices_cache
+            }
+
+        if self._cell_coords is None:
+            r_lat = await client.get(build_dwd_icon_d2_eps_coord_url(cycle_init_utc, coord="CLAT"))
+            r_lon = await client.get(build_dwd_icon_d2_eps_coord_url(cycle_init_utc, coord="CLON"))
+            if r_lat.status_code != 200 or r_lon.status_code != 200:
+                return {}
+            lats = await asyncio.to_thread(decode_unstructured_grib2_values, r_lat.content)
+            lons = await asyncio.to_thread(decode_unstructured_grib2_values, r_lon.content)
+            if lats is None or lons is None or len(lats) == 0 or len(lats) != len(lons):
+                return {}
+            self._cell_coords = (lats, lons)
+
+        matched = match_unstructured_grid_stations(self._cell_coords[0], self._cell_coords[1], missing)
+        self._station_indices_cache.update(matched)
+        return {
+            s.icao.strip().upper(): self._station_indices_cache[s.icao.strip().upper()]
+            for s in stations
+            if s.icao.strip().upper() in self._station_indices_cache
+        }
+
+    async def fetch_cycle_daily_ensemble(
+        self,
+        cycle_init_utc: datetime,
+        stations: Sequence[Station],
+        *,
+        step_hours: Sequence[int] = ICON_D2_EPS_6H_STEPS,
+        members: Sequence[int] = tuple(range(1, ICON_D2_EPS_MEMBER_COUNT + 1)),
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch 20-member 6h ``TMAX_2M``/``TMIN_2M`` for all in-domain EU stations in one cycle."""
+        cyc = ensure_utc(cycle_init_utc).replace(minute=0, second=0, microsecond=0)
+        domain_stations = [s for s in stations if s.icao.strip().upper() in ICON_D2_DOMAIN_STATIONS]
+        if not domain_stations or not step_hours or not members:
+            return {}
+
+        owns = self._external_client is None
+        client = self._external_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        sem = asyncio.Semaphore(self._max_concurrency)
+        try:
+            station_indices = await self._ensure_station_indices(client, cyc, domain_stations)
+            if not station_indices:
+                return {}
+
+            async def _fetch_one(param: str, mem: int, step_h: int) -> tuple[str, int, int, dict[str, float]]:
+                async with sem:
+                    url = build_dwd_icon_d2_eps_url(cyc, mem, step_h, param=param)
+                    try:
+                        resp = await client.get(url)
+                        if resp.status_code != 200 or not resp.content:
+                            return param, mem, step_h, {}
+                        vals = await asyncio.to_thread(decode_unstructured_grib2_values, resp.content)
+                        if vals is None:
+                            return param, mem, step_h, {}
+                        return param, mem, step_h, extract_unstructured_2m_temps_c(vals, station_indices)
+                    except Exception:
+                        return param, mem, step_h, {}
+
+            tasks = [
+                _fetch_one(param, int(mem), int(sh))
+                for param in ("TMAX_2M", "TMIN_2M")
+                for sh in sorted(set(step_hours))
+                for mem in sorted(set(members))
+            ]
+            results = await asyncio.gather(*tasks)
+        finally:
+            if owns:
+                await client.aclose()
+
+        tmax_by_st: dict[str, dict[int, dict[int, float]]] = {s.icao.strip().upper(): {} for s in domain_stations}
+        tmin_by_st: dict[str, dict[int, dict[int, float]]] = {s.icao.strip().upper(): {} for s in domain_stations}
+        for param, mem, step_h, temp_map in results:
+            target = tmax_by_st if param == "TMAX_2M" else tmin_by_st
+            for icao, val_c in temp_map.items():
+                target[icao].setdefault(mem, {})[step_h] = val_c
+
+        fetched_u = ensure_utc(self._clock.now())
+        out: dict[str, dict[str, Any]] = {}
+        for st in domain_stations:
+            icao = st.icao.strip().upper()
+            agg = aggregate_icon_d2_eps_daily(
+                st,
+                cyc,
+                tmax_by_st.get(icao, {}),
+                tmin_by_st.get(icao, {}),
+                fetched_at_utc=fetched_u,
+            )
+            if agg is not None:
+                if icao in station_indices:
+                    agg["grid_cell_dist_km"] = station_indices[icao][1]
+                out[icao] = agg
+        return out
+
+
 # --------------------------------------------------------------------------------------
 # 4. Shadow orchestrator (cached per-station + fleet-shared S3 cycle probes)
 # --------------------------------------------------------------------------------------
@@ -1209,16 +1516,19 @@ class DirectNwpShadowFeed:
         station_cache_minutes: int = 30,
         s3_probe_cache_minutes: int = 20,
         enable_grib2_decode: bool = True,
+        enable_icon_d2_eps_shadow: bool = True,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self.enabled = bool(enabled)
         self.enable_grib2_decode = bool(enable_grib2_decode)
+        self.enable_icon_d2_eps_shadow = bool(enable_icon_d2_eps_shadow)
         self._nws_hourly = NwsHourlyGridpointClient(client=client, clock=self._clock)
         self._national_local = OpenMeteoNationalLocalClient(client=client, clock=self._clock)
         self._s3_probe = NoaaS3IdxProbeClient(client=client, clock=self._clock)
         self._s3_grib = NoaaS3Grib2PointClient(client=client, clock=self._clock)
         self._ecmwf_aifs = EcmwfAifsOpenDataClient(client=client, clock=self._clock)
         self._dwd_icon_d2 = DwdIconD2ProbeClient(client=client, clock=self._clock)
+        self._dwd_icon_d2_eps = DwdIconD2EpsShadowClient(client=client, clock=self._clock)
         self._station_ttl = timedelta(minutes=max(5, station_cache_minutes))
         self._s3_ttl = timedelta(minutes=max(5, s3_probe_cache_minutes))
         self._station_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
@@ -1227,6 +1537,7 @@ class DirectNwpShadowFeed:
         self._s3_cache: tuple[datetime, dict[str, Any]] | None = None
         self._intl_direct_cache: tuple[datetime, dict[str, Any]] | None = None
         self._ecmwf_aifs_series_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self._icon_d2_eps_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
         self._grib_hourly_cache: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
 
     async def get_shadow_payload(
@@ -1308,7 +1619,28 @@ class DirectNwpShadowFeed:
                     if icao in aifs_map:
                         intl_payload["ecmwf_aifs_direct_hourly"] = aifs_map[icao]
             if icao in ICON_D2_DOMAIN_STATIONS and "dwd_icon_d2_cycle" in intl_probes:
-                intl_payload["dwd_icon_d2_cycle"] = intl_probes["dwd_icon_d2_cycle"]
+                dwd_cyc = intl_probes["dwd_icon_d2_cycle"]
+                intl_payload["dwd_icon_d2_cycle"] = dwd_cyc
+                dwd_cyc_iso = dwd_cyc.get("cycle_init_utc") if isinstance(dwd_cyc, dict) else None
+                if self.enable_grib2_decode and self.enable_icon_d2_eps_shadow and isinstance(dwd_cyc_iso, str):
+                    if self._icon_d2_eps_cache is not None and self._icon_d2_eps_cache[0] == dwd_cyc_iso:
+                        eps_map = self._icon_d2_eps_cache[1]
+                    else:
+                        d2_fleet = [
+                            s for s in STATION_CATALOG.values() if s.icao.strip().upper() in ICON_D2_DOMAIN_STATIONS
+                        ]
+                        try:
+                            eps_map = await self._dwd_icon_d2_eps.fetch_cycle_daily_ensemble(
+                                _parse_iso_utc(dwd_cyc_iso),
+                                d2_fleet,
+                            )
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed DWD ICON-D2-EPS decode failed: %s", exc)
+                            eps_map = self._icon_d2_eps_cache[1] if self._icon_d2_eps_cache else {}
+                        if eps_map:
+                            self._icon_d2_eps_cache = (dwd_cyc_iso, eps_map)
+                    if icao in eps_map:
+                        intl_payload["dwd_icon_d2_eps"] = eps_map[icao]
             return intl_payload
 
         payload: dict[str, Any] = {}

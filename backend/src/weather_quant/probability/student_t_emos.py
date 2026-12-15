@@ -1913,3 +1913,98 @@ def compute_external_mos_posterior(
         var_reduction = min(0.45, strength * eff_weight * agreement)
         sigma_scale = math.sqrt(max(0.55, 1.0 - var_reduction))
     return shift_c, sigma_scale
+
+
+DEFAULT_TSEMOS_AR1_PHI_BY_SEGMENT: dict[str, float] = {
+    "LOWEST": 0.18,
+    "EU_HIGHEST": 0.12,
+}
+
+
+def compute_tsemos_ar1_shift_c(
+    *,
+    recent_bias_obs: Sequence[Any],
+    station_bias_c: float,
+    event_local_date: date,
+    decision_time: datetime,
+    segment_key: str,
+    phi_by_segment: Mapping[str, float] | None = None,
+    clip_resid_c: float = 2.5,
+    strict_temporal: bool = False,
+) -> float:
+    """Compute strictly-causal tsEMOS AR(1) lag-1 residual persistence shift in °C.
+
+    Uses only a completed Routine METAR observation from ``event_local_date - 1 day``
+    with ``observed_at_utc < decision_time`` and subtracts the station EWMA bias so
+    only short-term synoptic persistence (snow cover, inversions, fog) is carried over.
+    """
+    phi_map = phi_by_segment if phi_by_segment is not None else DEFAULT_TSEMOS_AR1_PHI_BY_SEGMENT
+    phi_raw = phi_map.get(segment_key, phi_map.get("ALL", 0.0))
+    phi = max(0.0, min(0.40, float(phi_raw)))
+    if phi <= _EPS:
+        return 0.0
+
+    valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=3,
+        strict_temporal=strict_temporal,
+        label="tsemos_ar1_observation",
+        dedupe_by_date=True,
+    )
+    lag1_obs = None
+    for obs in valid:
+        if (event_local_date - obs.local_date).days == 1:
+            lag1_obs = obs
+            break
+    if lag1_obs is None:
+        return 0.0
+
+    raw_err = float(lag1_obs.observed_extreme_c) - float(lag1_obs.forecast_extreme_c)
+    debiased_resid = raw_err - float(station_bias_c)
+    lim = max(0.5, float(clip_resid_c))
+    clamped = max(-lim, min(lim, debiased_resid))
+    return phi * clamped
+
+
+def compute_nbp_relative_spread_scale(
+    *,
+    ensemble: EnsembleSnapshot,
+    polarity: Polarity,
+    region: str | None,
+    local_date: date | None,
+    alpha: float = 0.35,
+    ref_span_c: float = 2.78,
+) -> float:
+    """Compute variance-neutral state-dependent σ multiplier from NOAA NBP P10–P90 span.
+
+    Active only for ``US`` ``HIGHEST`` markets where NBP percentiles are available.
+    Preserves average dispersion (centered around ``ref_span_c``) while narrowing calm
+    days and widening high-uncertainty frontal days.
+    """
+    if alpha <= _EPS or polarity != Polarity.HIGHEST or (region or "").strip().upper() != "US":
+        return 1.0
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    by_date = meta.get("mos_anchors_by_date")
+    if local_date is not None and isinstance(by_date, dict) and local_date.isoformat() in by_date:
+        src = by_date[local_date.isoformat()]
+    else:
+        src = meta
+    if not isinstance(src, dict):
+        return 1.0
+    raw_p10 = src.get("nbp_high_p10_c")
+    raw_p90 = src.get("nbp_high_p90_c")
+    if raw_p10 is None or raw_p90 is None:
+        return 1.0
+    try:
+        p10 = float(raw_p10)
+        p90 = float(raw_p90)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (math.isfinite(p10) and math.isfinite(p90)) or p90 <= p10 + 0.3:
+        return 1.0
+    span = p90 - p10
+    ref = max(0.5, float(ref_span_c))
+    mult = (span / ref) ** max(0.0, min(0.8, float(alpha)))
+    return max(0.75, min(1.35, mult))

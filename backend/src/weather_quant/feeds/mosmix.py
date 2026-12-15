@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -135,7 +136,7 @@ def parse_mosmix_kml(
                 if _strip_ns(k) == "elementName":
                     el_name = v
                     break
-            if el_name in {"TTT", "E_TTT", "TX", "TN"}:
+            if el_name in {"TTT", "E_TTT", "TX", "TN", "FF", "DD", "Td", "PPPP", "N", "Neff", "Rad1h"}:
                 for child in elem:
                     if _strip_ns(child.tag) == "value":
                         series_by_name[el_name] = _parse_float_series(child.text)
@@ -153,9 +154,28 @@ def parse_mosmix_kml(
     e_ttt = series_by_name.get("E_TTT") or []
     tx = series_by_name.get("TX") or []
     tn = series_by_name.get("TN") or []
+    ff = series_by_name.get("FF") or []
+    dd = series_by_name.get("DD") or []
+    td = series_by_name.get("Td") or []
+    pppp = series_by_name.get("PPPP") or []
+    cloud_s = series_by_name.get("Neff") or series_by_name.get("N") or []
+    rad1h = series_by_name.get("Rad1h") or []
+
+    prev_local_date = target_local_date - timedelta(days=1)
+    day_wind_ms: list[float] = []
+    day_wdir_sin: list[float] = []
+    day_wdir_cos: list[float] = []
+    day_td_c: list[float] = []
+    day_rh_pct: list[float] = []
+    day_cloud_pct: list[float] = []
+    day_pres_hpa: list[float] = []
+    prev_pres_hpa: list[float] = []
+    day_rad_vals: list[float] = []
 
     for idx, ts in enumerate(timestamps):
         local_dt = ts.astimezone(station_tz)
+        if local_dt.date() == prev_local_date and idx < len(pppp) and pppp[idx] is not None:
+            prev_pres_hpa.append(float(pppp[idx]) / 100.0)  # type: ignore[arg-type]
         if idx < len(tx) and tx[idx] is not None:
             if (
                 (ts - timedelta(hours=6)).astimezone(station_tz).date() == target_local_date
@@ -180,6 +200,24 @@ def parse_mosmix_kml(
         hourly_map[ts.isoformat()] = temp_c
         if idx < len(e_ttt) and e_ttt[idx] is not None:
             day_errs_c.append(float(e_ttt[idx]))  # type: ignore[arg-type]
+        if idx < len(ff) and ff[idx] is not None and float(ff[idx]) >= 0.0:  # type: ignore[arg-type]
+            day_wind_ms.append(float(ff[idx]))  # type: ignore[arg-type]
+        if idx < len(dd) and dd[idx] is not None:
+            rad_ang = math.radians(float(dd[idx]))  # type: ignore[arg-type]
+            day_wdir_sin.append(math.sin(rad_ang))
+            day_wdir_cos.append(math.cos(rad_ang))
+        if idx < len(td) and td[idx] is not None:
+            td_c = float(td[idx]) - 273.15  # type: ignore[arg-type]
+            day_td_c.append(td_c)
+            # Magnus relative humidity (%)
+            rh = 100.0 * math.exp((17.625 * td_c) / (243.04 + td_c) - (17.625 * temp_c) / (243.04 + temp_c))
+            day_rh_pct.append(max(0.0, min(100.0, rh)))
+        if idx < len(cloud_s) and cloud_s[idx] is not None:
+            day_cloud_pct.append(max(0.0, min(100.0, float(cloud_s[idx]))))  # type: ignore[arg-type]
+        if idx < len(pppp) and pppp[idx] is not None:
+            day_pres_hpa.append(float(pppp[idx]) / 100.0)  # type: ignore[arg-type]
+        if idx < len(rad1h) and rad1h[idx] is not None and float(rad1h[idx]) >= 0.0:  # type: ignore[arg-type]
+            day_rad_vals.append(float(rad1h[idx]))  # type: ignore[arg-type]
 
     if not day_temps_c:
         return None
@@ -201,6 +239,27 @@ def parse_mosmix_kml(
         meta["tx_c"] = max(valid_tx)
     if valid_tn:
         meta["tn_c"] = min(valid_tn)
+    atmo: dict[str, float] = {}
+    if day_wind_ms:
+        atmo["wind_speed_mean_ms"] = round(sum(day_wind_ms) / len(day_wind_ms), 3)
+    if day_wdir_sin and day_wdir_cos:
+        atmo["wind_dir_sin"] = round(sum(day_wdir_sin) / len(day_wdir_sin), 4)
+        atmo["wind_dir_cos"] = round(sum(day_wdir_cos) / len(day_wdir_cos), 4)
+    if day_td_c:
+        atmo["dewpoint_mean_c"] = round(sum(day_td_c) / len(day_td_c), 3)
+    if day_rh_pct:
+        atmo["relative_humidity_mean"] = round(sum(day_rh_pct) / len(day_rh_pct), 2)
+    if day_cloud_pct:
+        atmo["cloud_cover_mean"] = round(sum(day_cloud_pct) / len(day_cloud_pct), 2)
+    if day_pres_hpa:
+        p_mean = sum(day_pres_hpa) / len(day_pres_hpa)
+        atmo["pressure_msl_mean_hpa"] = round(p_mean, 2)
+        if prev_pres_hpa:
+            atmo["pressure_msl_tendency_24h"] = round(p_mean - (sum(prev_pres_hpa) / len(prev_pres_hpa)), 2)
+    if day_rad_vals:
+        atmo["shortwave_rad_sum_kj_m2"] = round(sum(day_rad_vals), 1)
+    if atmo:
+        meta["atmo_covariates"] = atmo
 
     return ExternalMosForecast(
         source="dwd_mosmix",

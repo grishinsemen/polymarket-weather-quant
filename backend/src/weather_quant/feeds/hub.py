@@ -139,6 +139,14 @@ class ExternalMosFeedHub:
                             added = True
                         except (TypeError, ValueError):
                             continue
+        atmo_map = (res.metadata or {}).get("atmo_covariates")
+        if isinstance(atmo_map, dict):
+            for cov_k, cov_v in atmo_map.items():
+                if cov_v is not None:
+                    try:
+                        anchors[f"{prefix}_atmo_{cov_k}"] = round(float(cov_v), 4)
+                    except (TypeError, ValueError):
+                        continue
         return added
 
     async def enrich_ensemble(
