@@ -63,7 +63,9 @@ def _load_booster(model_path_str: str) -> Any | None:
     try:
         import lightgbm as lgb
 
-        return lgb.Booster(model_file=str(path))
+        # Normalize Windows CRLF line endings so LightGBM's C++ parser never aborts after git checkout.
+        model_text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        return lgb.Booster(model_str=model_text)
     except Exception as exc:
         logger.debug("Failed to load LightGBM atmo corrector from %s: %s", path, exc)
         return None
