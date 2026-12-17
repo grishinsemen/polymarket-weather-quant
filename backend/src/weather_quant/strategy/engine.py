@@ -4509,11 +4509,24 @@ class StrategyEngine:
                 await self.executor.cancel_order(o.order_id)
                 result.cancelled.append(o.order_id)
             taker_exit_fn = getattr(self.executor, "execute_taker_exit", None)
+            taker_exit_fee_per_share = (
+                calculate_order_fee_usd(book.best_bid, 1.0, is_maker=False, event=event)
+                if book.best_bid is not None
+                else 0.0
+            )
+            dust_profit_floor = (
+                pos.avg_entry_price
+                + taker_exit_fee_per_share
+                + max(0.0, self.params.profit_take_min_profit)
+            )
             can_market_exit = (
                 callable(taker_exit_fn)
                 and book.best_bid is not None
                 and book.best_bid >= tick - _EPS
-                and (R_EARLY_EXIT in reasons or book.best_bid > pos.avg_entry_price + _EPS)
+                and (
+                    R_EARLY_EXIT in reasons
+                    or book.best_bid > dust_profit_floor + _EPS
+                )
             )
             if can_market_exit:
                 _taker_order, taker_fills = await taker_exit_fn(

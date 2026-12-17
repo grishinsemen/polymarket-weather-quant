@@ -1103,6 +1103,11 @@ class AutonomousRuntime:
             stale_threshold = strategy_engine.manifest.stale_feed_seconds
             speci_alerts = getattr(radar, "latest_speci_alerts", None)
 
+            active_events = [ev for ev in events if settlement_close_utc(ev) > now_utc]
+            active_dates_by_icao: dict[str, list[Any]] = {}
+            for ev in active_events:
+                active_dates_by_icao.setdefault(ev.station.icao.upper(), []).append(ev.local_date)
+
             reacted_results: list[Any] = []
             station_metars_cache: dict[str, list[MetarObservation]] = {}
             for event in affected_events:
@@ -1119,6 +1124,9 @@ class AutonomousRuntime:
                         now_utc,
                         mos_hub=mos_hub,
                         shadow_hub=shadow_hub,
+                        direct_nwp_feed=direct_nwp_feed,
+                        station_active_dates=active_dates_by_icao.get(icao),
+                        active_events=active_events,
                         allow_network_fetch=False,
                     )
                     if ensemble is not None:
