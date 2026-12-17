@@ -239,9 +239,9 @@ export function CityXRayPanel({
   nowMs,
   onSelectEvent,
 }: CityXRayPanelProps) {
-  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(true);
   const [isFaqOpen, setIsFaqOpen] = useState(false);
-  const [historyScope, setHistoryScope] = useState<"all" | "current">("all");
+  const [historyScope, setHistoryScope] = useState<"all" | "current">("current");
   const [panelFilter, setPanelFilter] = useState<"all" | "orders" | "positions">("all");
   const [panelSort, setPanelSort] = useState<"date" | "usd" | null>(null);
   const faqContainerRef = useRef<HTMLDivElement | null>(null);

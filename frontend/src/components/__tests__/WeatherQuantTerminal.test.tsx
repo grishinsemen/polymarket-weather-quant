@@ -1155,16 +1155,18 @@ describe("WeatherQuantTerminal", () => {
 
     const historyBtn = screen.getByTestId("closed-bets-history-btn");
     expect(historyBtn).toHaveTextContent("История завершённых ставок");
-    expect(historyBtn).toHaveTextContent("2");
-    expect(historyBtn).toHaveTextContent("+$2.24");
-    expect(screen.queryByTestId("closed-bets-history-panel")).not.toBeInTheDocument();
-
-    fireEvent.click(historyBtn);
+    // Open by default on the "Текущая" (current pair) tab
     const panel = screen.getByTestId("closed-bets-history-panel");
     expect(panel).toBeInTheDocument();
+
+    // Switch to "Все" to verify all closed bets across pairs
+    fireEvent.click(within(panel).getByText(/^Все \(/));
+    expect(historyBtn).toHaveTextContent("2");
+    expect(historyBtn).toHaveTextContent("+$2.24");
     expect(within(panel).getByTestId("closed-bet-row-pos-closed-klax")).toHaveTextContent("+$4.52");
     expect(within(panel).getByTestId("closed-bet-row-pos-closed-eham")).toHaveTextContent("-$2.28");
 
+    // Clicking the header collapses the panel
     fireEvent.click(historyBtn);
     expect(screen.queryByTestId("closed-bets-history-panel")).not.toBeInTheDocument();
   });
