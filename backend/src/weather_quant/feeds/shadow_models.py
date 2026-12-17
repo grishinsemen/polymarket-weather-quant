@@ -36,7 +36,6 @@ ASIA_NEW3_MODELS: tuple[str, ...] = (
     "icon_global",
     "ecmwf_ifs",
 )
-_JMA_MSM_EXTRA_ICAOS: frozenset[str] = frozenset({"ZSPD", "ZSQD", "RCSS"})
 _CENTRAL_EU_ICAOS: frozenset[str] = frozenset(
     {"EDDM", "EHAM", "LFPB", "LFPG", "EPWA", "LIMC", "LOWW", "LSZH"}
 )
@@ -81,25 +80,6 @@ def select_shadow_models_for_station(
                 "knmi_harmonie_arome_europe",
                 *AI_SINGLE_MODELS,
             )
-        elif icao == "EFHK":
-            hr_models = (
-                reg_ens,
-                "metno_nordic",
-                "dmi_harmonie_arome_europe",
-                "meteofrance_arpege_europe",
-                "knmi_harmonie_arome_europe",
-                *AI_SINGLE_MODELS,
-            )
-        elif icao == "EHAM":
-            hr_models = (
-                reg_ens,
-                "ukmo_uk_deterministic_2km",
-                "dmi_harmonie_arome_europe",
-                "meteofrance_arome_france",
-                "meteofrance_arpege_europe",
-                "knmi_harmonie_arome_europe",
-                *AI_SINGLE_MODELS,
-            )
         else:
             hr_models = (
                 reg_ens,
@@ -111,20 +91,11 @@ def select_shadow_models_for_station(
         return AI_ENSEMBLE_MODELS, hr_models, False
 
     if country == "JP" or icao.startswith("RJ"):
-        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("jma_msm", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "KR" or icao.startswith("RK"):
-        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("kma_gdps", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "CA" or icao.startswith("CY"):
-        hr_models = (
-            "gem_hrdps_continental",
-            "gfs_hrrr",
-            "ncep_nbm_conus",
-            *ASIA_NEW3_MODELS,
-            "ukmo_global_deterministic_10km",
-            *AI_SINGLE_MODELS,
-        )
-    elif icao in _JMA_MSM_EXTRA_ICAOS:
-        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("gem_hrdps_continental", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     else:
         hr_models = (
             *ASIA_NEW3_MODELS,

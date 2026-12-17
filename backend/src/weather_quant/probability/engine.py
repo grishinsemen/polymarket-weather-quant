@@ -38,7 +38,6 @@ from weather_quant.probability.atmo_corrector import compute_atmo_residual_lgb_s
 from weather_quant.probability.student_t_emos import (
     ASIA_ONLY_NEW3_MODELS,
     CLEAN_DNWP_MOS_MODELS,
-    PATCH_C_EXTRA_HR_MODELS,
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
@@ -498,8 +497,6 @@ class EnsembleProbabilityEngine:
         atmo_residual_clip_c: float = 1.5,
         enable_asia_mosmix_anchor: bool = False,
         enable_asia_new3_models: bool = False,
-        shadow_std_scale_weight: float = 0.0,
-        shadow_std_scale_ref_c: float = 0.95,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -543,8 +540,6 @@ class EnsembleProbabilityEngine:
         self.use_v4_6_aligned_calibration = bool(use_v4_6_aligned_calibration)
         self.enable_asia_mosmix_anchor = bool(enable_asia_mosmix_anchor)
         self.enable_asia_new3_models = bool(enable_asia_new3_models)
-        self.shadow_std_scale_weight = max(0.0, min(1.0, float(shadow_std_scale_weight)))
-        self.shadow_std_scale_ref_c = max(0.20, min(3.0, float(shadow_std_scale_ref_c)))
         self.use_direct_nwp_override = bool(use_direct_nwp_override)
         self.use_premarket_d1_boundary = bool(use_premarket_d1_boundary)
         self.ai_spread_aifs51_only = bool(ai_spread_aifs51_only)
@@ -732,27 +727,24 @@ class EnsembleProbabilityEngine:
             atmo_residual_clip_c=float(cfg.get("atmo_residual_clip_c", 1.5)),
             enable_asia_mosmix_anchor=bool(cfg.get("enable_asia_mosmix_anchor", False)),
             enable_asia_new3_models=bool(cfg.get("enable_asia_new3_models", False)),
-            shadow_std_scale_weight=float(cfg.get("shadow_std_scale_weight", 0.0)),
-            shadow_std_scale_ref_c=float(cfg.get("shadow_std_scale_ref_c", 0.95)),
         )
+
+    def _excluded_shadow_models(self, station_region: str) -> frozenset[str] | None:
+        if self.enable_asia_new3_models and station_region == "ASIA_OTHER":
+            return None
+        return ASIA_ONLY_NEW3_MODELS
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
         if self.regional_shadow_model_weights is not None and rp_key in self.regional_shadow_model_weights:
             weights: Mapping[str, float] = self.regional_shadow_model_weights[rp_key]
         else:
             weights = self.shadow_model_weights
-        if self.enable_asia_new3_models:
-            extra_keys: frozenset[str] = (
-                ASIA_ONLY_NEW3_MODELS
-                if rp_key.startswith("ASIA_OTHER_")
-                else (PATCH_C_EXTRA_HR_MODELS if rp_key.startswith("EU_") else frozenset())
-            )
-            if extra_keys:
-                merged = dict(weights)
-                for model_name in extra_keys:
-                    if model_name not in merged and model_name in DEFAULT_SHADOW_MODEL_WEIGHTS:
-                        merged[model_name] = DEFAULT_SHADOW_MODEL_WEIGHTS[model_name]
-                return merged
+        if self.enable_asia_new3_models and rp_key.startswith("ASIA_OTHER_"):
+            merged = dict(weights)
+            for model_name in ASIA_ONLY_NEW3_MODELS:
+                if model_name not in merged and model_name in DEFAULT_SHADOW_MODEL_WEIGHTS:
+                    merged[model_name] = DEFAULT_SHADOW_MODEL_WEIGHTS[model_name]
+            return merged
         return weights
 
     def _merge_warmstart_bias(
@@ -1246,6 +1238,7 @@ class EnsembleProbabilityEngine:
                     else (self.use_v4_5_intraday_nowcast and self.use_lamp_taf_anchors)
                 ),
                 use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
+                exclude_models=self._excluded_shadow_models(region_of_station(station)),
             )
             nowcast_feats = extract_intraday_metar_features(
                 valid_obs=valid_obs,
@@ -1481,12 +1474,7 @@ class EnsembleProbabilityEngine:
                 ensemble, day_indices, event.polarity
             )
             shadow_active = False
-            if not self.enable_asia_new3_models:
-                exclude_shadow_models: frozenset[str] | None = ASIA_ONLY_NEW3_MODELS | PATCH_C_EXTRA_HR_MODELS
-            elif station_region == "ASIA_OTHER":
-                exclude_shadow_models = PATCH_C_EXTRA_HR_MODELS
-            else:
-                exclude_shadow_models = ASIA_ONLY_NEW3_MODELS
+            exclude_shadow_models = self._excluded_shadow_models(station_region)
             if self.use_shadow_phys_ai:
                 fam_w_full = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
                 fam_w = (fam_w_full[0], fam_w_full[1], fam_w_full[2])
@@ -1499,7 +1487,7 @@ class EnsembleProbabilityEngine:
                     raw_extremes_c=raw_extremes_c,
                     nwp_weights=nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
                     family_weights=fam_w,
-                    model_weights=self.shadow_model_weights,
+                    model_weights=self._model_weights_for_pool(rp_key),
                     extra_highres_models=extra_hr,
                     use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
                     use_direct_nwp_override=self.use_direct_nwp_override,
@@ -2198,33 +2186,6 @@ class EnsembleProbabilityEngine:
                 else ("MAM" if m_num in (3, 4, 5) else ("JJA" if m_num in (6, 7, 8) else "SON"))
             )
             eff_temp_scale = self.bucket_temperature_scale_by_season.get(season_key, eff_temp_scale)
-        if self.shadow_std_scale_weight > 0.0:
-            st_reg = region_of_station(station)
-            if not self.enable_asia_new3_models:
-                excl_sc: frozenset[str] = ASIA_ONLY_NEW3_MODELS | PATCH_C_EXTRA_HR_MODELS
-            elif st_reg == "ASIA_OTHER":
-                excl_sc = PATCH_C_EXTRA_HR_MODELS
-            else:
-                excl_sc = ASIA_ONLY_NEW3_MODELS
-            sh_ext_scale = extract_shadow_model_extremes_c(
-                ensemble=ensemble,
-                local_date=event.local_date,
-                station_timezone=station.timezone,
-                polarity=event.polarity,
-                use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
-                use_direct_nwp_override=self.use_direct_nwp_override,
-                use_clean_direct_nwp_slots=self.use_clean_direct_nwp_slots,
-                exclude_models=excl_sc,
-            )
-            if len(sh_ext_scale) >= 3:
-                sh_vals = list(sh_ext_scale.values())
-                sh_mean = sum(sh_vals) / len(sh_vals)
-                sh_std = math.sqrt(sum((v - sh_mean) ** 2 for v in sh_vals) / (len(sh_vals) - 1))
-                dyn_mult = max(
-                    0.85,
-                    min(1.35, 1.0 + self.shadow_std_scale_weight * (sh_std - self.shadow_std_scale_ref_c)),
-                )
-                eff_temp_scale *= dyn_mult
         if abs(eff_temp_scale - 1.0) > 1e-6:
             intraday_probs = apply_bucket_temperature_scale(
                 intraday_probs,
@@ -2648,6 +2609,7 @@ def build_daily_bias_observations_from_history(
                 nwp_weights=weights_3,
                 family_weights=fam_3,
                 model_weights=m_weights,
+                exclude_models=ASIA_ONLY_NEW3_MODELS,
             )
             obs_old3_c, obs_hr_c, obs_ai_c, obs_im_var, _ = extract_phys_ai_family_means(
                 ensemble=snap,
@@ -2658,6 +2620,7 @@ def build_daily_bias_observations_from_history(
                 raw_extremes_c=extremes,
                 nwp_weights=weights_3,
                 model_weights=m_weights,
+                exclude_models=ASIA_ONLY_NEW3_MODELS,
             )
             sh_map = extract_shadow_model_extremes_c(
                 ensemble=snap,

@@ -221,6 +221,7 @@ def build_intraday_prior_curve(
     blend_ai_hourly_std_weight: float = 0.0,
     skip_legacy_lamp_shift: bool = False,
     use_v4_6_aligned_calibration: bool = False,
+    exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -254,11 +255,14 @@ def build_intraday_prior_curve(
         eff_ai_bias = ai_bias_c if ai_bias_c is not None else bias_c
         eff_mos_bias = mos_bias_c if mos_bias_c is not None else 0.0
         curves_by_model: dict[str, list[float]] = {}
+        excluded_set = set(exclude_models) if exclude_models else set()
         hr_dict = shadow.get("highres")
         hr_ts = shadow.get("highres_timestamps_utc")
         if isinstance(hr_dict, dict):
             for m_name, payload in hr_dict.items():
                 if not isinstance(payload, dict):
+                    continue
+                if str(m_name) in excluded_set:
                     continue
                 aligned = _align_shadow_curve_to_day(
                     day_timestamps=day_timestamps,
@@ -296,6 +300,8 @@ def build_intraday_prior_curve(
                 if use_v4_6_aligned_calibration and str(m_name) == "ncep_aigefs025":
                     continue
                 target_name = alias.get(str(m_name), str(m_name))
+                if target_name in excluded_set or str(m_name) in excluded_set:
+                    continue
                 if not use_clean_shadow_pools and target_name in curves_by_model:
                     continue
                 aligned = _align_shadow_curve_to_day(

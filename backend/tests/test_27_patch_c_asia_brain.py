@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from weather_quant.domain.models import (
     Bucket,
     EnsembleSnapshot,
+    MetarObservation,
     Polarity,
     Station,
     WeatherEvent,
@@ -126,8 +127,7 @@ def test_select_shadow_models_routes_new3_strictly_to_asia_other() -> None:
         _, hr_models, _ = select_shadow_models_for_station(st)
         for m in ASIA_NEW3_MODELS:
             assert m in hr_models, f"{icao} missing {m}"
-        assert "kma_gdps" not in hr_models
-        if icao in {"RJTT", "RKSI", "ZSPD", "RCSS"}:
+        if icao == "RJTT":
             assert "jma_msm" in hr_models
 
     for icao, country, tz, lat, lon in [
@@ -241,49 +241,59 @@ def test_asia_new3_engine_gating_and_dnwp_clamp_preserved() -> None:
     assert _probs(res_cu0) == _probs(res_cu1)
 
 
-def test_verified_2km_regional_fixes_and_shadow_std_scaling() -> None:
-    # 1) Verified 3/3-season 2km regional routing fixes
-    _, efhk_hr, _ = select_shadow_models_for_station(_make_station("EFHK", "FI", "Europe/Helsinki", 60.32, 24.96))
-    assert "metno_nordic" in efhk_hr and "dmi_harmonie_arome_europe" in efhk_hr
+def test_v4_6_2b_is_bit_for_bit_isolated_during_intraday_metars() -> None:
+    """P0 regression test: live v4.6.2b must ignore ASIA_ONLY_NEW3_MODELS in Layer 3 intraday curve too."""
+    st_asia = _make_station("RKSI", "KR", "Asia/Seoul", 37.46, 126.44)
+    ev0, ens0 = _make_event_and_ensemble(st_asia, with_new3=False, base_temp_c=20.0)
+    ev1, ens1 = _make_event_and_ensemble(st_asia, with_new3=True, base_temp_c=20.0, new3_temp_c=25.0)
 
-    _, eham_hr, _ = select_shadow_models_for_station(_make_station("EHAM", "NL", "Europe/Amsterdam", 52.31, 4.76))
-    assert "ukmo_uk_deterministic_2km" in eham_hr and "dmi_harmonie_arome_europe" in eham_hr
-
-    _, cyyz_hr, _ = select_shadow_models_for_station(_make_station("CYYZ", "CA", "America/Toronto", 43.68, -79.63))
-    assert "gfs_hrrr" in cyyz_hr and "ncep_nbm_conus" in cyyz_hr
-
-    # 2) shadow_std_scale_weight dynamically widens distribution on disagreement vs tight agreement
-    st_eu = _make_station("EDDM", "DE", "Europe/Berlin", 48.35, 11.79)
-    ev_calm, ens_calm = _make_event_and_ensemble(st_eu, with_new3=False, base_temp_c=20.0)
-    ev_front, ens_front = _make_event_and_ensemble(st_eu, with_new3=False, base_temp_c=20.0)
-    # Inject 3 agreeing vs 3 disagreeing shadow models (mean=20.0 in both!)
-    ens_calm.metadata["shadow_models"]["highres"] = {
-        "icon_d2": {"hourly_c": [20.0] * 48},
-        "meteofrance_arome_france": {"hourly_c": [20.0] * 48},
-        "ecmwf_aifs025_single": {"hourly_c": [20.0] * 48},
-    }
-    ens_front.metadata["shadow_models"]["highres"] = {
-        "icon_d2": {"hourly_c": [18.0] * 48},
-        "meteofrance_arome_france": {"hourly_c": [20.0] * 48},
-        "ecmwf_aifs025_single": {"hourly_c": [22.0] * 48},
-    }
-    base_cfg = {
+    # Midday local time in Seoul (UTC+9): 2026-12-10 12:00 KST = 03:00 UTC
+    decision_time = datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
+    metars = [
+        MetarObservation(
+            station_icao="RKSI",
+            observed_at_utc=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+            ingested_at_utc=datetime(2026, 12, 10, 0, 5, tzinfo=timezone.utc),
+            raw_report="METAR RKSI 100000Z 00000KT CAVOK 19/10 Q1020",
+            report_type="METAR",
+            temp_c=19.0,
+            whole_temp_c=19,
+            is_routine=True,
+        ),
+        MetarObservation(
+            station_icao="RKSI",
+            observed_at_utc=datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc),
+            ingested_at_utc=datetime(2026, 12, 10, 2, 5, tzinfo=timezone.utc),
+            raw_report="METAR RKSI 100200Z 00000KT CAVOK 20/10 Q1020",
+            report_type="METAR",
+            temp_c=20.0,
+            whole_temp_c=20,
+            is_routine=True,
+        ),
+    ]
+    cfg_b = {
         "distribution_mode": "student_t_cdf",
-        "student_t_df": 10.0,
+        "student_t_df": 6.0,
         "use_shadow_phys_ai": True,
         "use_per_model_debias": True,
+        "use_intraday_nowcast": True,
+        "use_v4_4_calibration": True,
+        "use_v4_5_intraday_nowcast": True,
         "use_v4_6_aligned_calibration": True,
-        "enable_asia_new3_models": True,
     }
-    eng_static = EnsembleProbabilityEngine.from_model_config({**base_cfg, "shadow_std_scale_weight": 0.0})
-    eng_dyn = EnsembleProbabilityEngine.from_model_config({**base_cfg, "shadow_std_scale_weight": 0.25})
-    clk = VirtualClock(datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc))
+    eng_b = EnsembleProbabilityEngine.from_model_config(cfg_b)
+    eng_c = EnsembleProbabilityEngine.from_model_config({**cfg_b, "enable_asia_new3_models": True})
+    clk = VirtualClock(decision_time)
 
-    p_calm_stat = max(b.fair_probability for b in eng_static.compute_probabilities(station=st_eu, event=ev_calm, ensemble=ens_calm, clock=clk).buckets)
-    p_calm_dyn = max(b.fair_probability for b in eng_dyn.compute_probabilities(station=st_eu, event=ev_calm, ensemble=ens_calm, clock=clk).buckets)
-    p_front_stat = max(b.fair_probability for b in eng_static.compute_probabilities(station=st_eu, event=ev_front, ensemble=ens_front, clock=clk).buckets)
-    p_front_dyn = max(b.fair_probability for b in eng_dyn.compute_probabilities(station=st_eu, event=ev_front, ensemble=ens_front, clock=clk).buckets)
+    def _probs(snap):
+        return [round(b.fair_probability, 8) for b in snap.buckets]
 
-    # Agreement -> sharper peak (higher max prob); Disagreement -> wider bell (lower max prob)
-    assert p_calm_dyn > p_calm_stat
-    assert p_front_dyn < p_front_stat
+    # v4.6.2b MUST be bit-for-bit identical in intraday even when new3 is shifted +5°C
+    res_b0 = eng_b.compute_probabilities(station=st_asia, event=ev0, ensemble=ens0, intraday_metars=metars, clock=clk)
+    res_b1 = eng_b.compute_probabilities(station=st_asia, event=ev1, ensemble=ens1, intraday_metars=metars, clock=clk)
+    assert _probs(res_b0) == _probs(res_b1)
+
+    # v4.6.2c responds to new3 on ASIA_OTHER in intraday as well
+    res_c0 = eng_c.compute_probabilities(station=st_asia, event=ev0, ensemble=ens0, intraday_metars=metars, clock=clk)
+    res_c1 = eng_c.compute_probabilities(station=st_asia, event=ev1, ensemble=ens1, intraday_metars=metars, clock=clk)
+    assert _probs(res_c0) != _probs(res_c1)

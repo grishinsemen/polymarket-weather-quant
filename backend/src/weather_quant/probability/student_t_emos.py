@@ -64,9 +64,6 @@ AI_SHADOW_MODELS: tuple[str, ...] = (
 ASIA_ONLY_NEW3_MODELS: frozenset[str] = frozenset(
     {"dwd_aicon_global_native", "icon_global", "ecmwf_ifs"}
 )
-PATCH_C_EXTRA_HR_MODELS: frozenset[str] = frozenset(
-    {"metno_nordic", "dmi_harmonie_arome_europe"}
-)
 CLEAN_DNWP_AI_MODELS: tuple[str, ...] = ("dnwp_ecmwf_aifs",)
 # Pure 1.3-13km high-resolution physical NWP models (never mixed with statistical MOS or coarse 25-55km globals)
 CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
@@ -76,8 +73,6 @@ CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
     "icon_d2",
     "meteofrance_arome_france",
     "knmi_harmonie_arome_europe",
-    "dmi_harmonie_arome_europe",
-    "metno_nordic",
     "jma_msm",
     "icon_global",
     "ecmwf_ifs",
@@ -139,8 +134,6 @@ DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
     "icon_global": 0.7000,
     "ecmwf_ifs": 0.5500,
     "dwd_aicon_global_native": 0.7500,
-    "metno_nordic": 0.4500,
-    "dmi_harmonie_arome_europe": 0.4500,
     "gem_global": 0.3093,
     "ncep_aigfs025": 0.2983,
     "gfs_hrrr": 0.2718,

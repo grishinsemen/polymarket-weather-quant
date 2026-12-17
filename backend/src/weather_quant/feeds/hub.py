@@ -91,12 +91,6 @@ class ExternalMosFeedHub:
                 coro=self._noaa.fetch_nbm_nbp(station, local_date),
             )
         else:
-            if station.country.strip().upper() == "CA":
-                await self._collect_source(
-                    anchors,
-                    prefix="nbm",
-                    coro=self._iem.fetch_nbm_nbs(station, local_date),
-                )
             await self._collect_source(
                 anchors,
                 prefix="mosmix",
