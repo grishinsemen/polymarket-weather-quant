@@ -101,7 +101,11 @@ class LiveBuyNoAuditReport(BaseModel):
     generated_at_utc: datetime
     model_version: str
     strategy_version: str
+    filter_by_model: bool = False
     include_market_benchmark: bool = False
+    first_trade_at_utc: datetime | None = None
+    last_trade_at_utc: datetime | None = None
+    trading_days: int = 0
     total_closed_trades: int = 0
     open_positions_count: int = 0
     wins: int = 0
@@ -343,6 +347,7 @@ async def build_live_buy_no_audit(
     *,
     strategy_version: str | None = None,
     model_version: str | None = None,
+    filter_by_model: bool = False,
     include_market_benchmark: bool = False,
     lookback_days: int = 21,
     now_utc: datetime | None = None,
@@ -371,45 +376,61 @@ async def build_live_buy_no_audit(
             station_meta[icao] = (e.station.city, _segment_of(e))
 
     # Read positions, fills, and 30m CLV snapshots strictly read-only via db.conn
-    pos_rows = await (
-        await db.conn.execute(
-            """
-            SELECT position_id, event_id, station_icao, bucket_id, outcome_side,
-                   shares, avg_entry_price, cost_basis_usd, unrealized_pnl_usd,
-                   realized_pnl_usd, status, expected_edge
-            FROM positions
-            WHERE strategy_version = ?
-            """,
-            (resolved_sv,),
-        )
-    ).fetchall()
+    pos_sql = """
+        SELECT position_id, event_id, station_icao, bucket_id, outcome_side,
+               shares, avg_entry_price, cost_basis_usd, unrealized_pnl_usd,
+               realized_pnl_usd, status, expected_edge, updated_at_utc
+        FROM positions
+        WHERE strategy_version = ?
+    """
+    pos_params: list[Any] = [resolved_sv]
+    if filter_by_model:
+        pos_sql += " AND model_version = ?"
+        pos_params.append(resolved_mv)
+    pos_rows = await (await db.conn.execute(pos_sql, tuple(pos_params))).fetchall()
 
-    fill_rows = await (
-        await db.conn.execute(
-            """
-            SELECT event_id, bucket_id, outcome_side, side, fill_price, fill_shares,
-                   fill_usd, is_maker, expected_edge
-            FROM fills
-            WHERE strategy_version = ?
-            """,
-            (resolved_sv,),
-        )
-    ).fetchall()
+    fill_sql = """
+        SELECT event_id, bucket_id, outcome_side, side, fill_price, fill_shares,
+               fill_usd, is_maker, expected_edge, filled_at_utc
+        FROM fills
+        WHERE strategy_version = ?
+    """
+    fill_params: list[Any] = [resolved_sv]
+    if filter_by_model:
+        fill_sql += " AND model_version = ?"
+        fill_params.append(resolved_mv)
+    fill_rows = await (await db.conn.execute(fill_sql, tuple(fill_params))).fetchall()
 
-    clv_rows = await (
-        await db.conn.execute(
-            """
-            SELECT f.station_icao, c.clv
-            FROM clv_snapshots c
-            JOIN fills f ON f.fill_id = c.fill_id
-            WHERE c.strategy_version = ?
-              AND c.horizon_minutes = 30
-              AND f.side = 'BUY'
-              AND f.is_maker = 1
-            """,
-            (resolved_sv,),
-        )
-    ).fetchall()
+    clv_sql = """
+        SELECT f.station_icao, c.clv
+        FROM clv_snapshots c
+        JOIN fills f ON f.fill_id = c.fill_id
+        WHERE c.strategy_version = ?
+          AND c.horizon_minutes = 30
+          AND f.side = 'BUY'
+          AND f.is_maker = 1
+    """
+    clv_params: list[Any] = [resolved_sv]
+    if filter_by_model:
+        clv_sql += " AND c.model_version = ?"
+        clv_params.append(resolved_mv)
+    clv_rows = await (await db.conn.execute(clv_sql, tuple(clv_params))).fetchall()
+
+    # Collect trade timestamps to compute inclusive active trading span in days
+    trade_timestamps: list[datetime] = []
+    for r in fill_rows:
+        if r[9]:
+            try:
+                trade_timestamps.append(ensure_utc(datetime.fromisoformat(str(r[9]))))
+            except ValueError:
+                pass
+    if not trade_timestamps:
+        for r in pos_rows:
+            if r[12]:
+                try:
+                    trade_timestamps.append(ensure_utc(datetime.fromisoformat(str(r[12]))))
+                except ValueError:
+                    pass
 
     # Group fills by (event_id, bucket_id, outcome_side) to reconstruct cost & exit kind
     fills_by_key: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
@@ -691,11 +712,23 @@ async def build_live_buy_no_audit(
         )
     )
 
+    first_trade_dt = min(trade_timestamps) if trade_timestamps else None
+    last_trade_dt = max(trade_timestamps) if trade_timestamps else None
+    if first_trade_dt is not None:
+        end_dt = max(now_utc, last_trade_dt) if (open_count > 0 and last_trade_dt is not None) else (last_trade_dt or now_utc)
+        trading_days = max(1, (end_dt.date() - first_trade_dt.date()).days + 1)
+    else:
+        trading_days = 0
+
     return LiveBuyNoAuditReport(
         generated_at_utc=now_utc,
         model_version=resolved_mv,
         strategy_version=resolved_sv,
+        filter_by_model=filter_by_model,
         include_market_benchmark=include_market_benchmark,
+        first_trade_at_utc=first_trade_dt,
+        last_trade_at_utc=last_trade_dt,
+        trading_days=trading_days,
         total_closed_trades=total_closed,
         open_positions_count=open_count,
         wins=total_wins,

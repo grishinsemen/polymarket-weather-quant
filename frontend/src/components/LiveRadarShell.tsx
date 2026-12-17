@@ -291,12 +291,18 @@ export function LiveRadarShell() {
   );
 
   const handleFetchLiveBuyNoAudit = useCallback(
-    async (mv: string, sv: string, includeMarketBenchmark = false) => {
+    async (
+      mv: string,
+      sv: string,
+      includeMarketBenchmark = false,
+      filterByModel = false,
+    ) => {
       setIsLoadingLiveBuyNoAudit(true);
       try {
         const params = new URLSearchParams({
           model_version: mv,
           strategy_version: sv,
+          filter_by_model: filterByModel ? "true" : "false",
           include_market_benchmark: includeMarketBenchmark ? "true" : "false",
           lookback_days: "21",
         });
@@ -321,12 +327,19 @@ export function LiveRadarShell() {
     [],
   );
 
+  const liveActiveMv =
+    snapshot.model_versions.find((m) => m.is_active)?.model_version ??
+    snapshot.portfolio.active_model_version;
+  const liveActiveSv =
+    snapshot.strategy_versions.find((s) => s.is_active)?.strategy_version ??
+    snapshot.portfolio.active_strategy_version;
+
   useEffect(() => {
     if (activeTab !== "experiments") {
       return;
     }
-    void handleFetchLiveBuyNoAudit(selectedModelVersion, selectedStrategyVersion, false);
-  }, [activeTab, selectedModelVersion, selectedStrategyVersion, handleFetchLiveBuyNoAudit]);
+    void handleFetchLiveBuyNoAudit(liveActiveMv, liveActiveSv, false, false);
+  }, [activeTab, liveActiveMv, liveActiveSv, handleFetchLiveBuyNoAudit]);
 
   const handleRunCalibrationAudit = useCallback(async () => {
     setIsRunningCalibration(true);

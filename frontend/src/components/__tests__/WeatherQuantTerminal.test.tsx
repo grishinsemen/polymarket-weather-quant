@@ -1669,7 +1669,11 @@ describe("WeatherQuantTerminal", () => {
           generated_at_utc: "2026-12-17T12:00:00Z",
           model_version: "mos-lgbm-v1",
           strategy_version: "aggressive-kelly-100-v2",
+          filter_by_model: false,
           include_market_benchmark: true,
+          first_trade_at_utc: "2026-12-15T12:00:00Z",
+          last_trade_at_utc: "2026-12-17T12:00:00Z",
+          trading_days: 3,
           total_closed_trades: 9,
           open_positions_count: 3,
           wins: 7,
@@ -1900,8 +1904,9 @@ describe("WeatherQuantTerminal", () => {
     const legacyDetails = screen.getByTestId("experiment-run-details-exp-legacy-null");
     expect(within(legacyDetails).getByText(/Legacy run/i)).toBeInTheDocument();
 
-    // Live BUY NO Edge & Exit Audit card + 3 tabs + vs Polymarket trigger
+    // Live BUY NO Edge & Exit Audit card + inline switchers + trading days + 3 tabs + vs Polymarket
     const auditCard = screen.getByTestId("live-buy-no-audit-card");
+    expect(within(auditCard).getByTestId("live-audit-trading-days")).toHaveTextContent("(3d)");
     expect(within(auditCard).getByText("65-75c")).toBeInTheDocument();
     expect(within(auditCard).getByText("75-82c")).toBeInTheDocument();
     expect(within(auditCard).getByText("+$2.95")).toBeInTheDocument();
@@ -1912,15 +1917,25 @@ describe("WeatherQuantTerminal", () => {
 
     fireEvent.click(screen.getByTestId("live-audit-tab-stations"));
     expect(within(auditCard).getByText("RKSI")).toBeInTheDocument();
+    expect(within(auditCard).getByText("15d")).toBeInTheDocument();
     expect(within(auditCard).getByText("ALPHA")).toBeInTheDocument();
     expect(within(auditCard).getByText("NZWN")).toBeInTheDocument();
     expect(within(auditCard).getByText("DRAG")).toBeInTheDocument();
     expect(within(auditCard).getByText("+0.085")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByTestId("live-audit-pair-filter-toggle"));
+    expect(onFetchLiveBuyNoAudit).toHaveBeenCalledWith(
+      "ensemble-3layer-v1",
+      "conservative-kelly-100-v1",
+      false,
+      true,
+    );
+
     fireEvent.click(screen.getByTestId("live-audit-benchmark-btn"));
     expect(onFetchLiveBuyNoAudit).toHaveBeenCalledWith(
-      "mos-lgbm-v1",
-      "aggressive-kelly-100-v2",
+      "ensemble-3layer-v1",
+      "conservative-kelly-100-v1",
+      true,
       true,
     );
 

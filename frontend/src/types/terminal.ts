@@ -440,7 +440,11 @@ export interface LiveBuyNoAuditReport {
   generated_at_utc: string;
   model_version: string;
   strategy_version: string;
+  filter_by_model?: boolean;
   include_market_benchmark: boolean;
+  first_trade_at_utc?: string | null;
+  last_trade_at_utc?: string | null;
+  trading_days?: number;
   total_closed_trades: number;
   open_positions_count: number;
   wins: number;

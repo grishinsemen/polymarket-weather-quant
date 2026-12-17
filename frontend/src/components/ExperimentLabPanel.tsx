@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AlphaTier,
   BrainSliceMetrics,
@@ -113,6 +113,7 @@ interface ExperimentLabPanelProps {
     modelVersion: string,
     strategyVersion: string,
     includeMarketBenchmark: boolean,
+    filterByModel?: boolean,
   ) => Promise<void>;
   onRunCalibrationAudit?: () => Promise<void>;
   onActivatePair?: (modelVersion: string, strategyVersion: string) => Promise<void>;
@@ -275,6 +276,19 @@ export function ExperimentLabPanel({
   const [sortKey, setSortKey] = useState<RunSortKey | null>(null);
   const [sortAsc, setSortAsc] = useState<boolean>(false);
   const [liveAuditTab, setLiveAuditTab] = useState<"bands" | "exits" | "stations">("bands");
+  const defaultAuditMv = activeModelVersion ?? selectedModelVersion;
+  const defaultAuditSv = activeStrategyVersion ?? selectedStrategyVersion;
+  const [auditModelVersion, setAuditModelVersion] = useState<string>(defaultAuditMv);
+  const [auditStrategyVersion, setAuditStrategyVersion] = useState<string>(defaultAuditSv);
+  const [auditFilterByModel, setAuditFilterByModel] = useState<boolean>(false);
+  const auditUserTouchedRef = useRef(false);
+
+  useEffect(() => {
+    if (!auditUserTouchedRef.current) {
+      setAuditModelVersion(defaultAuditMv);
+      setAuditStrategyVersion(defaultAuditSv);
+    }
+  }, [defaultAuditMv, defaultAuditSv]);
   const [showStationsCal, setShowStationsCal] = useState<boolean>(false);
   const [stationSortKey, setStationSortKey] = useState<StationSortKey>("tier");
   const [stationSortAsc, setStationSortAsc] = useState<boolean>(true);
@@ -1298,13 +1312,23 @@ export function ExperimentLabPanel({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                     Live BUY NO Edge &amp; Exit Audit
                   </h3>
-                  <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-800/60 text-sky-300 font-mono-tabular text-[10px]">
-                    {liveBuyNoAudit?.strategy_version ?? selectedStrategyVersion}
-                  </span>
+                  {(liveBuyNoAudit?.trading_days ?? 0) > 0 && (
+                    <span
+                      data-testid="live-audit-trading-days"
+                      title={
+                        liveBuyNoAudit?.first_trade_at_utc && liveBuyNoAudit?.last_trade_at_utc
+                          ? `${liveBuyNoAudit.first_trade_at_utc.slice(0, 10)} → ${liveBuyNoAudit.last_trade_at_utc.slice(0, 10)}`
+                          : undefined
+                      }
+                      className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-slate-700/70 text-slate-300 font-mono-tabular text-[10px]"
+                    >
+                      ({liveBuyNoAudit?.trading_days}d)
+                    </span>
+                  )}
                 </div>
                 <p className="text-[10px] text-slate-400 mt-0.5">
                   Instant SQLite audit of live trades (price bands, exits, segments) + on-demand vs
@@ -1318,9 +1342,10 @@ export function ExperimentLabPanel({
                   disabled={isLoadingLiveBuyNoAudit || !onFetchLiveBuyNoAudit}
                   onClick={() =>
                     void onFetchLiveBuyNoAudit?.(
-                      selectedModelVersion,
-                      selectedStrategyVersion,
+                      auditModelVersion,
+                      auditStrategyVersion,
                       false,
+                      auditFilterByModel,
                     )
                   }
                   className="px-2 py-1 rounded bg-[#0f1726] hover:bg-[#172338] disabled:opacity-50 border border-[#25324a] text-slate-200 font-semibold text-[10px] transition-colors"
@@ -1334,9 +1359,10 @@ export function ExperimentLabPanel({
                   onClick={() => {
                     setLiveAuditTab("stations");
                     void onFetchLiveBuyNoAudit?.(
-                      selectedModelVersion,
-                      selectedStrategyVersion,
+                      auditModelVersion,
+                      auditStrategyVersion,
                       true,
+                      auditFilterByModel,
                     );
                   }}
                   className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-semibold text-[10px] transition-colors"
@@ -1344,6 +1370,89 @@ export function ExperimentLabPanel({
                   {isLoadingLiveBuyNoAudit ? "Computing..." : "vs Polymarket"}
                 </button>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-tabular">
+              <select
+                aria-label="Live Audit Strategy Version"
+                data-testid="live-audit-strategy-select"
+                value={auditStrategyVersion}
+                onChange={(e) => {
+                  const nextSv = e.target.value;
+                  auditUserTouchedRef.current = true;
+                  setAuditStrategyVersion(nextSv);
+                  void onFetchLiveBuyNoAudit?.(
+                    auditModelVersion,
+                    nextSv,
+                    false,
+                    auditFilterByModel,
+                  );
+                }}
+                className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[200px]"
+              >
+                {strategyVersions.map((s) => (
+                  <option key={s.strategy_version} value={s.strategy_version}>
+                    {s.strategy_version}
+                    {s.is_active ? " ● LIVE" : ""}
+                  </option>
+                ))}
+                {!strategyVersions.some((s) => s.strategy_version === auditStrategyVersion) && (
+                  <option value={auditStrategyVersion}>{auditStrategyVersion}</option>
+                )}
+              </select>
+
+              <select
+                aria-label="Live Audit Model Version"
+                data-testid="live-audit-model-select"
+                value={auditModelVersion}
+                onChange={(e) => {
+                  const nextMv = e.target.value;
+                  auditUserTouchedRef.current = true;
+                  setAuditModelVersion(nextMv);
+                  void onFetchLiveBuyNoAudit?.(
+                    nextMv,
+                    auditStrategyVersion,
+                    false,
+                    auditFilterByModel,
+                  );
+                }}
+                className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[190px]"
+              >
+                {modelVersions.map((m) => (
+                  <option key={m.model_version} value={m.model_version}>
+                    {m.model_version}
+                    {m.is_active ? " ● LIVE" : ""}
+                  </option>
+                ))}
+                {!modelVersions.some((m) => m.model_version === auditModelVersion) && (
+                  <option value={auditModelVersion}>{auditModelVersion}</option>
+                )}
+              </select>
+
+              <button
+                type="button"
+                data-testid="live-audit-pair-filter-toggle"
+                aria-pressed={auditFilterByModel}
+                title="ALL: all trades under selected Strategy. PAIR: only trades made by selected Model + Strategy."
+                onClick={() => {
+                  const nextFilter = !auditFilterByModel;
+                  auditUserTouchedRef.current = true;
+                  setAuditFilterByModel(nextFilter);
+                  void onFetchLiveBuyNoAudit?.(
+                    auditModelVersion,
+                    auditStrategyVersion,
+                    false,
+                    nextFilter,
+                  );
+                }}
+                className={`px-2 py-1 rounded border text-[10px] transition-colors ${
+                  auditFilterByModel
+                    ? "bg-sky-950/80 text-sky-300 border-sky-700/80 font-semibold"
+                    : "bg-[#0d1422] text-slate-400 border-[#25324a] hover:text-slate-200"
+                }`}
+              >
+                {auditFilterByModel ? "Pair: ON" : "Pair: ALL"}
+              </button>
             </div>
 
             {liveBuyNoAudit ? (
@@ -1645,6 +1754,9 @@ export function ExperimentLabPanel({
                             <th className="py-1 px-1.5 text-right">W/L</th>
                             <th className="py-1 px-1.5 text-right">PnL</th>
                             <th className="py-1 px-1.5 text-right">MkCLV</th>
+                            <th className="py-1 px-1.5 text-right" title="Premarket benchmark days">
+                              D
+                            </th>
                             <th className="py-1 px-1.5 text-right">Mod°</th>
                             <th className="py-1 px-1.5 text-right">Mkt°</th>
                             <th className="py-1 pl-1.5 text-right">ΔLL</th>
@@ -1653,7 +1765,7 @@ export function ExperimentLabPanel({
                         <tbody>
                           {liveBuyNoAudit.stations.length === 0 ? (
                             <tr>
-                              <td colSpan={8} className="py-3 text-center text-slate-500">
+                              <td colSpan={9} className="py-3 text-center text-slate-500">
                                 No closed live trades or benchmark rows yet.
                               </td>
                             </tr>
@@ -1712,6 +1824,9 @@ export function ExperimentLabPanel({
                                       : `${st.avg_mk_clv_30m >= 0 ? "+" : ""}${(
                                           st.avg_mk_clv_30m * 100
                                         ).toFixed(1)}¢`}
+                                  </td>
+                                  <td className="py-1 px-1.5 text-right text-slate-400">
+                                    {st.eval_days > 0 ? `${st.eval_days}d` : "—"}
                                   </td>
                                   <td className="py-1 px-1.5 text-right text-slate-200">
                                     {st.model_mae_c !== null

@@ -211,6 +211,7 @@ def test_live_buy_no_audit_fast_sqlite_breakdown(tmp_path: Path) -> None:
 
             assert report.total_closed_trades == 4
             assert report.open_positions_count == 1
+            assert report.trading_days >= 1
             assert report.wins == 2
             assert report.losses == 2
             assert abs(report.realized_wr - 0.5) < 1e-6

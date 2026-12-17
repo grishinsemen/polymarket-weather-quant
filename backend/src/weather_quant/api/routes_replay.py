@@ -1687,6 +1687,7 @@ async def get_live_buy_no_audit(
     request: Request,
     strategy_version: str | None = Query(default=None),
     model_version: str | None = Query(default=None),
+    filter_by_model: bool = Query(default=False),
     include_market_benchmark: bool = Query(default=False),
     lookback_days: int = Query(default=21, ge=1, le=90),
 ) -> LiveBuyNoAuditResponse:
@@ -1698,6 +1699,7 @@ async def get_live_buy_no_audit(
         archive_store,
         strategy_version=strategy_version,
         model_version=model_version,
+        filter_by_model=filter_by_model,
         include_market_benchmark=include_market_benchmark,
         lookback_days=lookback_days,
     )
