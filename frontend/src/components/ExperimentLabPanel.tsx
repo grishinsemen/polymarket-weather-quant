@@ -1390,12 +1390,19 @@ export function ExperimentLabPanel({
                 }}
                 className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[200px]"
               >
-                {strategyVersions.map((s) => (
-                  <option key={s.strategy_version} value={s.strategy_version}>
-                    {s.strategy_version}
-                    {s.is_active ? " ● LIVE" : ""}
-                  </option>
-                ))}
+                {strategyVersions
+                  .filter(
+                    (s) =>
+                      !Boolean(s.config_json?.ui_hidden) ||
+                      s.is_active ||
+                      s.strategy_version === auditStrategyVersion,
+                  )
+                  .map((s) => (
+                    <option key={s.strategy_version} value={s.strategy_version}>
+                      {s.strategy_version}
+                      {s.is_active ? " ● LIVE" : ""}
+                    </option>
+                  ))}
                 {!strategyVersions.some((s) => s.strategy_version === auditStrategyVersion) && (
                   <option value={auditStrategyVersion}>{auditStrategyVersion}</option>
                 )}
@@ -1418,12 +1425,19 @@ export function ExperimentLabPanel({
                 }}
                 className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[190px]"
               >
-                {modelVersions.map((m) => (
-                  <option key={m.model_version} value={m.model_version}>
-                    {m.model_version}
-                    {m.is_active ? " ● LIVE" : ""}
-                  </option>
-                ))}
+                {modelVersions
+                  .filter(
+                    (m) =>
+                      !Boolean(m.config_json?.ui_hidden) ||
+                      m.is_active ||
+                      m.model_version === auditModelVersion,
+                  )
+                  .map((m) => (
+                    <option key={m.model_version} value={m.model_version}>
+                      {m.model_version}
+                      {m.is_active ? " ● LIVE" : ""}
+                    </option>
+                  ))}
                 {!modelVersions.some((m) => m.model_version === auditModelVersion) && (
                   <option value={auditModelVersion}>{auditModelVersion}</option>
                 )}
