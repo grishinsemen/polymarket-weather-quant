@@ -471,6 +471,11 @@ async def build_live_buy_no_audit(
     total_wins = 0
     total_losses = 0
 
+    closed_count_by_key: dict[tuple[str, str, str], int] = defaultdict(int)
+    for row in pos_rows:
+        if str(row[10]) != "OPEN":
+            closed_count_by_key[(str(row[1]), str(row[3]), str(row[4] or "YES"))] += 1
+
     for row in pos_rows:
         eid = str(row[1])
         icao = str(row[2]).upper()
@@ -500,8 +505,13 @@ async def build_live_buy_no_audit(
         if icao not in station_meta and ev is not None:
             station_meta[icao] = (ev.station.city, seg)
 
-        fg = fills_by_key.get((eid, bid, oside))
-        cost_usd = fg["buy_usd"] if (fg and fg["buy_usd"] > 0.0) else float(row[7] or 0.0)
+        key = (eid, bid, oside)
+        fg = fills_by_key.get(key)
+        pos_count_for_key = max(1, closed_count_by_key.get(key, 1))
+        if fg and fg["buy_usd"] > 0.0:
+            cost_usd = fg["buy_usd"] / pos_count_for_key
+        else:
+            cost_usd = float(row[7] or 0.0)
         if cost_usd <= 0.0 and avg_entry > 0.0:
             cost_usd = 5.0  # safe fallback for legacy rows without fill_usd
 
@@ -716,7 +726,8 @@ async def build_live_buy_no_audit(
     last_trade_dt = max(trade_timestamps) if trade_timestamps else None
     if first_trade_dt is not None:
         end_dt = max(now_utc, last_trade_dt) if (open_count > 0 and last_trade_dt is not None) else (last_trade_dt or now_utc)
-        trading_days = max(1, (end_dt.date() - first_trade_dt.date()).days + 1)
+        elapsed_hours = max(0.0, (end_dt - first_trade_dt).total_seconds() / 3600.0)
+        trading_days = max(1, int(round(elapsed_hours / 24.0)))
     else:
         trading_days = 0
 

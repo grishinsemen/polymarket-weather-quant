@@ -1495,8 +1495,11 @@ export function ExperimentLabPanel({
                         {Math.abs(liveBuyNoAudit.total_realized_pnl_usd).toFixed(2)}
                       </span>
                     </span>
-                    <span className="text-slate-300">
-                      uPnL:{" "}
+                    <span
+                      className="text-slate-300"
+                      title="Mark-to-midpoint uPnL from SQLite (top portfolio bar shows liquidation best-bid uPnL)"
+                    >
+                      uPnL(mid):{" "}
                       <span
                         className={
                           liveBuyNoAudit.total_unrealized_pnl_usd >= 0
