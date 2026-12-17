@@ -239,3 +239,51 @@ def test_asia_new3_engine_gating_and_dnwp_clamp_preserved() -> None:
     res_cu0 = eng_c.compute_probabilities(station=st_us, event=ev_u0, ensemble=ens_u0, clock=clk)
     res_cu1 = eng_c.compute_probabilities(station=st_us, event=ev_u1, ensemble=ens_u1, clock=clk)
     assert _probs(res_cu0) == _probs(res_cu1)
+
+
+def test_verified_2km_regional_fixes_and_shadow_std_scaling() -> None:
+    # 1) Verified 3/3-season 2km regional routing fixes
+    _, efhk_hr, _ = select_shadow_models_for_station(_make_station("EFHK", "FI", "Europe/Helsinki", 60.32, 24.96))
+    assert "metno_nordic" in efhk_hr and "dmi_harmonie_arome_europe" in efhk_hr
+
+    _, eham_hr, _ = select_shadow_models_for_station(_make_station("EHAM", "NL", "Europe/Amsterdam", 52.31, 4.76))
+    assert "ukmo_uk_deterministic_2km" in eham_hr and "dmi_harmonie_arome_europe" in eham_hr
+
+    _, cyyz_hr, _ = select_shadow_models_for_station(_make_station("CYYZ", "CA", "America/Toronto", 43.68, -79.63))
+    assert "gfs_hrrr" in cyyz_hr and "ncep_nbm_conus" in cyyz_hr
+
+    # 2) shadow_std_scale_weight dynamically widens distribution on disagreement vs tight agreement
+    st_eu = _make_station("EDDM", "DE", "Europe/Berlin", 48.35, 11.79)
+    ev_calm, ens_calm = _make_event_and_ensemble(st_eu, with_new3=False, base_temp_c=20.0)
+    ev_front, ens_front = _make_event_and_ensemble(st_eu, with_new3=False, base_temp_c=20.0)
+    # Inject 3 agreeing vs 3 disagreeing shadow models (mean=20.0 in both!)
+    ens_calm.metadata["shadow_models"]["highres"] = {
+        "icon_d2": {"hourly_c": [20.0] * 48},
+        "meteofrance_arome_france": {"hourly_c": [20.0] * 48},
+        "ecmwf_aifs025_single": {"hourly_c": [20.0] * 48},
+    }
+    ens_front.metadata["shadow_models"]["highres"] = {
+        "icon_d2": {"hourly_c": [18.0] * 48},
+        "meteofrance_arome_france": {"hourly_c": [20.0] * 48},
+        "ecmwf_aifs025_single": {"hourly_c": [22.0] * 48},
+    }
+    base_cfg = {
+        "distribution_mode": "student_t_cdf",
+        "student_t_df": 10.0,
+        "use_shadow_phys_ai": True,
+        "use_per_model_debias": True,
+        "use_v4_6_aligned_calibration": True,
+        "enable_asia_new3_models": True,
+    }
+    eng_static = EnsembleProbabilityEngine.from_model_config({**base_cfg, "shadow_std_scale_weight": 0.0})
+    eng_dyn = EnsembleProbabilityEngine.from_model_config({**base_cfg, "shadow_std_scale_weight": 0.25})
+    clk = VirtualClock(datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc))
+
+    p_calm_stat = max(b.fair_probability for b in eng_static.compute_probabilities(station=st_eu, event=ev_calm, ensemble=ens_calm, clock=clk).buckets)
+    p_calm_dyn = max(b.fair_probability for b in eng_dyn.compute_probabilities(station=st_eu, event=ev_calm, ensemble=ens_calm, clock=clk).buckets)
+    p_front_stat = max(b.fair_probability for b in eng_static.compute_probabilities(station=st_eu, event=ev_front, ensemble=ens_front, clock=clk).buckets)
+    p_front_dyn = max(b.fair_probability for b in eng_dyn.compute_probabilities(station=st_eu, event=ev_front, ensemble=ens_front, clock=clk).buckets)
+
+    # Agreement -> sharper peak (higher max prob); Disagreement -> wider bell (lower max prob)
+    assert p_calm_dyn > p_calm_stat
+    assert p_front_dyn < p_front_stat
