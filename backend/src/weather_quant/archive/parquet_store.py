@@ -966,12 +966,18 @@ class ParquetArchiveStore:
             by_file[file_path].append(idx)
 
         items: list[EnsembleSnapshot] = []
-        for file_path, indices in by_file.items():
-            table = pq.read_table(file_path)
-            if len(indices) < table.num_rows:
-                table = table.take(indices)
-            for row in table.to_pylist():
-                items.append(_row_to_ensemble(row))
+        try:
+            for file_path, indices in by_file.items():
+                table = pq.read_table(file_path)
+                if len(indices) < table.num_rows:
+                    table = table.take(indices)
+                rows = table.to_pylist()
+                del table
+                for row in rows:
+                    items.append(_row_to_ensemble(row))
+                del rows
+        finally:
+            self.release_unused_memory()
 
         items.sort(key=lambda s: _ensure_utc(s.ingested_at_utc))
         return items
@@ -1030,15 +1036,26 @@ class ParquetArchiveStore:
             by_file[file_path].append(idx)
 
         items: list[OrderBookSnapshot] = []
-        for file_path, indices in by_file.items():
-            table = pq.read_table(file_path)
-            if len(indices) < table.num_rows:
-                table = table.take(indices)
-            for row in table.to_pylist():
-                items.append(_row_to_orderbook(row))
+        try:
+            for file_path, indices in by_file.items():
+                table = pq.read_table(file_path)
+                if len(indices) < table.num_rows:
+                    table = table.take(indices)
+                rows = table.to_pylist()
+                del table
+                for row in rows:
+                    items.append(_row_to_orderbook(row))
+                del rows
+        finally:
+            self.release_unused_memory()
 
         items.sort(key=lambda b: _ensure_utc(b.ingested_at_utc))
         return items
+
+    @staticmethod
+    def release_unused_memory() -> None:
+        """Return freed Arrow C++ decompression buffers back to the OS."""
+        pa.default_memory_pool().release_unused()
 
     async def aread_orderbook_snapshots(self, **kwargs: Any) -> list[OrderBookSnapshot]:
         return await asyncio.to_thread(self.read_orderbook_snapshots, **kwargs)

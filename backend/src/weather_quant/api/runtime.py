@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import logging
 import tempfile
@@ -61,6 +62,7 @@ class AutonomousRuntime:
         stale_feed_alert_seconds: int = 120,
         metar_poll_interval_seconds: int = 20,
         ws_reaction_cooldown_seconds: float = 2.0,
+        hist_ensembles_refresh_minutes: int = 120,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -71,6 +73,7 @@ class AutonomousRuntime:
         self.stale_feed_alert_seconds = stale_feed_alert_seconds
         self.metar_poll_interval_seconds = max(0, int(metar_poll_interval_seconds))
         self.ws_reaction_cooldown_seconds = max(0.0, float(ws_reaction_cooldown_seconds))
+        self.hist_ensembles_refresh_minutes = max(1, int(hist_ensembles_refresh_minutes))
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
         self._pending_ws_event_ids: dict[str, None] = {}
@@ -83,6 +86,7 @@ class AutonomousRuntime:
         self._ensemble_warmed_from_archive: bool = False
         self._hist_ensembles_cache: list[EnsembleSnapshot] = []
         self._hist_ensembles_loaded_at: datetime | None = None
+        self._hist_ensembles_cache_key: tuple[int, bool] | None = None
         self._global_bias_by_polarity_cache: dict[Polarity, list[DailyBiasObservation]] = {}
         self._ensemble_cooldown_until: datetime | None = None
         self._ensemble_consecutive_429s: int = 0
@@ -102,6 +106,46 @@ class AutonomousRuntime:
     def get_cached_ensembles(self) -> dict[str, EnsembleSnapshot]:
         """Return shallow copy of in-memory station ensemble cache."""
         return dict(self._ensemble_cache)
+
+    async def _load_hist_ensembles(
+        self,
+        archive: ParquetArchiveStore,
+        prob_engine: EnsembleProbabilityEngine,
+        now_utc: datetime,
+    ) -> list[EnsembleSnapshot]:
+        """Load 45d historical ensembles for past-day bias/AR(1) without overlapping 2x RAM spikes."""
+        cache_key = (int(prob_engine.bias_window_days), bool(prob_engine.use_freshest_premarket_bias))
+        if (
+            self._hist_ensembles_loaded_at is not None
+            and self._hist_ensembles_cache_key == cache_key
+            and (now_utc - self._hist_ensembles_loaded_at) < timedelta(minutes=self.hist_ensembles_refresh_minutes)
+        ):
+            return self._hist_ensembles_cache
+
+        # Release the previous cache and freed Arrow buffers BEFORE allocating the new list
+        self._hist_ensembles_cache = []
+        gc.collect()
+        release_fn = getattr(archive, "release_unused_memory", None)
+        if callable(release_fn):
+            release_fn()
+
+        try:
+            loaded = await archive.aread_latest_ensemble_snapshots(
+                start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
+                dedupe_by="station_day",
+                keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
+            )
+            self._hist_ensembles_cache = loaded
+            self._hist_ensembles_loaded_at = now_utc
+            self._hist_ensembles_cache_key = cache_key
+        except Exception:
+            self._hist_ensembles_cache = []
+            self._hist_ensembles_loaded_at = None
+            self._hist_ensembles_cache_key = None
+        finally:
+            if callable(release_fn):
+                release_fn()
+        return self._hist_ensembles_cache
 
     def _get_archive_store(self) -> ParquetArchiveStore:
         store = getattr(self.app.state, "parquet_archive", None)
@@ -653,20 +697,7 @@ class AutonomousRuntime:
             fetcher = self._get_ensemble_fetcher()
             prob_engine = self._get_probability_engine(active_model_rec)
             probs_computed = 0
-            if (
-                self._hist_ensembles_loaded_at is None
-                or (now_utc - self._hist_ensembles_loaded_at) >= timedelta(minutes=15)
-            ):
-                try:
-                    self._hist_ensembles_cache = await archive.aread_latest_ensemble_snapshots(
-                        start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
-                        dedupe_by="station_day",
-                        keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
-                    )
-                    self._hist_ensembles_loaded_at = now_utc
-                except Exception:
-                    self._hist_ensembles_cache = []
-            hist_ensembles = self._hist_ensembles_cache
+            hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
@@ -1065,17 +1096,7 @@ class AutonomousRuntime:
             shadow_hub.begin_cycle()
             direct_nwp_feed = self._get_direct_nwp_shadow_feed()
             fetcher = self._get_ensemble_fetcher()
-            hist_ensembles = self._hist_ensembles_cache
-            if not hist_ensembles:
-                try:
-                    hist_ensembles = await archive.aread_latest_ensemble_snapshots(
-                        start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
-                        dedupe_by="station_day",
-                        keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
-                    )
-                    self._hist_ensembles_cache = hist_ensembles
-                except Exception:
-                    hist_ensembles = []
+            hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
 
             strategy_engine = await self._get_strategy_engine()
             stream = self._get_clob_stream()
