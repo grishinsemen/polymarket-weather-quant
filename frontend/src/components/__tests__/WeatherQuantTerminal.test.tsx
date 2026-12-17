@@ -1448,8 +1448,8 @@ describe("WeatherQuantTerminal", () => {
     expect(within(rows[0]).getByText("exp-high-brier-neg-clv")).toBeInTheDocument();
   });
 
-  it("renders Log-Loss/ΔLogLoss sorting, expandable two-contour details, Exit Mode Comparison, Model Calibration Audit, and Russian target cheat sheet", () => {
-    const onCompareExitModes = vi.fn(async () => {});
+  it("renders Log-Loss/ΔLogLoss sorting, expandable two-contour details, Live BUY NO Audit, Model Calibration Audit, and Russian target cheat sheet", () => {
+    const onFetchLiveBuyNoAudit = vi.fn(async () => {});
     const onRunCalibrationAudit = vi.fn(async () => {});
 
     const diagSnapshot: TerminalSnapshotResponse = {
@@ -1665,45 +1665,131 @@ describe("WeatherQuantTerminal", () => {
         activeTab="experiments"
         selectedModelVersion="mos-lgbm-v1"
         selectedStrategyVersion="aggressive-kelly-100-v2"
-        exitComparison={{
+        liveBuyNoAudit={{
+          generated_at_utc: "2026-12-17T12:00:00Z",
           model_version: "mos-lgbm-v1",
-          base_strategy_version: "aggressive-kelly-100-v2",
-          enable_buy_no: false,
-          take_profit_min_profit: 0.03,
-          take_profit_premium: 0.02,
-          hold_to_expiry: {
-            mode: "hold_to_expiry",
-            strategy_version: "aggressive-kelly-100-v2",
-            net_pnl_usd: -1.25,
-            net_return_pct: -1.25,
-            max_drawdown_usd: 4.1,
-            sharpe_ratio: -0.4,
-            trade_count: 8,
-            fill_rate: 0.5,
-            avg_clv: 0.01,
-            avg_expected_edge: 0.09,
-            avg_actual_edge: -0.02,
-            summary: FIXTURE_SNAPSHOT.experiment_runs[0],
-          },
-          dynamic_early_exit: {
-            mode: "dynamic_early_exit",
-            strategy_version: "aggressive-kelly-100-v2",
-            net_pnl_usd: 3.45,
-            net_return_pct: 3.45,
-            max_drawdown_usd: 1.9,
-            sharpe_ratio: 1.72,
-            trade_count: 11,
-            fill_rate: 0.62,
-            avg_clv: 0.03,
-            avg_expected_edge: 0.09,
-            avg_actual_edge: 0.06,
-            summary: FIXTURE_SNAPSHOT.experiment_runs[1],
-          },
-          delta_pnl_usd: 4.7,
-          delta_max_drawdown_usd: -2.2,
-          delta_sharpe_ratio: 2.12,
-          winner_by_sharpe: "dynamic_early_exit",
-          summary_log: "Hold vs Dynamic",
+          strategy_version: "aggressive-kelly-100-v2",
+          include_market_benchmark: true,
+          total_closed_trades: 9,
+          open_positions_count: 3,
+          wins: 7,
+          losses: 2,
+          realized_wr: 7 / 9,
+          total_realized_pnl_usd: 2.85,
+          total_unrealized_pnl_usd: 1.42,
+          avg_mk_clv_30m: 0.018,
+          bands: [
+            {
+              band: "45-65c",
+              trades: 2,
+              wins: 1,
+              losses: 1,
+              realized_wr: 0.5,
+              avg_fair_no: 0.72,
+              overconfidence: 0.22,
+              cost_usd: 7.0,
+              realized_pnl_usd: -2.1,
+              roi_pct: -30.0,
+            },
+            {
+              band: "65-75c",
+              trades: 3,
+              wins: 3,
+              losses: 0,
+              realized_wr: 1.0,
+              avg_fair_no: 0.81,
+              overconfidence: -0.19,
+              cost_usd: 15.0,
+              realized_pnl_usd: 2.95,
+              roi_pct: 19.7,
+            },
+            {
+              band: "75-82c",
+              trades: 3,
+              wins: 2,
+              losses: 1,
+              realized_wr: 2 / 3,
+              avg_fair_no: 0.84,
+              overconfidence: 0.173,
+              cost_usd: 15.0,
+              realized_pnl_usd: 1.12,
+              roi_pct: 7.5,
+            },
+            {
+              band: "82-88c",
+              trades: 1,
+              wins: 1,
+              losses: 0,
+              realized_wr: 1.0,
+              avg_fair_no: 0.89,
+              overconfidence: -0.11,
+              cost_usd: 5.0,
+              realized_pnl_usd: 0.88,
+              roi_pct: 17.6,
+            },
+          ],
+          exits: [
+            { exit_kind: "SETTLED_WIN", trades: 2, realized_pnl_usd: 2.34, avg_pnl_usd: 1.17 },
+            { exit_kind: "TAKE_PROFIT", trades: 5, realized_pnl_usd: 5.57, avg_pnl_usd: 1.11 },
+            { exit_kind: "EARLY_EXIT", trades: 1, realized_pnl_usd: -0.06, avg_pnl_usd: -0.06 },
+            { exit_kind: "SETTLED_LOSS", trades: 1, realized_pnl_usd: -5.0, avg_pnl_usd: -5.0 },
+          ],
+          segments: [
+            {
+              segment: "OTHER_INTL_HIGHEST",
+              trades: 8,
+              wins: 6,
+              losses: 2,
+              realized_wr: 0.75,
+              realized_pnl_usd: 0.84,
+              pnl_per_trade_usd: 0.11,
+            },
+            {
+              segment: "US_HIGHEST",
+              trades: 1,
+              wins: 1,
+              losses: 0,
+              realized_wr: 1.0,
+              realized_pnl_usd: 2.01,
+              pnl_per_trade_usd: 2.01,
+            },
+          ],
+          stations: [
+            {
+              station_icao: "RKSI",
+              city: "Seoul",
+              segment: "OTHER_INTL_HIGHEST",
+              trades: 5,
+              wins: 5,
+              losses: 0,
+              realized_wr: 1.0,
+              realized_pnl_usd: 4.15,
+              pnl_per_trade_usd: 0.83,
+              avg_mk_clv_30m: 0.024,
+              eval_days: 15,
+              model_mae_c: 0.72,
+              market_mae_c: 0.94,
+              dll_vs_market: 0.085,
+              alpha_tier: "ALPHA",
+            },
+            {
+              station_icao: "NZWN",
+              city: "Wellington",
+              segment: "OTHER_INTL_HIGHEST",
+              trades: 6,
+              wins: 3,
+              losses: 3,
+              realized_wr: 0.5,
+              realized_pnl_usd: -6.4,
+              pnl_per_trade_usd: -1.07,
+              avg_mk_clv_30m: -0.015,
+              eval_days: 14,
+              model_mae_c: 1.38,
+              market_mae_c: 1.02,
+              dll_vs_market: -0.24,
+              alpha_tier: "DRAG",
+            },
+          ],
         }}
         calibrationReport={{
           generated_at_utc: "2026-11-26T18:00:00Z",
@@ -1771,7 +1857,7 @@ describe("WeatherQuantTerminal", () => {
         onSync={vi.fn(async () => {})}
         onSeedDemo={vi.fn(async () => {})}
         onRunReplay={vi.fn(async () => {})}
-        onCompareExitModes={onCompareExitModes}
+        onFetchLiveBuyNoAudit={onFetchLiveBuyNoAudit}
         onRunCalibrationAudit={onRunCalibrationAudit}
         onPromoteRun={vi.fn(async () => {})}
       />,
@@ -1814,14 +1900,29 @@ describe("WeatherQuantTerminal", () => {
     const legacyDetails = screen.getByTestId("experiment-run-details-exp-legacy-null");
     expect(within(legacyDetails).getByText(/Legacy run/i)).toBeInTheDocument();
 
-    // Exit Mode Comparison card + BUY NO toggle
-    const exitCard = screen.getByTestId("exit-mode-comparison-card");
-    expect(within(exitCard).getByText("Hold-to-Expiry")).toBeInTheDocument();
-    expect(within(exitCard).getByText("Dynamic Early-Exit")).toBeInTheDocument();
-    expect(within(exitCard).getByText("Winner: dynamic_early_exit")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("compare-buy-no-toggle"));
-    fireEvent.click(screen.getByTestId("compare-exit-modes-btn"));
-    expect(onCompareExitModes).toHaveBeenCalledWith("mos-lgbm-v1", "aggressive-kelly-100-v2", false);
+    // Live BUY NO Edge & Exit Audit card + 3 tabs + vs Polymarket trigger
+    const auditCard = screen.getByTestId("live-buy-no-audit-card");
+    expect(within(auditCard).getByText("65-75c")).toBeInTheDocument();
+    expect(within(auditCard).getByText("75-82c")).toBeInTheDocument();
+    expect(within(auditCard).getByText("+$2.95")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("live-audit-tab-exits"));
+    expect(within(auditCard).getByText("TAKE_PROFIT")).toBeInTheDocument();
+    expect(within(auditCard).getByText("OTHER_INTL_HIGHEST")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("live-audit-tab-stations"));
+    expect(within(auditCard).getByText("RKSI")).toBeInTheDocument();
+    expect(within(auditCard).getByText("ALPHA")).toBeInTheDocument();
+    expect(within(auditCard).getByText("NZWN")).toBeInTheDocument();
+    expect(within(auditCard).getByText("DRAG")).toBeInTheDocument();
+    expect(within(auditCard).getByText("+0.085")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("live-audit-benchmark-btn"));
+    expect(onFetchLiveBuyNoAudit).toHaveBeenCalledWith(
+      "mos-lgbm-v1",
+      "aggressive-kelly-100-v2",
+      true,
+    );
 
     // Model Calibration Audit card + expandable stations
     const calCard = screen.getByTestId("model-calibration-card");

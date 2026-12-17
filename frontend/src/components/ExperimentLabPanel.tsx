@@ -2,10 +2,11 @@
 
 import React, { useMemo, useState } from "react";
 import type {
+  AlphaTier,
   BrainSliceMetrics,
   CalibrationEvaluationReport,
-  ExitModeComparisonResult,
   ExperimentRunSummary,
+  LiveBuyNoAuditReport,
   ModelVersionRecord,
   ReplayMode,
   ReplayProgressStatus,
@@ -96,8 +97,8 @@ interface ExperimentLabPanelProps {
   isActivatingPair?: boolean;
   promotingRunId: string | null;
   replayWindowHours?: number | null;
-  exitComparison?: ExitModeComparisonResult | null;
-  isComparingExits?: boolean;
+  liveBuyNoAudit?: LiveBuyNoAuditReport | null;
+  isLoadingLiveBuyNoAudit?: boolean;
   calibrationReport?: CalibrationEvaluationReport | null;
   isRunningCalibration?: boolean;
   onSelectModelVersion: (mv: string) => void;
@@ -108,10 +109,10 @@ interface ExperimentLabPanelProps {
     strategyVersion: string,
     mode?: ReplayMode,
   ) => Promise<void>;
-  onCompareExitModes?: (
+  onFetchLiveBuyNoAudit?: (
     modelVersion: string,
     strategyVersion: string,
-    enableBuyNo: boolean,
+    includeMarketBenchmark: boolean,
   ) => Promise<void>;
   onRunCalibrationAudit?: () => Promise<void>;
   onActivatePair?: (modelVersion: string, strategyVersion: string) => Promise<void>;
@@ -258,22 +259,22 @@ export function ExperimentLabPanel({
   isActivatingPair = false,
   promotingRunId,
   replayWindowHours = 24,
-  exitComparison = null,
-  isComparingExits = false,
+  liveBuyNoAudit = null,
+  isLoadingLiveBuyNoAudit = false,
   calibrationReport = null,
   isRunningCalibration = false,
   onSelectModelVersion,
   onSelectStrategyVersion,
   onSelectReplayWindow,
   onRunReplay,
-  onCompareExitModes,
+  onFetchLiveBuyNoAudit,
   onRunCalibrationAudit,
   onActivatePair,
   onPromoteRun,
 }: ExperimentLabPanelProps) {
   const [sortKey, setSortKey] = useState<RunSortKey | null>(null);
   const [sortAsc, setSortAsc] = useState<boolean>(false);
-  const [compareBuyNo, setCompareBuyNo] = useState<boolean>(true);
+  const [liveAuditTab, setLiveAuditTab] = useState<"bands" | "exits" | "stations">("bands");
   const [showStationsCal, setShowStationsCal] = useState<boolean>(false);
   const [stationSortKey, setStationSortKey] = useState<StationSortKey>("tier");
   const [stationSortAsc, setStationSortAsc] = useState<boolean>(true);
@@ -1292,134 +1293,465 @@ export function ExperimentLabPanel({
       <div className="p-4 border-t border-[#1c2638] space-y-4 bg-[#0a101b]/50">
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div
-            data-testid="exit-mode-comparison-card"
+            data-testid="live-buy-no-audit-card"
             className="rounded border border-[#1c2638] bg-[#0a101b] p-3.5 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
-                  Exit Mode Comparison (Hold vs Dynamic Early-Exit)
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                    Live BUY NO Edge &amp; Exit Audit
+                  </h3>
+                  <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-800/60 text-sky-300 font-mono-tabular text-[10px]">
+                    {liveBuyNoAudit?.strategy_version ?? selectedStrategyVersion}
+                  </span>
+                </div>
                 <p className="text-[10px] text-slate-400 mt-0.5">
-                  Runs off-loop on isolated archive copy (zero live trading impact)
+                  Instant SQLite audit of live trades (price bands, exits, segments) + on-demand vs
+                  Polymarket MAE / ΔLL
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  data-testid="compare-buy-no-toggle"
-                  aria-pressed={compareBuyNo}
-                  onClick={() => setCompareBuyNo((prev) => !prev)}
-                  className={`px-2 py-1 rounded border text-[10px] font-mono-tabular transition-colors ${
-                    compareBuyNo
-                      ? "bg-amber-950/70 text-amber-300 border-amber-600/70 font-semibold"
-                      : "bg-[#0f1726] text-slate-400 border-[#25324a] hover:text-slate-200"
-                  }`}
+                  data-testid="live-audit-refresh-btn"
+                  disabled={isLoadingLiveBuyNoAudit || !onFetchLiveBuyNoAudit}
+                  onClick={() =>
+                    void onFetchLiveBuyNoAudit?.(
+                      selectedModelVersion,
+                      selectedStrategyVersion,
+                      false,
+                    )
+                  }
+                  className="px-2 py-1 rounded bg-[#0f1726] hover:bg-[#172338] disabled:opacity-50 border border-[#25324a] text-slate-200 font-semibold text-[10px] transition-colors"
                 >
-                  BUY NO: {compareBuyNo ? "ON" : "OFF"}
+                  {isLoadingLiveBuyNoAudit ? "Loading..." : "Refresh"}
                 </button>
                 <button
                   type="button"
-                  data-testid="compare-exit-modes-btn"
-                  disabled={isComparingExits || !onCompareExitModes}
-                  onClick={() =>
-                    void onCompareExitModes?.(
+                  data-testid="live-audit-benchmark-btn"
+                  disabled={isLoadingLiveBuyNoAudit || !onFetchLiveBuyNoAudit}
+                  onClick={() => {
+                    setLiveAuditTab("stations");
+                    void onFetchLiveBuyNoAudit?.(
                       selectedModelVersion,
                       selectedStrategyVersion,
-                      compareBuyNo,
-                    )
-                  }
-                  className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors"
+                      true,
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-semibold text-[10px] transition-colors"
                 >
-                  {isComparingExits ? "Comparing..." : "Compare Exit Modes"}
+                  {isLoadingLiveBuyNoAudit ? "Computing..." : "vs Polymarket"}
                 </button>
               </div>
             </div>
 
-            {exitComparison ? (
-              <div className="space-y-2">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
-                    <thead>
-                      <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
-                        <th className="py-1.5 pr-2">Mode</th>
-                        <th className="py-1.5 px-2 text-right">Net PnL</th>
-                        <th className="py-1.5 px-2 text-right">Max DD</th>
-                        <th className="py-1.5 px-2 text-right">Sharpe</th>
-                        <th className="py-1.5 px-2 text-right">Trades</th>
-                        <th className="py-1.5 px-2 text-right">Exp Edge</th>
-                        <th className="py-1.5 pl-2 text-right">Act Edge</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[
-                        { label: "Hold-to-Expiry", m: exitComparison.hold_to_expiry },
-                        { label: "Dynamic Early-Exit", m: exitComparison.dynamic_early_exit },
-                      ].map(({ label, m }) => (
-                        <tr key={m.mode} className="border-b border-[#182132]">
-                          <td className="py-1.5 pr-2 text-slate-200 font-medium">{label}</td>
-                          <td
-                            className={`py-1.5 px-2 text-right font-semibold ${
-                              m.net_pnl_usd >= 0 ? "text-emerald-400" : "text-rose-400"
-                            }`}
-                          >
-                            {m.net_pnl_usd >= 0 ? "+" : "-"}${Math.abs(m.net_pnl_usd).toFixed(2)}
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-rose-300">
-                            -${m.max_drawdown_usd.toFixed(2)}
-                          </td>
-                          <td
-                            className={`py-1.5 px-2 text-right ${
-                              m.sharpe_ratio >= 0 ? "text-emerald-400" : "text-rose-400"
-                            }`}
-                          >
-                            {m.sharpe_ratio >= 0 ? "+" : ""}
-                            {m.sharpe_ratio.toFixed(2)}
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-slate-300">{m.trade_count}</td>
-                          <td className="py-1.5 px-2 text-right text-sky-300">
-                            {fmtEdgeCents(m.avg_expected_edge)}
-                          </td>
-                          <td className="py-1.5 pl-2 text-right text-slate-200">
-                            {fmtEdgeCents(m.avg_actual_edge)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular text-slate-400">
-                  <span>
-                    Δ PnL:{" "}
-                    <span
-                      className={
-                        exitComparison.delta_pnl_usd >= 0 ? "text-emerald-400" : "text-rose-400"
-                      }
-                    >
-                      {exitComparison.delta_pnl_usd >= 0 ? "+" : "-"}$
-                      {Math.abs(exitComparison.delta_pnl_usd).toFixed(2)}
-                    </span>{" "}
-                    · Δ Sharpe:{" "}
-                    <span
-                      className={
-                        exitComparison.delta_sharpe_ratio >= 0
-                          ? "text-emerald-400"
-                          : "text-rose-400"
-                      }
-                    >
-                      {exitComparison.delta_sharpe_ratio >= 0 ? "+" : ""}
-                      {exitComparison.delta_sharpe_ratio.toFixed(2)}
+            {liveBuyNoAudit ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular bg-[#0d1422] border border-[#1a2436] rounded px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-slate-300">
+                      W/L:{" "}
+                      <span className="text-emerald-400 font-semibold">{liveBuyNoAudit.wins}</span>
+                      /
+                      <span className="text-rose-400 font-semibold">{liveBuyNoAudit.losses}</span>
+                      <span className="text-slate-400 ml-1">
+                        ({(liveBuyNoAudit.realized_wr * 100).toFixed(0)}%)
+                      </span>
                     </span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
-                    Winner: {exitComparison.winner_by_sharpe}
-                  </span>
+                    <span className="text-slate-300">
+                      Real:{" "}
+                      <span
+                        className={
+                          liveBuyNoAudit.total_realized_pnl_usd >= 0
+                            ? "text-emerald-400 font-semibold"
+                            : "text-rose-400 font-semibold"
+                        }
+                      >
+                        {liveBuyNoAudit.total_realized_pnl_usd >= 0 ? "+" : "-"}$
+                        {Math.abs(liveBuyNoAudit.total_realized_pnl_usd).toFixed(2)}
+                      </span>
+                    </span>
+                    <span className="text-slate-300">
+                      uPnL:{" "}
+                      <span
+                        className={
+                          liveBuyNoAudit.total_unrealized_pnl_usd >= 0
+                            ? "text-emerald-300"
+                            : "text-rose-300"
+                        }
+                      >
+                        {liveBuyNoAudit.total_unrealized_pnl_usd >= 0 ? "+" : "-"}$
+                        {Math.abs(liveBuyNoAudit.total_unrealized_pnl_usd).toFixed(2)}
+                      </span>
+                      <span className="text-slate-500 ml-1">
+                        ({liveBuyNoAudit.open_positions_count} open)
+                      </span>
+                    </span>
+                    <span className="text-slate-300">
+                      MkCLV30:{" "}
+                      <span
+                        className={
+                          liveBuyNoAudit.avg_mk_clv_30m === null
+                            ? "text-slate-500"
+                            : liveBuyNoAudit.avg_mk_clv_30m >= 0
+                              ? "text-emerald-400 font-semibold"
+                              : "text-rose-400 font-semibold"
+                        }
+                      >
+                        {liveBuyNoAudit.avg_mk_clv_30m === null
+                          ? "—"
+                          : `${liveBuyNoAudit.avg_mk_clv_30m >= 0 ? "+" : ""}${(
+                              liveBuyNoAudit.avg_mk_clv_30m * 100
+                            ).toFixed(1)}¢`}
+                      </span>
+                    </span>
+                  </div>
                 </div>
+
+                <div className="flex items-center gap-1 border-b border-[#1c2638] pb-1.5">
+                  {(
+                    [
+                      { id: "bands", label: "Price Bands" },
+                      { id: "exits", label: "Exits & Segments" },
+                      { id: "stations", label: "Stations vs Market" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`live-audit-tab-${tab.id}`}
+                      onClick={() => setLiveAuditTab(tab.id)}
+                      className={`px-2 py-1 rounded text-[10px] font-semibold transition-colors ${
+                        liveAuditTab === tab.id
+                          ? "bg-sky-950/80 text-sky-300 border border-sky-700/70"
+                          : "text-slate-400 hover:text-slate-200 border border-transparent"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {liveAuditTab === "bands" && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
+                      <thead>
+                        <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
+                          <th className="py-1.5 pr-2">Band</th>
+                          <th className="py-1.5 px-2 text-right">W/L</th>
+                          <th className="py-1.5 px-2 text-right">WR</th>
+                          <th className="py-1.5 px-2 text-right">Fair NO</th>
+                          <th className="py-1.5 px-2 text-right">OverC</th>
+                          <th className="py-1.5 px-2 text-right">PnL</th>
+                          <th className="py-1.5 pl-2 text-right">ROI%</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {liveBuyNoAudit.bands.map((b) => (
+                          <tr key={b.band} className="border-b border-[#182132]">
+                            <td className="py-1.5 pr-2 text-slate-200 font-medium">{b.band}</td>
+                            <td className="py-1.5 px-2 text-right text-slate-300">
+                              {b.trades > 0 ? `${b.wins}/${b.losses}` : "—"}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-slate-200">
+                              {b.trades > 0 ? `${(b.realized_wr * 100).toFixed(0)}%` : "—"}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-sky-300">
+                              {b.avg_fair_no !== null ? `${(b.avg_fair_no * 100).toFixed(1)}%` : "—"}
+                            </td>
+                            <td
+                              className={`py-1.5 px-2 text-right ${
+                                b.overconfidence === null
+                                  ? "text-slate-500"
+                                  : b.overconfidence > 0.05
+                                    ? "text-rose-400"
+                                    : b.overconfidence < -0.02
+                                      ? "text-emerald-400"
+                                      : "text-slate-300"
+                              }`}
+                            >
+                              {b.overconfidence !== null
+                                ? `${b.overconfidence >= 0 ? "+" : ""}${(
+                                    b.overconfidence * 100
+                                  ).toFixed(1)}%`
+                                : "—"}
+                            </td>
+                            <td
+                              className={`py-1.5 px-2 text-right font-semibold ${
+                                b.trades === 0
+                                  ? "text-slate-500"
+                                  : b.realized_pnl_usd >= 0
+                                    ? "text-emerald-400"
+                                    : "text-rose-400"
+                              }`}
+                            >
+                              {b.trades === 0
+                                ? "—"
+                                : `${b.realized_pnl_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                    b.realized_pnl_usd,
+                                  ).toFixed(2)}`}
+                            </td>
+                            <td
+                              className={`py-1.5 pl-2 text-right ${
+                                b.trades === 0
+                                  ? "text-slate-500"
+                                  : b.roi_pct >= 0
+                                    ? "text-emerald-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {b.trades === 0
+                                ? "—"
+                                : `${b.roi_pct >= 0 ? "+" : ""}${b.roi_pct.toFixed(1)}%`}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {liveAuditTab === "exits" && (
+                  <div className="space-y-3">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
+                        <thead>
+                          <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
+                            <th className="py-1 pr-2">Exit Type</th>
+                            <th className="py-1 px-2 text-right">Trades</th>
+                            <th className="py-1 px-2 text-right">Net PnL</th>
+                            <th className="py-1 pl-2 text-right">Avg / Trade</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {liveBuyNoAudit.exits.map((ex) => (
+                            <tr key={ex.exit_kind} className="border-b border-[#182132]">
+                              <td className="py-1 pr-2 text-slate-200 font-medium">
+                                {ex.exit_kind}
+                              </td>
+                              <td className="py-1 px-2 text-right text-slate-300">{ex.trades}</td>
+                              <td
+                                className={`py-1 px-2 text-right font-semibold ${
+                                  ex.trades === 0
+                                    ? "text-slate-500"
+                                    : ex.realized_pnl_usd >= 0
+                                      ? "text-emerald-400"
+                                      : "text-rose-400"
+                                }`}
+                              >
+                                {ex.trades === 0
+                                  ? "—"
+                                  : `${ex.realized_pnl_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                      ex.realized_pnl_usd,
+                                    ).toFixed(2)}`}
+                              </td>
+                              <td
+                                className={`py-1 pl-2 text-right ${
+                                  ex.trades === 0
+                                    ? "text-slate-500"
+                                    : ex.avg_pnl_usd >= 0
+                                      ? "text-emerald-300"
+                                      : "text-rose-300"
+                                }`}
+                              >
+                                {ex.trades === 0
+                                  ? "—"
+                                  : `${ex.avg_pnl_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                      ex.avg_pnl_usd,
+                                    ).toFixed(2)}`}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
+                        <thead>
+                          <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
+                            <th className="py-1 pr-2">Segment</th>
+                            <th className="py-1 px-2 text-right">W/L</th>
+                            <th className="py-1 px-2 text-right">WR</th>
+                            <th className="py-1 px-2 text-right">Net PnL</th>
+                            <th className="py-1 pl-2 text-right">$/Trade</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {liveBuyNoAudit.segments.map((seg) => (
+                            <tr key={seg.segment} className="border-b border-[#182132]">
+                              <td className="py-1 pr-2 text-slate-200 font-medium">
+                                {seg.segment}
+                              </td>
+                              <td className="py-1 px-2 text-right text-slate-300">
+                                {seg.trades > 0 ? `${seg.wins}/${seg.losses}` : "—"}
+                              </td>
+                              <td className="py-1 px-2 text-right text-slate-200">
+                                {seg.trades > 0 ? `${(seg.realized_wr * 100).toFixed(0)}%` : "—"}
+                              </td>
+                              <td
+                                className={`py-1 px-2 text-right font-semibold ${
+                                  seg.trades === 0
+                                    ? "text-slate-500"
+                                    : seg.realized_pnl_usd >= 0
+                                      ? "text-emerald-400"
+                                      : "text-rose-400"
+                                }`}
+                              >
+                                {seg.trades === 0
+                                  ? "—"
+                                  : `${seg.realized_pnl_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                      seg.realized_pnl_usd,
+                                    ).toFixed(2)}`}
+                              </td>
+                              <td
+                                className={`py-1 pl-2 text-right ${
+                                  seg.trades === 0
+                                    ? "text-slate-500"
+                                    : seg.pnl_per_trade_usd >= 0
+                                      ? "text-emerald-300"
+                                      : "text-rose-300"
+                                }`}
+                              >
+                                {seg.trades === 0
+                                  ? "—"
+                                  : `${seg.pnl_per_trade_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                      seg.pnl_per_trade_usd,
+                                    ).toFixed(2)}`}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {liveAuditTab === "stations" && (
+                  <div className="space-y-1.5">
+                    {!liveBuyNoAudit.include_market_benchmark && (
+                      <p className="text-[10px] text-slate-400">
+                        Click <span className="text-sky-300 font-semibold">vs Polymarket</span> to
+                        compute 21d Premarket Model MAE vs Market MAE &amp; ΔLL per station.
+                      </p>
+                    )}
+                    <div className="max-h-60 overflow-y-auto overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
+                        <thead className="sticky top-0 bg-[#0a101b]">
+                          <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
+                            <th className="py-1 pr-2">Tier</th>
+                            <th className="py-1 px-1.5">Station</th>
+                            <th className="py-1 px-1.5 text-right">W/L</th>
+                            <th className="py-1 px-1.5 text-right">PnL</th>
+                            <th className="py-1 px-1.5 text-right">MkCLV</th>
+                            <th className="py-1 px-1.5 text-right">Mod°</th>
+                            <th className="py-1 px-1.5 text-right">Mkt°</th>
+                            <th className="py-1 pl-1.5 text-right">ΔLL</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {liveBuyNoAudit.stations.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="py-3 text-center text-slate-500">
+                                No closed live trades or benchmark rows yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            liveBuyNoAudit.stations.map((st) => {
+                              const tierClassMap: Record<AlphaTier, string> = {
+                                ALPHA:
+                                  "bg-emerald-950/80 text-emerald-300 border-emerald-700/80",
+                                WATCH: "bg-amber-950/80 text-amber-300 border-amber-700/80",
+                                DRAG: "bg-rose-950/80 text-rose-300 border-rose-700/80",
+                              };
+                              return (
+                                <tr key={st.station_icao} className="border-b border-[#182132]">
+                                  <td className="py-1 pr-2">
+                                    <span
+                                      className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-semibold ${tierClassMap[st.alpha_tier]}`}
+                                    >
+                                      {st.alpha_tier}
+                                    </span>
+                                  </td>
+                                  <td className="py-1 px-1.5 text-slate-200 whitespace-nowrap">
+                                    <span className="text-sky-300 font-semibold">
+                                      {st.station_icao}
+                                    </span>{" "}
+                                    <span className="text-slate-400 text-[10px]">{st.city}</span>
+                                  </td>
+                                  <td className="py-1 px-1.5 text-right text-slate-300">
+                                    {st.trades > 0 ? `${st.wins}/${st.losses}` : "—"}
+                                  </td>
+                                  <td
+                                    className={`py-1 px-1.5 text-right font-semibold ${
+                                      st.trades === 0
+                                        ? "text-slate-500"
+                                        : st.realized_pnl_usd >= 0
+                                          ? "text-emerald-400"
+                                          : "text-rose-400"
+                                    }`}
+                                  >
+                                    {st.trades === 0
+                                      ? "—"
+                                      : `${st.realized_pnl_usd >= 0 ? "+" : "-"}$${Math.abs(
+                                          st.realized_pnl_usd,
+                                        ).toFixed(2)}`}
+                                  </td>
+                                  <td
+                                    className={`py-1 px-1.5 text-right ${
+                                      st.avg_mk_clv_30m === null
+                                        ? "text-slate-500"
+                                        : st.avg_mk_clv_30m >= 0
+                                          ? "text-emerald-300"
+                                          : "text-rose-300"
+                                    }`}
+                                  >
+                                    {st.avg_mk_clv_30m === null
+                                      ? "—"
+                                      : `${st.avg_mk_clv_30m >= 0 ? "+" : ""}${(
+                                          st.avg_mk_clv_30m * 100
+                                        ).toFixed(1)}¢`}
+                                  </td>
+                                  <td className="py-1 px-1.5 text-right text-slate-200">
+                                    {st.model_mae_c !== null
+                                      ? `${st.model_mae_c.toFixed(2)}°`
+                                      : "—"}
+                                  </td>
+                                  <td className="py-1 px-1.5 text-right text-slate-400">
+                                    {st.market_mae_c !== null
+                                      ? `${st.market_mae_c.toFixed(2)}°`
+                                      : "—"}
+                                  </td>
+                                  <td
+                                    className={`py-1 pl-1.5 text-right font-semibold ${
+                                      st.dll_vs_market === null
+                                        ? "text-slate-500"
+                                        : st.dll_vs_market > 0
+                                          ? "text-emerald-400"
+                                          : "text-rose-400"
+                                    }`}
+                                  >
+                                    {st.dll_vs_market === null
+                                      ? "—"
+                                      : `${st.dll_vs_market >= 0 ? "+" : ""}${st.dll_vs_market.toFixed(
+                                          3,
+                                        )}`}
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <p className="text-[11px] text-slate-500">
-                Click Compare Exit Modes to benchmark Hold-to-Expiry vs Post-Only Sell-to-Crowd on
-                the selected Replay Window.
+                Click Refresh for instant SQLite live trade breakdown (Price Bands, Exits, Segments)
+                or vs Polymarket to benchmark Model MAE &amp; ΔLL against Polymarket premarket odds.
               </p>
             )}
           </div>

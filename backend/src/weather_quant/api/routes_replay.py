@@ -58,6 +58,10 @@ from weather_quant.probability.engine import (
     save_event_probability_snapshot,
     to_event_unit,
 )
+from weather_quant.replay.live_audit import (
+    LiveBuyNoAuditReport,
+    build_live_buy_no_audit,
+)
 from weather_quant.replay.runner import (
     ExitModeComparisonResult,
     ReplayEquityPoint,
@@ -1670,6 +1674,34 @@ async def trigger_compare_exit_modes(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return CompareExitModesResponse(comparison=comparison)
+
+
+class LiveBuyNoAuditResponse(BaseModel):
+    """Response payload for fast read-only Live BUY NO Edge & Exit Audit."""
+
+    report: LiveBuyNoAuditReport
+
+
+@router.get("/replay/live-buy-no-audit", response_model=LiveBuyNoAuditResponse)
+async def get_live_buy_no_audit(
+    request: Request,
+    strategy_version: str | None = Query(default=None),
+    model_version: str | None = Query(default=None),
+    include_market_benchmark: bool = Query(default=False),
+    lookback_days: int = Query(default=21, ge=1, le=90),
+) -> LiveBuyNoAuditResponse:
+    """Return fast read-only Live BUY NO price-band, exit, segment, and station-vs-market audit."""
+    db: Database = request.app.state.db
+    archive_store = get_archive_store(request) if include_market_benchmark else None
+    report = await build_live_buy_no_audit(
+        db,
+        archive_store,
+        strategy_version=strategy_version,
+        model_version=model_version,
+        include_market_benchmark=include_market_benchmark,
+        lookback_days=lookback_days,
+    )
+    return LiveBuyNoAuditResponse(report=report)
 
 
 @router.post("/replay/calibration-audit", response_model=CalibrationAuditResponse)

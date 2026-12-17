@@ -7,8 +7,8 @@ import { ExperimentLabPanel } from "./ExperimentLabPanel";
 import { TopPortfolioBar, type TerminalTab, type WsStatus } from "./TopPortfolioBar";
 import type {
   CalibrationEvaluationReport,
-  ExitModeComparisonResult,
   ExperimentRunSummary,
+  LiveBuyNoAuditReport,
   ReplayMode,
   ReplayProgressStatus,
   TerminalSnapshotResponse,
@@ -28,8 +28,8 @@ interface WeatherQuantTerminalProps {
   isActivatingPair?: boolean;
   promotingRunId?: string | null;
   replayWindowHours?: number | null;
-  exitComparison?: ExitModeComparisonResult | null;
-  isComparingExits?: boolean;
+  liveBuyNoAudit?: LiveBuyNoAuditReport | null;
+  isLoadingLiveBuyNoAudit?: boolean;
   calibrationReport?: CalibrationEvaluationReport | null;
   isRunningCalibration?: boolean;
   errorBanner?: string | null;
@@ -46,10 +46,10 @@ interface WeatherQuantTerminalProps {
     strategyVersion: string,
     mode?: ReplayMode,
   ) => Promise<void>;
-  onCompareExitModes?: (
+  onFetchLiveBuyNoAudit?: (
     modelVersion: string,
     strategyVersion: string,
-    enableBuyNo: boolean,
+    includeMarketBenchmark: boolean,
   ) => Promise<void>;
   onRunCalibrationAudit?: () => Promise<void>;
   onActivatePair?: (modelVersion: string, strategyVersion: string) => Promise<void>;
@@ -70,8 +70,8 @@ export function WeatherQuantTerminal({
   isActivatingPair = false,
   promotingRunId = null,
   replayWindowHours = 24,
-  exitComparison = null,
-  isComparingExits = false,
+  liveBuyNoAudit = null,
+  isLoadingLiveBuyNoAudit = false,
   calibrationReport = null,
   isRunningCalibration = false,
   errorBanner = null,
@@ -84,7 +84,7 @@ export function WeatherQuantTerminal({
   onSync,
   onSeedDemo,
   onRunReplay,
-  onCompareExitModes,
+  onFetchLiveBuyNoAudit,
   onRunCalibrationAudit,
   onActivatePair,
   onPromoteRun,
@@ -206,15 +206,15 @@ export function WeatherQuantTerminal({
             isActivatingPair={isActivatingPair}
             promotingRunId={promotingRunId}
             replayWindowHours={replayWindowHours}
-            exitComparison={exitComparison}
-            isComparingExits={isComparingExits}
+            liveBuyNoAudit={liveBuyNoAudit}
+            isLoadingLiveBuyNoAudit={isLoadingLiveBuyNoAudit}
             calibrationReport={calibrationReport}
             isRunningCalibration={isRunningCalibration}
             onSelectModelVersion={onFilterModelVersion}
             onSelectStrategyVersion={onFilterStrategyVersion}
             onSelectReplayWindow={onSelectReplayWindow}
             onRunReplay={onRunReplay}
-            onCompareExitModes={onCompareExitModes}
+            onFetchLiveBuyNoAudit={onFetchLiveBuyNoAudit}
             onRunCalibrationAudit={onRunCalibrationAudit}
             onActivatePair={onActivatePair}
             onPromoteRun={onPromoteRun}

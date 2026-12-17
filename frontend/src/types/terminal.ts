@@ -386,6 +386,75 @@ export interface CalibrationEvaluationReport {
   stations: StationCalibrationReport[];
 }
 
+export type AlphaTier = "ALPHA" | "WATCH" | "DRAG";
+
+export interface LiveBandAuditRow {
+  band: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  realized_wr: number;
+  avg_fair_no: number | null;
+  overconfidence: number | null;
+  cost_usd: number;
+  realized_pnl_usd: number;
+  roi_pct: number;
+}
+
+export interface LiveSegmentAuditRow {
+  segment: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  realized_wr: number;
+  realized_pnl_usd: number;
+  pnl_per_trade_usd: number;
+}
+
+export interface LiveExitAuditRow {
+  exit_kind: string;
+  trades: number;
+  realized_pnl_usd: number;
+  avg_pnl_usd: number;
+}
+
+export interface LiveStationAlphaRow {
+  station_icao: string;
+  city: string;
+  segment: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  realized_wr: number;
+  realized_pnl_usd: number;
+  pnl_per_trade_usd: number;
+  avg_mk_clv_30m: number | null;
+  eval_days: number;
+  model_mae_c: number | null;
+  market_mae_c: number | null;
+  dll_vs_market: number | null;
+  alpha_tier: AlphaTier;
+}
+
+export interface LiveBuyNoAuditReport {
+  generated_at_utc: string;
+  model_version: string;
+  strategy_version: string;
+  include_market_benchmark: boolean;
+  total_closed_trades: number;
+  open_positions_count: number;
+  wins: number;
+  losses: number;
+  realized_wr: number;
+  total_realized_pnl_usd: number;
+  total_unrealized_pnl_usd: number;
+  avg_mk_clv_30m: number | null;
+  bands: LiveBandAuditRow[];
+  segments: LiveSegmentAuditRow[];
+  exits: LiveExitAuditRow[];
+  stations: LiveStationAlphaRow[];
+}
+
 export interface ReplayProgressStatus {
   is_running: boolean;
   stage: string;

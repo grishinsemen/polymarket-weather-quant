@@ -5,8 +5,8 @@ import type { TerminalTab, WsStatus } from "@/components/TopPortfolioBar";
 import { WeatherQuantTerminal } from "@/components/WeatherQuantTerminal";
 import type {
   CalibrationEvaluationReport,
-  ExitModeComparisonResult,
   ExperimentRunSummary,
+  LiveBuyNoAuditReport,
   ReplayMode,
   ReplayProgressStatus,
   TerminalSnapshotResponse,
@@ -60,8 +60,8 @@ export function LiveRadarShell() {
   const [isActivatingPair, setIsActivatingPair] = useState(false);
   const [promotingRunId, setPromotingRunId] = useState<string | null>(null);
   const [replayWindowHours, setReplayWindowHours] = useState<number | null>(24);
-  const [exitComparison, setExitComparison] = useState<ExitModeComparisonResult | null>(null);
-  const [isComparingExits, setIsComparingExits] = useState(false);
+  const [liveBuyNoAudit, setLiveBuyNoAudit] = useState<LiveBuyNoAuditReport | null>(null);
+  const [isLoadingLiveBuyNoAudit, setIsLoadingLiveBuyNoAudit] = useState(false);
   const [calibrationReport, setCalibrationReport] = useState<CalibrationEvaluationReport | null>(
     null,
   );
@@ -290,34 +290,43 @@ export function LiveRadarShell() {
     [fetchSnapshot, replayWindowHours],
   );
 
-  const handleCompareExitModes = useCallback(
-    async (mv: string, sv: string, enableBuyNo: boolean) => {
-      setIsComparingExits(true);
+  const handleFetchLiveBuyNoAudit = useCallback(
+    async (mv: string, sv: string, includeMarketBenchmark = false) => {
+      setIsLoadingLiveBuyNoAudit(true);
       try {
-        const resp = await fetch(`${API_BASE}/api/replay/compare-exit-modes`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            model_version: mv,
-            strategy_version: sv,
-            enable_buy_no: enableBuyNo,
-            ...(replayWindowHours !== null ? { lookback_hours: replayWindowHours } : {}),
-          }),
+        const params = new URLSearchParams({
+          model_version: mv,
+          strategy_version: sv,
+          include_market_benchmark: includeMarketBenchmark ? "true" : "false",
+          lookback_days: "21",
         });
+        const resp = await fetch(
+          `${API_BASE}/api/replay/live-buy-no-audit?${params.toString()}`,
+          { cache: "no-store" },
+        );
         if (!resp.ok) {
           const detail = await resp.text();
-          setErrorBanner(`Exit mode comparison failed: ${detail}`);
+          setErrorBanner(`Live BUY NO audit failed: ${detail}`);
         } else {
-          const data = (await resp.json()) as { comparison: ExitModeComparisonResult };
-          setExitComparison(data.comparison);
+          const data = (await resp.json()) as { report: LiveBuyNoAuditReport };
+          setLiveBuyNoAudit(data.report);
           setErrorBanner(null);
         }
+      } catch {
+        // Ignore transient network errors while backend is restarting
       } finally {
-        setIsComparingExits(false);
+        setIsLoadingLiveBuyNoAudit(false);
       }
     },
-    [replayWindowHours],
+    [],
   );
+
+  useEffect(() => {
+    if (activeTab !== "experiments") {
+      return;
+    }
+    void handleFetchLiveBuyNoAudit(selectedModelVersion, selectedStrategyVersion, false);
+  }, [activeTab, selectedModelVersion, selectedStrategyVersion, handleFetchLiveBuyNoAudit]);
 
   const handleRunCalibrationAudit = useCallback(async () => {
     setIsRunningCalibration(true);
@@ -405,8 +414,8 @@ export function LiveRadarShell() {
       isActivatingPair={isActivatingPair}
       promotingRunId={promotingRunId}
       replayWindowHours={replayWindowHours}
-      exitComparison={exitComparison}
-      isComparingExits={isComparingExits}
+      liveBuyNoAudit={liveBuyNoAudit}
+      isLoadingLiveBuyNoAudit={isLoadingLiveBuyNoAudit}
       calibrationReport={calibrationReport}
       isRunningCalibration={isRunningCalibration}
       errorBanner={errorBanner}
@@ -419,7 +428,7 @@ export function LiveRadarShell() {
       onSync={handleSync}
       onSeedDemo={handleSeedDemo}
       onRunReplay={handleRunReplay}
-      onCompareExitModes={handleCompareExitModes}
+      onFetchLiveBuyNoAudit={handleFetchLiveBuyNoAudit}
       onRunCalibrationAudit={handleRunCalibrationAudit}
       onActivatePair={handleActivatePair}
       onPromoteRun={handlePromoteRun}
