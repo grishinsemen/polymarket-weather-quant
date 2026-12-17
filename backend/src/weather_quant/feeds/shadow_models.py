@@ -31,6 +31,12 @@ OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 
 AI_ENSEMBLE_MODELS: tuple[str, ...] = ("ecmwf_aifs025", "ncep_aigefs025")
 AI_SINGLE_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
+ASIA_NEW3_MODELS: tuple[str, ...] = (
+    "dwd_aicon_global_native",
+    "icon_global",
+    "ecmwf_ifs",
+)
+_JMA_MSM_EXTRA_ICAOS: frozenset[str] = frozenset({"ZSPD", "ZSQD", "RCSS"})
 _CENTRAL_EU_ICAOS: frozenset[str] = frozenset(
     {"EDDM", "EHAM", "LFPB", "LFPG", "EPWA", "LIMC", "LOWW", "LSZH"}
 )
@@ -86,13 +92,16 @@ def select_shadow_models_for_station(
         return AI_ENSEMBLE_MODELS, hr_models, False
 
     if country == "JP" or icao.startswith("RJ"):
-        hr_models = ("jma_msm", "jma_gsm", "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "KR" or icao.startswith("RK"):
-        hr_models = ("kma_gdps", "jma_gsm", "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "CA" or icao.startswith("CY"):
-        hr_models = ("gem_hrdps_continental", "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        hr_models = ("gem_hrdps_continental", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+    elif icao in _JMA_MSM_EXTRA_ICAOS:
+        hr_models = ("jma_msm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     else:
         hr_models = (
+            *ASIA_NEW3_MODELS,
             "ukmo_global_deterministic_10km",
             "meteofrance_arpege_world",
             "gem_global",

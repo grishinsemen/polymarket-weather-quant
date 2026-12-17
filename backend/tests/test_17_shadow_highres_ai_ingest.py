@@ -50,7 +50,7 @@ def test_select_shadow_models_covers_all_stations() -> None:
     assert "jma_msm" in jp_hr and "ecmwf_aifs025_single" in jp_hr
 
     kr_ens, kr_hr, _ = select_shadow_models_for_station(get_station("RKSI"))
-    assert "kma_gdps" in kr_hr and kr_ens == ("ecmwf_aifs025", "ncep_aigefs025")
+    assert "jma_msm" in kr_hr and "kma_gdps" not in kr_hr and kr_ens == ("ecmwf_aifs025", "ncep_aigefs025")
 
     ca_ens, ca_hr, _ = select_shadow_models_for_station(get_station("CYYZ"))
     assert "gem_hrdps_continental" in ca_hr

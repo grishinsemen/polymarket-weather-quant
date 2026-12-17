@@ -56,9 +56,16 @@ DEFAULT_REGIONAL_FAMILY_HET_VAR: dict[str, tuple[float, float, float]] = {
     "ASIA_OTHER_LOWEST": (0.970, 0.071, 1.180),
 }
 
-AI_SHADOW_MODELS: tuple[str, ...] = ("ecmwf_aifs025_single", "ncep_aigfs025")
+AI_SHADOW_MODELS: tuple[str, ...] = (
+    "ecmwf_aifs025_single",
+    "ncep_aigfs025",
+    "dwd_aicon_global_native",
+)
+ASIA_ONLY_NEW3_MODELS: frozenset[str] = frozenset(
+    {"dwd_aicon_global_native", "icon_global", "ecmwf_ifs"}
+)
 CLEAN_DNWP_AI_MODELS: tuple[str, ...] = ("dnwp_ecmwf_aifs",)
-# Pure 1.3-3km convection-allowing physical NWP models (never mixed with statistical MOS or 10-55km globals)
+# Pure 1.3-13km high-resolution physical NWP models (never mixed with statistical MOS or coarse 25-55km globals)
 CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
     "gfs_hrrr",
     "gem_hrdps_continental",
@@ -67,6 +74,8 @@ CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
     "meteofrance_arome_france",
     "knmi_harmonie_arome_europe",
     "jma_msm",
+    "icon_global",
+    "ecmwf_ifs",
 )
 CLEAN_DNWP_HIGHRES_MODELS: tuple[str, ...] = ("dnwp_national_local", "dnwp_hrrr")
 # Statistical MOS models present in shadow_models (handled separately via MOS pool to avoid double counting)
@@ -122,6 +131,9 @@ DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
     "gem_hrdps_continental": 0.3796,
     "ecmwf_aifs025_single": 0.3539,
     "jma_msm": 0.3365,
+    "icon_global": 0.7000,
+    "ecmwf_ifs": 0.5500,
+    "dwd_aicon_global_native": 0.7500,
     "gem_global": 0.3093,
     "ncep_aigfs025": 0.2983,
     "gfs_hrrr": 0.2718,
@@ -435,6 +447,7 @@ def extract_shadow_model_extremes_c(
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
     use_clean_direct_nwp_slots: bool = False,
+    exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> dict[str, float]:
     """Extract per-model local-date extremes from ``ensemble.metadata['shadow_models']``."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
@@ -496,6 +509,9 @@ def extract_shadow_model_extremes_c(
         )
         for k, v in clean_slots.items():
             out[k] = v
+    if exclude_models:
+        for k in tuple(exclude_models):
+            out.pop(k, None)
     return out
 
 
@@ -529,6 +545,7 @@ def extract_phys_ai_family_means(
     extra_highres_models: Sequence[str] = (),
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
+    exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> tuple[float, float | None, float | None, float, float]:
     """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
@@ -545,6 +562,7 @@ def extract_phys_ai_family_means(
         polarity=polarity,
         use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
         use_direct_nwp_override=use_direct_nwp_override,
+        exclude_models=exclude_models,
     )
     if not shadow_extremes:
         return mu_old3, None, None, im_var, raw_mean
@@ -570,6 +588,7 @@ def compute_phys_ai_mean_and_var(
     extra_highres_models: Sequence[str] = (),
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
+    exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> tuple[float, float, float, bool]:
     """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
     mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
@@ -584,6 +603,7 @@ def compute_phys_ai_mean_and_var(
         extra_highres_models=extra_highres_models,
         use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
         use_direct_nwp_override=use_direct_nwp_override,
+        exclude_models=exclude_models,
     )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
@@ -1740,6 +1760,7 @@ def compute_external_mos_posterior(
     hours_to_close: float | None = None,
     region: str | None = None,
     use_v4_6_aligned_calibration: bool = False,
+    enable_asia_mosmix_anchor: bool = False,
     dedupe_nbm_anchor: bool = False,
     use_direct_nwp_anchor: bool = False,
     station_timezone: str | None = None,
@@ -1784,7 +1805,8 @@ def compute_external_mos_posterior(
             prefix_list_v46.append(("mosmix",))
             prefix_list_v46.append(("taf",))
         else:
-            # Skip European DWD MOSMIX in ASIA_OTHER (1.42C MAE) and keep only gentle TAF
+            if enable_asia_mosmix_anchor:
+                prefix_list_v46.append(("mosmix",))
             prefix_list_v46.append(("taf",))
         prefix_groups: tuple[tuple[str, ...], ...] = tuple(prefix_list_v46)
         default_unc_by_pref: dict[str, float] = {
