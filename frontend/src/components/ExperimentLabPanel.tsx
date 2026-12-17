@@ -1388,7 +1388,7 @@ export function ExperimentLabPanel({
                     auditFilterByModel,
                   );
                 }}
-                className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[190px]"
+                className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px]"
               >
                 {modelVersions
                   .filter(
@@ -1423,7 +1423,7 @@ export function ExperimentLabPanel({
                     auditFilterByModel,
                   );
                 }}
-                className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[200px]"
+                className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px]"
               >
                 {strategyVersions
                   .filter(
