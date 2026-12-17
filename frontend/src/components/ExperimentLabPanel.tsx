@@ -1374,41 +1374,6 @@ export function ExperimentLabPanel({
 
             <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-tabular">
               <select
-                aria-label="Live Audit Strategy Version"
-                data-testid="live-audit-strategy-select"
-                value={auditStrategyVersion}
-                onChange={(e) => {
-                  const nextSv = e.target.value;
-                  auditUserTouchedRef.current = true;
-                  setAuditStrategyVersion(nextSv);
-                  void onFetchLiveBuyNoAudit?.(
-                    auditModelVersion,
-                    nextSv,
-                    false,
-                    auditFilterByModel,
-                  );
-                }}
-                className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[200px]"
-              >
-                {strategyVersions
-                  .filter(
-                    (s) =>
-                      !Boolean(s.config_json?.ui_hidden) ||
-                      s.is_active ||
-                      s.strategy_version === auditStrategyVersion,
-                  )
-                  .map((s) => (
-                    <option key={s.strategy_version} value={s.strategy_version}>
-                      {s.strategy_version}
-                      {s.is_active ? " ● LIVE" : ""}
-                    </option>
-                  ))}
-                {!strategyVersions.some((s) => s.strategy_version === auditStrategyVersion) && (
-                  <option value={auditStrategyVersion}>{auditStrategyVersion}</option>
-                )}
-              </select>
-
-              <select
                 aria-label="Live Audit Model Version"
                 data-testid="live-audit-model-select"
                 value={auditModelVersion}
@@ -1440,6 +1405,41 @@ export function ExperimentLabPanel({
                   ))}
                 {!modelVersions.some((m) => m.model_version === auditModelVersion) && (
                   <option value={auditModelVersion}>{auditModelVersion}</option>
+                )}
+              </select>
+
+              <select
+                aria-label="Live Audit Strategy Version"
+                data-testid="live-audit-strategy-select"
+                value={auditStrategyVersion}
+                onChange={(e) => {
+                  const nextSv = e.target.value;
+                  auditUserTouchedRef.current = true;
+                  setAuditStrategyVersion(nextSv);
+                  void onFetchLiveBuyNoAudit?.(
+                    auditModelVersion,
+                    nextSv,
+                    false,
+                    auditFilterByModel,
+                  );
+                }}
+                className="bg-[#0d1422] text-amber-300 border border-[#25324a] rounded px-2 py-1 text-[10px] max-w-[200px]"
+              >
+                {strategyVersions
+                  .filter(
+                    (s) =>
+                      !Boolean(s.config_json?.ui_hidden) ||
+                      s.is_active ||
+                      s.strategy_version === auditStrategyVersion,
+                  )
+                  .map((s) => (
+                    <option key={s.strategy_version} value={s.strategy_version}>
+                      {s.strategy_version}
+                      {s.is_active ? " ● LIVE" : ""}
+                    </option>
+                  ))}
+                {!strategyVersions.some((s) => s.strategy_version === auditStrategyVersion) && (
+                  <option value={auditStrategyVersion}>{auditStrategyVersion}</option>
                 )}
               </select>
 
