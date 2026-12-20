@@ -34,6 +34,7 @@ from weather_quant.strategy.engine import (
     v6_3_4b_multi_kelly_strict_manifest,
     v6_3_5_multi_kelly_strict_manifest,
     v6_5_0_multi_kelly_strict_manifest,
+    v6_5_1_multi_kelly_strict_manifest,
 )
 from weather_quant.strategy.paper_executor import PaperExecutor
 
@@ -685,3 +686,27 @@ async def test_disable_early_exit_highest_blocks_only_highest(
             assert not any(R_EARLY_EXIT in s.reason_codes for s in res_1.signals)
     finally:
         await db.close()
+
+
+def test_v6_5_1_manifest_invariants_and_v6_5_0_unchanged() -> None:
+    now = datetime(2026, 12, 20, 17, 0, tzinfo=timezone.utc)
+    m650 = v6_5_0_multi_kelly_strict_manifest(now)
+    m651 = v6_5_1_multi_kelly_strict_manifest(now)
+    p650 = StrategyParams.from_manifest(m650)
+    p651 = StrategyParams.from_manifest(m651)
+
+    assert m651.strategy_version == "kelly-multi-strict-v6.5.1"
+    assert m651.is_active is False
+    assert m651.stale_feed_seconds == 30
+    assert p651.disable_profit_take is True
+    assert p651.disable_early_exit is False
+    assert p651.disable_early_exit_highest is True
+    assert p651.min_buy_no_price == pytest.approx(0.70)
+    assert p651.max_buy_no_price == pytest.approx(0.84)
+    assert p651.premarket_flb_max_buy_no_price == pytest.approx(0.84)
+    assert p651.min_buy_no_dist_from_market_mode_by_segment == p650.min_buy_no_dist_from_market_mode_by_segment
+
+    # v6.5.0 manifest remains untouched.
+    assert m650.strategy_version == "kelly-multi-strict-v6.5.0"
+    assert p650.disable_early_exit_highest is False
+    assert "disable_early_exit_highest" not in (m650.config_json or {})

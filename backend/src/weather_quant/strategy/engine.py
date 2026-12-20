@@ -1336,6 +1336,26 @@ def v6_5_0_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
     )
 
 
+def v6_5_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.1 ``kelly-multi-strict-v6.5.1``: V6.5.0 + disable_early_exit_highest=True."""
+    base = v6_5_0_multi_kelly_strict_manifest(created_at_utc)
+    return base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.1",
+            "description": (
+                "V6.5.1 No-TP + SymF4 + 70-84c + No-EE-HIGHEST Maker: V6.5.0 (40% reserve, LIVE 30s stale limit, "
+                "disable_profit_take=True, [0.70, 0.84], symF4) + disable_early_exit_highest=True "
+                "(keeps EARLY_EXIT on LOWEST only)"
+            ),
+            "config_json": {
+                **dict(base.config_json),
+                "disable_early_exit_highest": True,
+            },
+            "is_active": False,
+        }
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------
