@@ -2505,6 +2505,7 @@ class StrategyEngine:
         event_id: str | None = None,
         bucket_id: str | None = None,
         detail: dict[str, Any] | None = None,
+        strategy_version: str | None = None,
     ) -> None:
         mv = model_version or (await self.db.get_active_model_version()).model_version
         await self.store.ensure_model_version(mv, self.clock.now())
@@ -2512,7 +2513,7 @@ class StrategyEngine:
             decision=decision,
             reason_codes=reasons,
             model_version=mv,
-            strategy_version=self.manifest.strategy_version,
+            strategy_version=strategy_version or self.manifest.strategy_version,
             now=self.clock.now(),
             event_id=event_id,
             bucket_id=bucket_id,
@@ -3276,6 +3277,7 @@ class StrategyEngine:
                         order.model_version,
                         event_id=event.event_id,
                         bucket_id=order.bucket_id,
+                        strategy_version=order.strategy_version,
                         detail={
                             "order_id": order.order_id,
                             "outcome_side": order.outcome_side,
@@ -4341,6 +4343,7 @@ class StrategyEngine:
                 placed.model_version,
                 event_id=event.event_id,
                 bucket_id=placed.bucket_id,
+                strategy_version=placed.strategy_version,
                 detail={
                     "order_id": placed.order_id,
                     "outcome_side": placed.outcome_side,
@@ -4365,6 +4368,7 @@ class StrategyEngine:
             placed.model_version,
             event_id=event.event_id,
             bucket_id=placed.bucket_id,
+            strategy_version=placed.strategy_version,
             detail={
                 "order_id": placed.order_id,
                 "signal_id": signal.signal_id,
@@ -4514,6 +4518,7 @@ class StrategyEngine:
                 reasons = [R_PROFIT_TAKE]
                 exit_limit = passive_sell
 
+        exit_sv = pos.strategy_version or self.manifest.strategy_version
         if self.params.cancel_stale_exit_orders and is_zeroed and pos.outcome_side == "NO":
             existing_no_sells = [
                 o
@@ -4531,6 +4536,7 @@ class StrategyEngine:
                     (prob.model_version if prob is not None else None) or default_mv,
                     event_id=event.event_id,
                     bucket_id=pos.bucket_id,
+                    strategy_version=exit_sv,
                     detail={
                         "order_id": o.order_id,
                         "outcome_side": pos.outcome_side,
@@ -4558,6 +4564,7 @@ class StrategyEngine:
                         prob.model_version or default_mv,
                         event_id=event.event_id,
                         bucket_id=pos.bucket_id,
+                        strategy_version=exit_sv,
                         detail={
                             "order_id": o.order_id,
                             "outcome_side": pos.outcome_side,
@@ -4610,7 +4617,7 @@ class StrategyEngine:
                     shares=pos.shares,
                     book=book,
                     model_version=prob.model_version or default_mv,
-                    strategy_version=self.manifest.strategy_version,
+                    strategy_version=exit_sv,
                     limit_price=tick,
                     phase=PHASE_INTRADAY,
                     outcome_side=pos.outcome_side,
@@ -4622,6 +4629,7 @@ class StrategyEngine:
                     prob.model_version or default_mv,
                     event_id=event.event_id,
                     bucket_id=pos.bucket_id,
+                    strategy_version=exit_sv,
                     detail={
                         "outcome_side": pos.outcome_side,
                         "shares": pos.shares,
@@ -4673,7 +4681,7 @@ class StrategyEngine:
             suggested_size_usd=round(pos.shares * exit_limit, 6),
             reason_codes=reasons,
             model_version=prob.model_version or default_mv,
-            strategy_version=self.manifest.strategy_version,
+            strategy_version=exit_sv,
             created_at_utc=now,
         )
         await self.store.insert_signal(signal)
@@ -4698,7 +4706,7 @@ class StrategyEngine:
             status="OPEN",
             expected_edge=pos.expected_edge,
             model_version=signal.model_version,
-            strategy_version=self.manifest.strategy_version,
+            strategy_version=exit_sv,
             created_at_utc=now,
             updated_at_utc=now,
         )

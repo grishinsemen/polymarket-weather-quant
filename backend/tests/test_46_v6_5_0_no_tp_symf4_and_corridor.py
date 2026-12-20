@@ -503,3 +503,107 @@ async def test_v6_5_0_disables_profit_take_but_preserves_early_exit(tmp_path: Pa
 
     res_no_ee = await _run_exit_scenario("no_ee_650.db", m650_no_ee, yes_mid=0.22, fair_yes=0.35, metar=fresh_metar)
     assert not any(o.side == "SELL" for o in res_no_ee.placed)
+
+
+@pytest.mark.asyncio
+async def test_cross_strategy_exit_attributes_to_position_and_never_orphans(tmp_path: Path) -> None:
+    """Active v6.5.0 exiting a legacy v6.3.4b position tags SELL/signal/audit with v6.3.4b, reprices & cancels cleanly."""
+    entry_time = datetime(2026, 12, 13, 19, 30, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 14, 11, 20, tzinfo=timezone.utc)
+    ev = _make_five_bucket_event(icao="EDDM", polarity=Polarity.HIGHEST)
+
+    clock = VirtualClock(entry_time)
+    db = Database(str(tmp_path / "cross_strat_exit.db"))
+    await db.initialize()
+    try:
+        await db.upsert_weather_event(ev)
+        executor = PaperExecutor(db=db, clock=clock)
+        m634b = v6_3_4b_multi_kelly_strict_manifest(entry_time)
+        m650 = v6_5_0_multi_kelly_strict_manifest(entry_time)
+
+        # Register both strategy versions (mimics live DB after switching v6.3.4b -> v6.5.0).
+        eng_old = StrategyEngine(db=db, executor=executor, clock=clock, manifest=m634b)
+        await eng_old.initialize()
+        await eng_old.store.ensure_model_version("emos-phys-ai-v4.6.2b", entry_time)
+
+        # Seed open NO position opened under kelly-multi-strict-v6.3.4b at 0.81 (6 shares).
+        seed_order = MakerOrder(
+            order_id="ord-legacy-buy",
+            event_id=ev.event_id,
+            station_icao=ev.station.icao,
+            bucket_id="b3",
+            token_id="tn3",
+            side="BUY",
+            outcome_side="NO",
+            limit_price=0.81,
+            size_shares=6.0,
+            size_usd=4.86,
+            post_only=True,
+            phase=PHASE_PREMARKET,
+            status="OPEN",
+            expected_edge=0.10,
+            model_version="emos-phys-ai-v4.6.2b",
+            strategy_version="kelly-multi-strict-v6.3.4b",
+            created_at_utc=entry_time,
+            updated_at_utc=entry_time,
+        )
+        await executor.place_order(seed_order)
+        clock.advance(timedelta(minutes=5))
+        fills = await executor.on_book(_make_book(ev.event_id, "b3", "tn3", clock.now(), bid=0.79, ask=0.81))
+        assert len(fills) == 1
+
+        # Switch active engine to kelly-multi-strict-v6.5.0.
+        clock.set(t1)
+        eng_new = StrategyEngine(db=db, executor=executor, clock=clock, manifest=m650)
+        await eng_new.initialize()
+
+        metar = MetarObservation(
+            station_icao="EDDM",
+            observed_at_utc=t1 - timedelta(minutes=15),
+            ingested_at_utc=t1 - timedelta(minutes=14),
+            raw_report="METAR EDDM 141105Z 00000KT 9999 SKC 13/02 Q1015",
+            temp_c=13.0,
+            whole_temp_c=13.0,
+            is_routine=True,
+            is_speci=False,
+        )
+
+        # 1) Tick 1: EARLY_EXIT triggers under active v6.5.0 -> SELL order & signal must carry v6.3.4b (NOT v6.5.0).
+        books_1 = _make_books_from_mids(ev, [0.35, 0.25, 0.15, 0.22, 0.03], t1, half_spread=0.01)
+        snap_1 = _make_probs(ev, [0.35, 0.25, 0.15, 0.35, 0.05], t1)
+        res_1 = await eng_new.tick_event(ev, snap_1, books_1, latest_metar=metar)
+        sell_1 = [o for o in res_1.placed if o.side == "SELL" and o.bucket_id == "b3"]
+        assert len(sell_1) == 1
+        assert sell_1[0].strategy_version == "kelly-multi-strict-v6.3.4b"
+        assert all(s.strategy_version == "kelly-multi-strict-v6.3.4b" for s in res_1.signals if s.side == "SELL")
+        # Zero SELL orders or signals leaked to v6.5.0.
+        all_orders = await eng_new.store.list_orders(limit=50)
+        assert not any(o.strategy_version == "kelly-multi-strict-v6.5.0" for o in all_orders)
+
+        # 2) Tick 2: Market moves lower by 6c (> 3-tick hysteresis) -> active v6.5.0 picks up legacy SELL,
+        #    cancels sell_1 and replaces it with repriced SELL (also v6.3.4b), leaving exactly 1 resting SELL (no orphan).
+        t2 = t1 + timedelta(minutes=5)
+        clock.set(t2)
+        books_2 = _make_books_from_mids(ev, [0.30, 0.25, 0.15, 0.28, 0.02], t2, half_spread=0.01)
+        snap_2 = _make_probs(ev, [0.30, 0.25, 0.15, 0.42, 0.03], t2)
+        res_2 = await eng_new.tick_event(ev, snap_2, books_2, latest_metar=metar)
+        assert sell_1[0].order_id in res_2.cancelled
+        sell_2 = [o for o in res_2.placed if o.side == "SELL" and o.bucket_id == "b3"]
+        assert len(sell_2) == 1
+        assert sell_2[0].strategy_version == "kelly-multi-strict-v6.3.4b"
+        assert sell_2[0].limit_price < sell_1[0].limit_price
+        resting_after_reprice = await eng_new.store.list_resting_orders(ev.event_id)
+        assert len(resting_after_reprice) == 1
+        assert resting_after_reprice[0].order_id == sell_2[0].order_id
+
+        # 3) Tick 3: Fair NO recovers strongly above market bid (no longer EARLY_EXIT) -> active v6.5.0 cancels sell_2,
+        #    leaving 0 resting orders (never orphaned).
+        t3 = t2 + timedelta(minutes=5)
+        clock.set(t3)
+        books_3 = _make_books_from_mids(ev, [0.40, 0.30, 0.15, 0.12, 0.03], t3, half_spread=0.01)
+        snap_3 = _make_probs(ev, [0.45, 0.35, 0.14, 0.04, 0.02], t3)
+        res_3 = await eng_new.tick_event(ev, snap_3, books_3, latest_metar=metar)
+        assert sell_2[0].order_id in res_3.cancelled
+        assert await eng_new.store.list_resting_orders(ev.event_id) == []
+    finally:
+        await db.close()
