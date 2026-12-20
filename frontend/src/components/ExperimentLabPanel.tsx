@@ -20,10 +20,13 @@ type StationSortKey =
   | "brier_score"
   | "log_loss"
   | "coverage_p10_p90"
+  | "mean_bias_c"
   | "learned_bias_c"
   | "mae_c";
 
-type PredictabilityTier = "S" | "A" | "B" | "C" | "D";
+type PredictabilityTier = "S" | "A" | "B" | "C" | "D" | "NEW";
+
+const MIN_TIER_SAMPLE_DAYS = 14;
 
 interface StationTierInfo {
   tier: PredictabilityTier;
@@ -32,8 +35,20 @@ interface StationTierInfo {
   badgeClass: string;
 }
 
-function getStationPredictabilityTier(logLoss: number, maeC: number): StationTierInfo {
+function getStationPredictabilityTier(
+  logLoss: number,
+  maeC: number,
+  sampleCount: number = MIN_TIER_SAMPLE_DAYS,
+): StationTierInfo {
   const score = 0.6 * logLoss + 0.4 * maeC;
+  if (sampleCount < MIN_TIER_SAMPLE_DAYS) {
+    return {
+      tier: "NEW",
+      rank: 5,
+      score,
+      badgeClass: "bg-slate-800/80 text-slate-400 border-slate-600/80",
+    };
+  }
   if (score <= 1.05) {
     return {
       tier: "S",
@@ -115,7 +130,7 @@ interface ExperimentLabPanelProps {
     includeMarketBenchmark: boolean,
     filterByModel?: boolean,
   ) => Promise<void>;
-  onRunCalibrationAudit?: () => Promise<void>;
+  onRunCalibrationAudit?: (modelVersion?: string) => Promise<void>;
   onActivatePair?: (modelVersion: string, strategyVersion: string) => Promise<void>;
   onPromoteRun: (run: ExperimentRunSummary) => Promise<void>;
 }
@@ -282,11 +297,16 @@ export function ExperimentLabPanel({
   const [auditStrategyVersion, setAuditStrategyVersion] = useState<string>(defaultAuditSv);
   const [auditFilterByModel, setAuditFilterByModel] = useState<boolean>(false);
   const auditUserTouchedRef = useRef(false);
+  const [calModelVersion, setCalModelVersion] = useState<string>(defaultAuditMv);
+  const calModelUserTouchedRef = useRef(false);
 
   useEffect(() => {
     if (!auditUserTouchedRef.current) {
       setAuditModelVersion(defaultAuditMv);
       setAuditStrategyVersion(defaultAuditSv);
+    }
+    if (!calModelUserTouchedRef.current) {
+      setCalModelVersion(defaultAuditMv);
     }
   }, [defaultAuditMv, defaultAuditSv]);
   const [showStationsCal, setShowStationsCal] = useState<boolean>(false);
@@ -316,7 +336,11 @@ export function ExperimentLabPanel({
     if (!calibrationReport) return [];
     const enriched = calibrationReport.stations.map((st) => ({
       st,
-      tierInfo: getStationPredictabilityTier(st.calibrated.log_loss, st.calibrated.mae_c),
+      tierInfo: getStationPredictabilityTier(
+        st.calibrated.log_loss,
+        st.calibrated.mae_c,
+        st.sample_count,
+      ),
     }));
     enriched.sort((a, b) => {
       let cmp = 0;
@@ -332,6 +356,8 @@ export function ExperimentLabPanel({
         cmp = a.st.calibrated.log_loss - b.st.calibrated.log_loss;
       } else if (stationSortKey === "coverage_p10_p90") {
         cmp = a.st.calibrated.coverage_p10_p90 - b.st.calibrated.coverage_p10_p90;
+      } else if (stationSortKey === "mean_bias_c") {
+        cmp = Math.abs(a.st.calibrated.mean_bias_c) - Math.abs(b.st.calibrated.mean_bias_c);
       } else if (stationSortKey === "learned_bias_c") {
         cmp = Math.abs(a.st.learned_bias_c) - Math.abs(b.st.learned_bias_c);
       } else if (stationSortKey === "mae_c") {
@@ -1902,22 +1928,52 @@ export function ExperimentLabPanel({
                     data-testid="calibration-audited-model"
                     className="rounded border border-sky-700/70 bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-mono-tabular text-sky-300"
                   >
-                    {calibrationReport?.model_version ?? activeModelVersion}
+                    {calibrationReport?.model_version ?? calModelVersion}
                   </span>
                 </div>
                 <p className="text-[10px] text-slate-400 mt-0.5">
-                  On-demand walk-forward check of active model ({calibrationReport?.model_version ?? activeModelVersion}) vs raw ensemble (strictly prior days)
+                  On-demand walk-forward check of {calibrationReport?.model_version ?? calModelVersion} vs raw ensemble (strictly premarket &lt; local 00:00)
                 </p>
               </div>
-              <button
-                type="button"
-                data-testid="run-calibration-audit-btn"
-                disabled={isRunningCalibration || !onRunCalibrationAudit}
-                onClick={() => void onRunCalibrationAudit?.()}
-                className="px-2.5 py-1 rounded bg-violet-700 hover:bg-violet-600 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors"
-              >
-                {isRunningCalibration ? "Auditing..." : "Run Calibration Audit"}
-              </button>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <select
+                  aria-label="Calibration Audit Model Version"
+                  data-testid="calibration-model-select"
+                  value={calModelVersion}
+                  disabled={isRunningCalibration}
+                  onChange={(e) => {
+                    calModelUserTouchedRef.current = true;
+                    setCalModelVersion(e.target.value);
+                  }}
+                  className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] font-mono-tabular"
+                >
+                  {modelVersions
+                    .filter(
+                      (m) =>
+                        !Boolean(m.config_json?.ui_hidden) ||
+                        m.is_active ||
+                        m.model_version === calModelVersion,
+                    )
+                    .map((m) => (
+                      <option key={m.model_version} value={m.model_version}>
+                        {m.model_version}
+                        {m.is_active ? " ● LIVE" : ""}
+                      </option>
+                    ))}
+                  {!modelVersions.some((m) => m.model_version === calModelVersion) && (
+                    <option value={calModelVersion}>{calModelVersion}</option>
+                  )}
+                </select>
+                <button
+                  type="button"
+                  data-testid="run-calibration-audit-btn"
+                  disabled={isRunningCalibration || !onRunCalibrationAudit}
+                  onClick={() => void onRunCalibrationAudit?.(calModelVersion)}
+                  className="px-2.5 py-1 rounded bg-violet-700 hover:bg-violet-600 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors"
+                >
+                  {isRunningCalibration ? "Auditing..." : "Run Calibration Audit"}
+                </button>
+              </div>
             </div>
 
             {calibrationReport ? (
@@ -2090,55 +2146,104 @@ export function ExperimentLabPanel({
                           <th className="py-1 text-right whitespace-nowrap">
                             <button
                               type="button"
+                              data-testid="sort-cal-res-bias"
+                              title="Residual bias after EMOS (actual - p50): closer to 0°C is better"
+                              onClick={() => handleStationSort("mean_bias_c")}
+                              className={`hover:text-sky-300 transition-colors ${
+                                stationSortKey === "mean_bias_c" ? "text-sky-300 font-semibold" : ""
+                              }`}
+                            >
+                              Res.Bias{stationArrow("mean_bias_c")}
+                            </button>
+                          </th>
+                          <th className="py-1 text-right whitespace-nowrap pl-1.5">
+                            <button
+                              type="button"
                               data-testid="sort-cal-bias"
+                              title="Learned EWMA shift applied by EMOS to raw forecast"
                               onClick={() => handleStationSort("learned_bias_c")}
                               className={`hover:text-sky-300 transition-colors ${
                                 stationSortKey === "learned_bias_c" ? "text-sky-300 font-semibold" : ""
                               }`}
                             >
-                              Bias{stationArrow("learned_bias_c")}
+                              EMOS Adj{stationArrow("learned_bias_c")}
                             </button>
                           </th>
                         </tr>
                       </thead>
                       <tbody>
-                        {sortedCalibrationStations.map(({ st, tierInfo }) => (
-                          <tr
-                            key={st.station_icao}
-                            data-testid="calibration-station-row"
-                            className="border-b border-[#141c2b] hover:bg-[#111927]"
-                          >
-                            <td className="py-1 pr-1.5">
-                              <span
-                                data-testid={`station-tier-${st.station_icao}`}
-                                className={`inline-block w-5 text-center font-semibold rounded border px-1 py-0.25 ${tierInfo.badgeClass}`}
+                        {sortedCalibrationStations.map(({ st, tierInfo }) => {
+                          const covPct = st.calibrated.coverage_p10_p90 * 100;
+                          const covClass =
+                            covPct < 65
+                              ? "text-rose-400 font-semibold"
+                              : covPct >= 75 && covPct <= 85
+                                ? "text-emerald-400"
+                                : "text-amber-300";
+                          const resBias = st.calibrated.mean_bias_c;
+                          const resBiasAbs = Math.abs(resBias);
+                          const resBiasClass =
+                            resBiasAbs >= 1.0
+                              ? "text-rose-400 font-semibold"
+                              : resBiasAbs >= 0.5
+                                ? "text-amber-300"
+                                : "text-slate-200";
+                          return (
+                            <tr
+                              key={st.station_icao}
+                              data-testid="calibration-station-row"
+                              className="border-b border-[#141c2b] hover:bg-[#111927]"
+                            >
+                              <td className="py-1 pr-1.5">
+                                <span
+                                  data-testid={`station-tier-${st.station_icao}`}
+                                  title={
+                                    tierInfo.tier === "NEW"
+                                      ? `Needs >= ${MIN_TIER_SAMPLE_DAYS} verified days for tier`
+                                      : `Predictability score ${tierInfo.score.toFixed(2)} (0.6×LL + 0.4×MAE)`
+                                  }
+                                  className={`inline-block min-w-[2.1rem] text-center font-semibold rounded border px-1 py-0.25 ${tierInfo.badgeClass}`}
+                                >
+                                  {tierInfo.tier}
+                                </span>
+                              </td>
+                              <td className="py-1 text-sky-300 whitespace-nowrap">
+                                {st.station_icao}{" "}
+                                <span className="text-slate-500">{st.city}</span>
+                              </td>
+                              <td className="py-1 text-right text-slate-400">{st.sample_count}</td>
+                              <td className="py-1 text-right text-slate-200">
+                                {st.calibrated.brier_score.toFixed(3)}
+                              </td>
+                              <td className="py-1 text-right text-slate-200">
+                                {st.calibrated.log_loss.toFixed(3)}
+                              </td>
+                              <td className="py-1 text-right text-slate-200">
+                                {st.calibrated.mae_c.toFixed(2)}°C
+                              </td>
+                              <td
+                                data-testid={`station-cov-${st.station_icao}`}
+                                className={`py-1 text-right ${covClass}`}
                               >
-                                {tierInfo.tier}
-                              </span>
-                            </td>
-                            <td className="py-1 text-sky-300 whitespace-nowrap">
-                              {st.station_icao}{" "}
-                              <span className="text-slate-500">{st.city}</span>
-                            </td>
-                            <td className="py-1 text-right text-slate-400">{st.sample_count}</td>
-                            <td className="py-1 text-right text-slate-200">
-                              {st.calibrated.brier_score.toFixed(3)}
-                            </td>
-                            <td className="py-1 text-right text-slate-200">
-                              {st.calibrated.log_loss.toFixed(3)}
-                            </td>
-                            <td className="py-1 text-right text-slate-200">
-                              {st.calibrated.mae_c.toFixed(2)}°C
-                            </td>
-                            <td className="py-1 text-right text-slate-200">
-                              {(st.calibrated.coverage_p10_p90 * 100).toFixed(0)}%
-                            </td>
-                            <td className="py-1 text-right text-slate-300">
-                              {st.learned_bias_c >= 0 ? "+" : ""}
-                              {st.learned_bias_c.toFixed(2)}°C
-                            </td>
-                          </tr>
-                        ))}
+                                {covPct.toFixed(0)}%
+                              </td>
+                              <td
+                                data-testid={`station-res-bias-${st.station_icao}`}
+                                className={`py-1 text-right ${resBiasClass}`}
+                              >
+                                {resBias >= 0 ? "+" : ""}
+                                {resBias.toFixed(2)}°C
+                              </td>
+                              <td
+                                data-testid={`station-emos-adj-${st.station_icao}`}
+                                className="py-1 text-right pl-1.5 text-slate-400"
+                              >
+                                {st.learned_bias_c >= 0 ? "+" : ""}
+                                {st.learned_bias_c.toFixed(2)}°C
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

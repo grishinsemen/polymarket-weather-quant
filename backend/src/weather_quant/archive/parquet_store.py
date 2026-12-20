@@ -14,8 +14,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence, TypeVar
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -907,8 +908,16 @@ class ParquetArchiveStore:
         end_utc: datetime | None = None,
         dedupe_by: Literal["station", "station_day"] = "station",
         keep: Literal["latest", "earliest"] = "latest",
+        tz_by_icao: Mapping[str, str] | None = None,
+        stations_filter: set[str] | frozenset[str] | None = None,
     ) -> list[EnsembleSnapshot]:
-        """Fast metadata-first ensemble reader that skips giant JSON payloads for non-selected files."""
+        """Fast metadata-first ensemble reader that skips giant JSON payloads for non-selected files.
+
+        When ``tz_by_icao`` is supplied with ``dedupe_by="station_day"`` and ``keep="latest"``,
+        deduplication buckets by each station's exact local IANA date of ``max(fetched, ingested)``
+        so every timezone (UTC-8..UTC+13) retains its freshest premarket snapshot strictly before
+        ``local_midnight`` without UTC-bucket aliasing or extra memory overhead.
+        """
         kind_dir = self.base_dir / "ensemble"
         if not kind_dir.exists():
             return []
@@ -917,6 +926,14 @@ class ParquetArchiveStore:
         end_norm = _ensure_utc(end_utc) if end_utc is not None else None
         min_date = start_norm.date().isoformat() if start_norm is not None else None
         max_date = end_norm.date().isoformat() if end_norm is not None else None
+        allowed_icaos = {s.strip().upper() for s in stations_filter} if stations_filter else None
+        tz_cache: dict[str, ZoneInfo | timezone] = {}
+        if tz_by_icao:
+            for k, tz_name in tz_by_icao.items():
+                try:
+                    tz_cache[k.strip().upper()] = ZoneInfo(tz_name)
+                except Exception:
+                    tz_cache[k.strip().upper()] = timezone.utc
 
         # key -> (rank_ts, file_path, row_idx)
         winners: dict[tuple[str, ...], tuple[tuple[datetime, datetime], Path, int]] = {}
@@ -938,15 +955,21 @@ class ParquetArchiveStore:
                 ft_col = meta.column("fetched_at_utc").to_pylist()
                 in_col = meta.column("ingested_at_utc").to_pylist()
                 for idx in range(meta.num_rows):
+                    icao = str(st_col[idx]).upper()
+                    if allowed_icaos is not None and icao not in allowed_icaos:
+                        continue
                     ingested = _ensure_utc(in_col[idx])
                     if start_norm is not None and ingested < start_norm:
                         continue
                     if end_norm is not None and ingested > end_norm:
                         continue
-                    icao = str(st_col[idx]).upper()
                     fetched = _ensure_utc(ft_col[idx])
                     if dedupe_by == "station":
                         key: tuple[str, ...] = (icao,)
+                    elif keep == "latest" and tz_by_icao is not None:
+                        st_tz = tz_cache.get(icao, timezone.utc)
+                        eff_ts = fetched if fetched >= ingested else ingested
+                        key = (icao, eff_ts.astimezone(st_tz).date().isoformat())
                     elif keep == "latest":
                         # 6-hour UTC buckets preserve premarket snapshots for all IANA timezones (UTC-8..UTC+13)
                         key = (icao, ingested.date().isoformat(), str(ingested.hour // 6))

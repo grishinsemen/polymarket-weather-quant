@@ -2044,18 +2044,25 @@ describe("WeatherQuantTerminal", () => {
     expect(within(yesOrderRow).getByText(/ORDER BUY YES/).className).toContain("text-sky-300");
   });
 
-  it("ranks calibration stations by S-D predictability tiers and supports interactive column sorting", () => {
-    const mkMetrics = (brier: number, logLoss: number, mae: number, cov: number) => ({
-      sample_count: 10,
+  it("ranks calibration stations by S-D/NEW predictability tiers, shows Res.Bias vs EMOS Adj, highlights P10-P90 < 65%, and switches model version", () => {
+    const mkMetrics = (
+      brier: number,
+      logLoss: number,
+      mae: number,
+      cov: number,
+      meanBias = 0.1,
+    ) => ({
+      sample_count: 18,
       brier_score: brier,
       log_loss: logLoss,
       coverage_p10_p90: cov,
       tail_brier_score: 0.02,
       tail_bucket_count: 40,
-      mean_bias_c: 0.1,
+      mean_bias_c: meanBias,
       mae_c: mae,
       rmse_c: mae * 1.2,
     });
+    const onRunCalibrationAudit = vi.fn(async () => {});
 
     render(
       <WeatherQuantTerminal
@@ -2067,36 +2074,46 @@ describe("WeatherQuantTerminal", () => {
         selectedStrategyVersion="kelly-multi-strict-v2"
         calibrationReport={{
           generated_at_utc: "2026-11-27T11:00:00Z",
+          model_version: "emos-student-t-v2",
           tail_price_threshold: 0.1,
-          overall_raw: mkMetrics(0.78, 1.95, 1.01, 0.65),
-          overall_calibrated: mkMetrics(0.77, 1.75, 0.97, 0.77),
+          overall_raw: mkMetrics(0.78, 1.95, 1.01, 0.65, 0.72),
+          overall_calibrated: mkMetrics(0.77, 1.75, 0.97, 0.77, 0.09),
           stations: [
             {
               station_icao: "SBGR",
               city: "Sao Paulo",
-              sample_count: 3,
-              learned_bias_c: 0.05,
+              sample_count: 18,
+              learned_bias_c: 1.65,
               learned_spread_scale: 1.2,
-              raw: mkMetrics(1.05, 3.4, 2.5, 0.33),
-              calibrated: mkMetrics(1.02, 3.2, 2.3, 0.33),
+              raw: mkMetrics(1.05, 3.4, 2.5, 0.33, 1.8),
+              calibrated: mkMetrics(1.02, 3.2, 2.3, 0.33, 0.85),
             },
             {
               station_icao: "EGLC",
               city: "London",
-              sample_count: 3,
+              sample_count: 18,
               learned_bias_c: -0.08,
               learned_spread_scale: 1.0,
-              raw: mkMetrics(0.4, 0.75, 0.3, 1.0),
-              calibrated: mkMetrics(0.33, 0.62, 0.18, 1.0),
+              raw: mkMetrics(0.4, 0.75, 0.3, 1.0, 0.2),
+              calibrated: mkMetrics(0.33, 0.62, 0.18, 0.8, 0.04),
             },
             {
               station_icao: "KMIA",
               city: "Miami",
-              sample_count: 3,
+              sample_count: 18,
               learned_bias_c: -0.5,
               learned_spread_scale: 1.1,
-              raw: mkMetrics(0.72, 1.5, 0.7, 0.8),
-              calibrated: mkMetrics(0.68, 1.41, 0.57, 1.0),
+              raw: mkMetrics(0.72, 1.5, 0.7, 0.8, -0.4),
+              calibrated: mkMetrics(0.68, 1.41, 0.57, 0.78, -0.12),
+            },
+            {
+              station_icao: "OEJN",
+              city: "Jeddah",
+              sample_count: 5,
+              learned_bias_c: 0.8,
+              learned_spread_scale: 0.9,
+              raw: mkMetrics(0.5, 0.9, 0.4, 0.8, 0.7),
+              calibrated: mkMetrics(0.45, 0.8, 0.24, 0.8, 0.05),
             },
           ],
         }}
@@ -2108,14 +2125,22 @@ describe("WeatherQuantTerminal", () => {
         onSync={vi.fn(async () => {})}
         onSeedDemo={vi.fn(async () => {})}
         onRunReplay={vi.fn(async () => {})}
+        onRunCalibrationAudit={onRunCalibrationAudit}
         onPromoteRun={vi.fn(async () => {})}
       />,
     );
 
     const calCard = screen.getByTestId("model-calibration-card");
+
+    // Model selector allows choosing a specific model version and passes it to onRunCalibrationAudit
+    const modelSelect = within(calCard).getByTestId("calibration-model-select");
+    fireEvent.change(modelSelect, { target: { value: "ensemble-3layer-v1" } });
+    fireEvent.click(within(calCard).getByTestId("run-calibration-audit-btn"));
+    expect(onRunCalibrationAudit).toHaveBeenCalledWith("ensemble-3layer-v1");
+
     fireEvent.click(within(calCard).getByText("Per-station breakdown ▾"));
 
-    // Default sort: best predictability tier first (EGLC S -> KMIA A -> SBGR D)
+    // Default sort: best mature tier first (EGLC S -> KMIA A -> SBGR D -> OEJN NEW with <14 days)
     let rows = within(calCard).getAllByTestId("calibration-station-row");
     expect(within(rows[0]).getByText("EGLC")).toBeInTheDocument();
     expect(screen.getByTestId("station-tier-EGLC")).toHaveTextContent("S");
@@ -2123,18 +2148,32 @@ describe("WeatherQuantTerminal", () => {
     expect(screen.getByTestId("station-tier-KMIA")).toHaveTextContent("A");
     expect(within(rows[2]).getByText("SBGR")).toBeInTheDocument();
     expect(screen.getByTestId("station-tier-SBGR")).toHaveTextContent("D");
+    expect(within(rows[3]).getByText("OEJN")).toBeInTheDocument();
+    expect(screen.getByTestId("station-tier-OEJN")).toHaveTextContent("NEW");
 
-    // Clicking Tier toggles to descending (D worst first -> S best last)
+    // P10-P90 < 65% highlighted in rose; Res.Bias and EMOS Adj rendered separately
+    expect(screen.getByTestId("station-cov-SBGR").className).toContain("text-rose-400");
+    expect(screen.getByTestId("station-cov-EGLC").className).toContain("text-emerald-400");
+    expect(screen.getByTestId("station-res-bias-SBGR")).toHaveTextContent("+0.85°C");
+    expect(screen.getByTestId("station-emos-adj-SBGR")).toHaveTextContent("+1.65°C");
+
+    // Clicking Tier toggles to descending (NEW -> D -> A -> S)
     fireEvent.click(screen.getByTestId("sort-cal-tier"));
     rows = within(calCard).getAllByTestId("calibration-station-row");
-    expect(within(rows[0]).getByText("SBGR")).toBeInTheDocument();
-    expect(within(rows[2]).getByText("EGLC")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("OEJN")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("SBGR")).toBeInTheDocument();
+    expect(within(rows[3]).getByText("EGLC")).toBeInTheDocument();
 
     // Clicking MAE sorts ascending (lowest MAE 0.18°C first)
     fireEvent.click(screen.getByTestId("sort-cal-mae"));
     rows = within(calCard).getAllByTestId("calibration-station-row");
     expect(within(rows[0]).getByText("EGLC")).toBeInTheDocument();
     expect(within(rows[0]).getByText("0.18°C")).toBeInTheDocument();
+
+    // Clicking Res.Bias sorts descending by |mean_bias_c| (SBGR +0.85°C first)
+    fireEvent.click(screen.getByTestId("sort-cal-res-bias"));
+    rows = within(calCard).getAllByTestId("calibration-station-row");
+    expect(within(rows[0]).getByText("SBGR")).toBeInTheDocument();
   });
 
   it("toggles the plain-Russian orderbook and Fair Probability FAQ from the ? button in CityXRayPanel", () => {

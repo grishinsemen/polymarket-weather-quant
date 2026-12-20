@@ -341,13 +341,20 @@ export function LiveRadarShell() {
     void handleFetchLiveBuyNoAudit(liveActiveMv, liveActiveSv, false, false);
   }, [activeTab, liveActiveMv, liveActiveSv, handleFetchLiveBuyNoAudit]);
 
-  const handleRunCalibrationAudit = useCallback(async () => {
+  const handleRunCalibrationAudit = useCallback(async (modelVersion?: string) => {
     setIsRunningCalibration(true);
     try {
+      const payload: Record<string, unknown> = {
+        lookback_days: 45,
+        tail_price_threshold: 0.1,
+      };
+      if (modelVersion) {
+        payload.model_version = modelVersion;
+      }
       const resp = await fetch(`${API_BASE}/api/replay/calibration-audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lookback_days: 45, tail_price_threshold: 0.1 }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         const detail = await resp.text();

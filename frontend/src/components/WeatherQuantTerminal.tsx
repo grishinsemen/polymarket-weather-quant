@@ -52,7 +52,7 @@ interface WeatherQuantTerminalProps {
     includeMarketBenchmark: boolean,
     filterByModel?: boolean,
   ) => Promise<void>;
-  onRunCalibrationAudit?: () => Promise<void>;
+  onRunCalibrationAudit?: (modelVersion?: string) => Promise<void>;
   onActivatePair?: (modelVersion: string, strategyVersion: string) => Promise<void>;
   onPromoteRun: (run: ExperimentRunSummary) => Promise<void>;
 }

@@ -893,6 +893,87 @@ async def test_load_local_calibration_samples_picks_freshest_premarket_snapshot_
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_load_local_calibration_samples_strict_local_midnight_premarket_for_asia_and_nz(
+    tmp_path: Path,
+) -> None:
+    """UTC+ stations (NZWN, RKSI) must get the freshest premarket snapshot strictly < local 00:00 (no leak, no 25h lag)."""
+    from zoneinfo import ZoneInfo
+
+    from weather_quant.archive.parquet_store import ParquetArchiveStore
+    from weather_quant.discovery.stations import get_station
+    from weather_quant.probability.calibration import load_local_calibration_samples
+    from weather_quant.storage.database import Database
+
+    db = Database(str(tmp_path / "cal_tz.db"))
+    await db.initialize()
+    store = ParquetArchiveStore(tmp_path / "cal_tz_archive")
+    try:
+        today_utc = datetime.now(timezone.utc).date()
+        d_target = today_utc - timedelta(days=3)
+
+        for icao in ("NZWN", "RKSI"):
+            st = get_station(icao)
+            assert st is not None
+            tz = ZoneInfo(st.timezone)
+            local_midnight_utc = datetime(
+                d_target.year, d_target.month, d_target.day, 0, 0, tzinfo=tz
+            ).astimezone(timezone.utc)
+
+            # Insert 12 routine METARs inside local day d_target
+            for h in range(6, 18):
+                obs_utc = (
+                    datetime(d_target.year, d_target.month, d_target.day, h, 0, tzinfo=tz)
+                    .astimezone(timezone.utc)
+                )
+                await db.insert_metar_observation(
+                    _make_metar(icao, obs_utc, 15.0 + 0.2 * (h - 6), 15, is_routine=True)
+                )
+
+            horizon_ts = [local_midnight_utc - timedelta(hours=36) + timedelta(hours=h) for h in range(96)]
+
+            def _mk_snap(ev_id: str, ts_utc: datetime, temp: float) -> EnsembleSnapshot:
+                return EnsembleSnapshot(
+                    event_id=ev_id,
+                    station_icao=icao,
+                    fetched_at_utc=ts_utc,
+                    ingested_at_utc=ts_utc + timedelta(seconds=10),
+                    models=["ecmwf_ifs025"],
+                    member_count=2,
+                    hourly_timestamps_utc=horizon_ts,
+                    member_temps_c=[[temp] * len(horizon_ts), [temp + 0.5] * len(horizon_ts)],
+                )
+
+            snaps = [
+                # Stale snapshot from previous local day (~26h before local midnight)
+                _mk_snap(f"{icao}-stale-26h", local_midnight_utc - timedelta(hours=26), 10.0),
+                # Fresh premarket snapshot strictly before local midnight (~1.5h before 00:00 local)
+                _mk_snap(f"{icao}-fresh-premarket", local_midnight_utc - timedelta(hours=1, minutes=30), 16.0),
+                # Leaky snapshot 30 min AFTER local midnight (same UTC 6h bucket for NZWN/RKSI!)
+                _mk_snap(f"{icao}-leaky-after-midnight", local_midnight_utc + timedelta(minutes=30), 19.0),
+                # Later same-UTC-day snapshot (10h after midnight)
+                _mk_snap(f"{icao}-later-day", local_midnight_utc + timedelta(hours=10), 20.0),
+            ]
+            store.write_ensemble_snapshots(snaps)
+
+        samples = await load_local_calibration_samples(
+            db, store, lookback_days=14, stations_filter={"NZWN", "RKSI"}, min_metars_per_day=12
+        )
+        by_ic = {s.station.icao: s for s in samples}
+        assert set(by_ic.keys()) == {"NZWN", "RKSI"}
+        for icao in ("NZWN", "RKSI"):
+            sample = by_ic[icao]
+            tz = ZoneInfo(sample.station.timezone)
+            local_midnight_utc = datetime(
+                d_target.year, d_target.month, d_target.day, 0, 0, tzinfo=tz
+            ).astimezone(timezone.utc)
+            assert sample.ensemble.event_id == f"{icao}-fresh-premarket"
+            assert sample.ensemble.fetched_at_utc < local_midnight_utc
+            assert sample.ensemble.ingested_at_utc < local_midnight_utc
+    finally:
+        await db.close()
+
+
 
 
 

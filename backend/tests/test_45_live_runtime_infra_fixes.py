@@ -45,6 +45,31 @@ from weather_quant.storage.database import Database
 from weather_quant.strategy.engine import StrategyEngine
 
 
+class _OfflineClobStream:
+    last_ws_message_at_utc = None
+    last_error = None
+
+    def register_events(self, _events: Any) -> None:
+        return None
+
+    def stale_token_ids(self, _token_ids: Any, **_kwargs: Any) -> list[str]:
+        return []
+
+    def max_staleness_seconds(self, _token_ids: Any, **_kwargs: Any) -> float | None:
+        return 0.0
+
+    def get_snapshot(self, _token_id: str, **_kwargs: Any) -> OrderBookSnapshot | None:
+        return None
+
+    def request_reconnect(self) -> None:
+        return None
+
+
+class _NoNetworkEnsembleFetcher:
+    async def fetch_ensemble(self, *_args: Any, **_kwargs: Any) -> EnsembleSnapshot:
+        raise AssertionError("Test must remain offline and never hit live Open-Meteo")
+
+
 def _make_event(station: Station, local_day: date, event_id: str) -> WeatherEvent:
     return WeatherEvent(
         event_id=event_id,
@@ -82,14 +107,22 @@ def _make_event(station: Station, local_day: date, event_id: str) -> WeatherEven
     )
 
 
-def _make_ensemble(station: Station, event_id: str, start_utc: datetime, hours: int = 72) -> EnsembleSnapshot:
+def _make_ensemble(
+    station: Station,
+    event_id: str,
+    start_utc: datetime,
+    hours: int = 72,
+    *,
+    fetched_at_utc: datetime | None = None,
+) -> EnsembleSnapshot:
     ts = [start_utc + timedelta(hours=h) for h in range(hours)]
     members = [[10.0 + 0.1 * m for _ in range(hours)] for m in range(5)]
+    fetched = fetched_at_utc if fetched_at_utc is not None else start_utc
     return EnsembleSnapshot(
         event_id=event_id,
         station_icao=station.icao,
-        fetched_at_utc=start_utc,
-        ingested_at_utc=start_utc,
+        fetched_at_utc=fetched,
+        ingested_at_utc=fetched,
         models=["ecmwf_ifs025"],
         member_count=5,
         hourly_timestamps_utc=ts,
@@ -347,6 +380,8 @@ async def test_runtime_enriches_once_per_station_and_forwards_active_events(tmp_
                 return None
 
         app.state.radar_service = _FakeRadar()
+        app.state.clob_stream = _OfflineClobStream()
+        app.state.ensemble_fetcher = _NoNetworkEnsembleFetcher()
 
         hub_calls = {"mos": 0, "shadow": 0, "direct": 0}
         seen_active_len: list[int] = []
@@ -375,8 +410,15 @@ async def test_runtime_enriches_once_per_station_and_forwards_active_events(tmp_
         rt._get_shadow_feed_hub = lambda: _SpyShadow()  # type: ignore[method-assign]
         rt._get_direct_nwp_shadow_feed = lambda: _SpyDirect()  # type: ignore[method-assign]
         rt._ensemble_warmed_from_archive = True
-        rt._ensemble_cache["EGLC"] = _make_ensemble(eglc, ev1.event_id, t0 - timedelta(minutes=10), hours=96)
-        rt._archived_ensemble_keys.add(("EGLC", (t0 - timedelta(minutes=10)).isoformat()))
+        fetched_ts = t0 - timedelta(minutes=10)
+        rt._ensemble_cache["EGLC"] = _make_ensemble(
+            eglc,
+            ev1.event_id,
+            datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+            hours=120,
+            fetched_at_utc=fetched_ts,
+        )
+        rt._archived_ensemble_keys.add(("EGLC", fetched_ts.isoformat()))
 
         await rt.run_cycle()
         assert hub_calls == {"mos": 1, "shadow": 1, "direct": 1}
@@ -607,6 +649,8 @@ async def test_runtime_skips_expired_events_without_open_positions_or_orders(tmp
                 return None
 
         app.state.radar_service = _FakeRadar()
+        app.state.clob_stream = _OfflineClobStream()
+        app.state.ensemble_fetcher = _NoNetworkEnsembleFetcher()
 
         rt = AutonomousRuntime(app, ensemble_refresh_minutes=180, orderbook_archive_interval_seconds=0)
         rt._ensemble_warmed_from_archive = True

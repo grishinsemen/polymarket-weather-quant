@@ -761,15 +761,18 @@ async def load_local_calibration_samples(
     min_metars_per_day: int = 6,
 ) -> list[CalibrationDaySample]:
     """Load verified station-day samples from local SQLite Routine METARs and Parquet ensembles."""
-    from weather_quant.discovery.stations import get_station
+    from weather_quant.discovery.stations import get_station, list_stations
     from weather_quant.feeds.hub import apply_date_mos_anchors
     from weather_quant.probability.engine import list_station_routine_metars
 
     now_utc = datetime.now(timezone.utc)
+    tz_by_icao = {st.icao.strip().upper(): st.timezone for st in list_stations()}
     ensembles = await archive_store.aread_latest_ensemble_snapshots(
-        start_utc=now_utc - timedelta(days=lookback_days),
+        start_utc=now_utc - timedelta(days=lookback_days + 2),
         dedupe_by="station_day",
         keep="latest",
+        tz_by_icao=tz_by_icao,
+        stations_filter=stations_filter,
     )
     by_icao: dict[str, list[EnsembleSnapshot]] = {}
     for snap in ensembles:
@@ -800,31 +803,43 @@ async def load_local_calibration_samples(
         snaps_sorted = sorted(
             snaps,
             key=lambda e: (
-                e.ingested_at_utc
-                if e.ingested_at_utc.tzinfo
-                else e.ingested_at_utc.replace(tzinfo=timezone.utc)
+                (
+                    e.fetched_at_utc
+                    if e.fetched_at_utc.tzinfo
+                    else e.fetched_at_utc.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc),
+                (
+                    e.ingested_at_utc
+                    if e.ingested_at_utc.tzinfo
+                    else e.ingested_at_utc.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc),
             ),
         )
         today_local = now_utc.astimezone(tz).date()
+        earliest_target_local = today_local - timedelta(days=lookback_days)
         for d, day_obs in sorted(metars_by_day.items()):
-            # Strictly exclude incomplete in-progress/future local days
-            if d >= today_local:
+            # Strictly exclude incomplete in-progress/future local days and days outside lookback
+            if d >= today_local or d < earliest_target_local:
                 continue
             if len(day_obs) < min_metars_per_day:
                 continue
             local_day_start_utc = datetime(
                 d.year, d.month, d.day, 0, 0, tzinfo=tz
             ).astimezone(timezone.utc)
-            # Pick the freshest premarket ensemble covering local date d (strictly <= local 02:00)
-            premarket_cutoff_utc = local_day_start_utc + timedelta(hours=2)
+            # Pick the freshest premarket ensemble covering local date d strictly BEFORE local midnight (zero leak)
             matched_snap: EnsembleSnapshot | None = None
             for s in reversed(snaps_sorted):
+                s_fetched = (
+                    s.fetched_at_utc
+                    if s.fetched_at_utc.tzinfo
+                    else s.fetched_at_utc.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
                 s_ingested = (
                     s.ingested_at_utc
                     if s.ingested_at_utc.tzinfo
                     else s.ingested_at_utc.replace(tzinfo=timezone.utc)
                 ).astimezone(timezone.utc)
-                if s_ingested > premarket_cutoff_utc:
+                if s_fetched >= local_day_start_utc or s_ingested >= local_day_start_utc:
                     continue
                 if (
                     sum(
