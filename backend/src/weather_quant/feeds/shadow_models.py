@@ -36,10 +36,35 @@ ASIA_NEW3_MODELS: tuple[str, ...] = (
     "icon_global",
     "ecmwf_ifs",
 )
+# 2026 shadow-collect-only models (0% weight in active v4.6.2b/v4.6.2c; opt-in via v4.6.3+)
+SHADOW_COLLECT_GLOBAL_MODELS: tuple[str, ...] = (
+    "dwd_aicon_global_native",
+    "google_weathernext2_ensemble_mean",
+    "google_weathernext3_ensemble_mean",
+    "ecmwf_aifs025_ensemble_mean",
+)
 _CENTRAL_EU_ICAOS: frozenset[str] = frozenset(
     {"EDDM", "EHAM", "LFPB", "LFPG", "EPWA", "LIMC", "LOWW", "LSZH"}
 )
+# Live-verified Open-Meteo regional domain allowlists (out-of-domain models return HTTP 400 for the whole batch)
+_ICON_D2_EPS_ICAOS: frozenset[str] = frozenset(
+    {"EDDM", "EGLC", "EGLL", "EHAM", "LFPB", "LFPG", "LIMC", "LOWW", "LSZH"}
+)
+_ICON_CH2_ICAOS: frozenset[str] = frozenset(
+    {"EDDM", "LFPB", "LFPG", "LIMC", "LOWW", "LSZH"}
+)
 _UK_ICAOS: frozenset[str] = frozenset({"EGLC", "EGLL"})
+SHADOW_COLLECT_ONLY_MODELS: frozenset[str] = frozenset(
+    {
+        "dwd_aicon_global_native",
+        "google_weathernext2_ensemble_mean",
+        "google_weathernext3_ensemble_mean",
+        "ecmwf_aifs025_ensemble_mean",
+        "dwd_icon_d2_eps_ensemble_mean",
+        "meteoswiss_icon_ch2_ensemble_mean",
+        "ukmo_uk_ensemble_mean_2km",
+    }
+)
 
 _ENS_KEY_PREFIX_RE = re.compile(r"^temperature_2m_(?:member\d+_)?(.+)$")
 _MODEL_SUFFIX_STRIP = ("_ensemble", "_eps")
@@ -53,6 +78,16 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _append_unique(base: Sequence[str], extras: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in (*base, *extras):
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 def select_shadow_models_for_station(
     station: Station,
 ) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
@@ -62,16 +97,16 @@ def select_shadow_models_for_station(
     region = region_of_station(station)
 
     if region == "US" or country == "US":
-        return (
-            AI_ENSEMBLE_MODELS,
+        hr_models = _append_unique(
             ("gfs_hrrr", "ncep_nbm_conus", "gem_hrdps_continental", *AI_SINGLE_MODELS),
-            True,
+            SHADOW_COLLECT_GLOBAL_MODELS,
         )
+        return (AI_ENSEMBLE_MODELS, hr_models, True)
 
     if region == "EU":
         reg_ens = "icon_d2" if icao in _CENTRAL_EU_ICAOS else "icon_eu"
         if country in {"GB", "UK"} or icao in _UK_ICAOS:
-            hr_models: tuple[str, ...] = (
+            base_hr: tuple[str, ...] = (
                 "ukmo_uk_deterministic_2km",
                 "icon_d2",
                 "icon_eu",
@@ -81,29 +116,38 @@ def select_shadow_models_for_station(
                 *AI_SINGLE_MODELS,
             )
         else:
-            hr_models = (
+            base_hr = (
                 reg_ens,
                 "meteofrance_arome_france",
                 "meteofrance_arpege_europe",
                 "knmi_harmonie_arome_europe",
                 *AI_SINGLE_MODELS,
             )
+        regional_extras: list[str] = []
+        if icao in _UK_ICAOS:
+            regional_extras.append("ukmo_uk_ensemble_mean_2km")
+        if icao in _ICON_D2_EPS_ICAOS:
+            regional_extras.append("dwd_icon_d2_eps_ensemble_mean")
+        if icao in _ICON_CH2_ICAOS:
+            regional_extras.append("meteoswiss_icon_ch2_ensemble_mean")
+        hr_models = _append_unique(base_hr, (*regional_extras, *SHADOW_COLLECT_GLOBAL_MODELS))
         return AI_ENSEMBLE_MODELS, hr_models, False
 
     if country == "JP" or icao.startswith("RJ"):
-        hr_models = ("jma_msm", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        base_hr = ("jma_msm", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "KR" or icao.startswith("RK"):
-        hr_models = ("kma_gdps", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        base_hr = ("kma_gdps", "jma_gsm", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     elif country == "CA" or icao.startswith("CY"):
-        hr_models = ("gem_hrdps_continental", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
+        base_hr = ("gem_hrdps_continental", *ASIA_NEW3_MODELS, "ukmo_global_deterministic_10km", *AI_SINGLE_MODELS)
     else:
-        hr_models = (
+        base_hr = (
             *ASIA_NEW3_MODELS,
             "ukmo_global_deterministic_10km",
             "meteofrance_arpege_world",
             "gem_global",
             *AI_SINGLE_MODELS,
         )
+    hr_models = _append_unique(base_hr, SHADOW_COLLECT_GLOBAL_MODELS)
     return AI_ENSEMBLE_MODELS, hr_models, False
 
 
@@ -369,8 +413,14 @@ def parse_shadow_highres_payload(
 def _extract_shadow_cloud_cover(
     payload: dict[str, Any] | list[dict[str, Any]],
     ref_times_iso: Sequence[str],
+    *,
+    exclude_models: frozenset[str] = SHADOW_COLLECT_ONLY_MODELS,
 ) -> list[float | None]:
-    """Average hourly cloud_cover (%) across models aligned to *ref_times_iso*."""
+    """Average hourly cloud_cover (%) across baseline models aligned to *ref_times_iso*.
+
+    Excludes ``SHADOW_COLLECT_ONLY_MODELS`` by default so shadow-collect-only feeds
+    preserve exact bitwise parity of ``metadata['cloud_cover']`` in active models.
+    """
     if not ref_times_iso:
         return []
     blocks = payload if isinstance(payload, list) else [payload]
@@ -380,6 +430,10 @@ def _extract_shadow_cloud_cover(
     for block in blocks:
         if not isinstance(block, dict):
             continue
+        raw_block_model = block.get("model")
+        block_model = str(raw_block_model) if isinstance(raw_block_model, str) and raw_block_model else None
+        if block_model and block_model in exclude_models:
+            continue
         hourly = block.get("hourly")
         if not isinstance(hourly, dict) or not hourly.get("time"):
             continue
@@ -388,6 +442,12 @@ def _extract_shadow_cloud_cover(
         for key, vals in hourly.items():
             if not isinstance(key, str) or not key.startswith("cloud_cover") or not isinstance(vals, list):
                 continue
+            if exclude_models and key.startswith("cloud_cover_"):
+                suffix = key[len("cloud_cover_") :]
+                if suffix in exclude_models or any(
+                    suffix.endswith(s) and suffix[: -len(s)] in exclude_models for s in _MODEL_SUFFIX_STRIP
+                ):
+                    continue
             for out_idx, rts in enumerate(ref_dt):
                 pos = time_idx.get(rts)
                 if pos is not None and pos < len(vals) and vals[pos] is not None:

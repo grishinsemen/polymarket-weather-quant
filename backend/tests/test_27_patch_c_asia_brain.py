@@ -138,8 +138,9 @@ def test_select_shadow_models_routes_new3_strictly_to_asia_other() -> None:
     ]:
         st = _make_station(icao, country, tz, lat, lon)
         _, hr_models, _ = select_shadow_models_for_station(st)
-        for m in ASIA_NEW3_MODELS:
+        for m in ("icon_global", "ecmwf_ifs"):
             assert m not in hr_models, f"EU/US station {icao} must not fetch {m}"
+        assert "dwd_aicon_global_native" in hr_models, f"EU/US station {icao} should shadow-collect AICON"
 
 
 def test_asia_mosmix_anchor_is_strictly_opt_in() -> None:

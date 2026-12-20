@@ -64,6 +64,22 @@ AI_SHADOW_MODELS: tuple[str, ...] = (
 ASIA_ONLY_NEW3_MODELS: frozenset[str] = frozenset(
     {"dwd_aicon_global_native", "icon_global", "ecmwf_ifs"}
 )
+# Opt-in 2026 shadow models for future v4.6.3+ (strictly 0% weight unless enable_v4_6_3_shadow_models=True)
+V4_6_3_AI_SHADOW_MODELS: tuple[str, ...] = (
+    "google_weathernext2_ensemble_mean",
+    "ecmwf_aifs025_ensemble_mean",
+)
+V4_6_3_HIGHRES_SHADOW_MODELS: tuple[str, ...] = (
+    "dwd_icon_d2_eps_ensemble_mean",
+    "ukmo_uk_ensemble_mean_2km",
+    "meteoswiss_icon_ch2_ensemble_mean",
+)
+V4_6_3_COLLECT_ONLY_MODELS: frozenset[str] = frozenset(
+    {"google_weathernext3_ensemble_mean"}
+)
+V4_6_3_OPT_IN_SHADOW_MODELS: frozenset[str] = frozenset(
+    (*V4_6_3_AI_SHADOW_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS, *V4_6_3_COLLECT_ONLY_MODELS)
+)
 CLEAN_DNWP_AI_MODELS: tuple[str, ...] = ("dnwp_ecmwf_aifs",)
 # Pure 1.3-13km high-resolution physical NWP models (never mixed with statistical MOS or coarse 25-55km globals)
 CONVECTIVE_HIGHRES_MODELS: tuple[str, ...] = (
@@ -148,6 +164,12 @@ DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
     "dnwp_ecmwf_aifs": 0.5500,
     "dnwp_hrrr": 0.4500,
     "dnwp_nbm": 0.5500,
+    # Opt-in 2026 shadow model weights (strictly unused unless enable_v4_6_3_shadow_models=True)
+    "google_weathernext2_ensemble_mean": 0.7000,
+    "ecmwf_aifs025_ensemble_mean": 0.6500,
+    "dwd_icon_d2_eps_ensemble_mean": 0.8000,
+    "ukmo_uk_ensemble_mean_2km": 0.8500,
+    "meteoswiss_icon_ch2_ensemble_mean": 0.7200,
 }
 
 
@@ -546,6 +568,7 @@ def extract_phys_ai_family_means(
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
+    enable_v4_6_3_shadow_models: bool = False,
 ) -> tuple[float, float | None, float | None, float, float]:
     """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
@@ -568,9 +591,11 @@ def extract_phys_ai_family_means(
         return mu_old3, None, None, im_var, raw_mean
 
     w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
-    hr_pool = (*HIGHRES_SHADOW_MODELS, *extra_highres_models) if extra_highres_models else HIGHRES_SHADOW_MODELS
+    base_hr = (*HIGHRES_SHADOW_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS) if enable_v4_6_3_shadow_models else HIGHRES_SHADOW_MODELS
+    hr_pool = (*base_hr, *extra_highres_models) if extra_highres_models else base_hr
+    ai_pool = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
     mu_hr = _weighted_shadow_family_mean(shadow_extremes, hr_pool, w_map)
-    mu_ai = _weighted_shadow_family_mean(shadow_extremes, AI_SHADOW_MODELS, w_map)
+    mu_ai = _weighted_shadow_family_mean(shadow_extremes, ai_pool, w_map)
     return mu_old3, mu_hr, mu_ai, im_var, raw_mean
 
 
@@ -589,6 +614,7 @@ def compute_phys_ai_mean_and_var(
     use_v4_6_aligned_calibration: bool = False,
     use_direct_nwp_override: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
+    enable_v4_6_3_shadow_models: bool = False,
 ) -> tuple[float, float, float, bool]:
     """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
     mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
@@ -604,6 +630,7 @@ def compute_phys_ai_mean_and_var(
         use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
         use_direct_nwp_override=use_direct_nwp_override,
         exclude_models=exclude_models,
+        enable_v4_6_3_shadow_models=enable_v4_6_3_shadow_models,
     )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
@@ -994,6 +1021,7 @@ def compute_debiased_per_model_details(
     extra_highres_models: Sequence[str] = (),
     skip_synoptic_fallback: bool = False,
     use_clean_direct_nwp_slots: bool = False,
+    enable_v4_6_3_shadow_models: bool = False,
 ) -> PerModelDebiasResult:
     """Debias each physical/AI model independently before clean family aggregation.
 
@@ -1073,17 +1101,23 @@ def compute_debiased_per_model_details(
 
     seen_hr: set[str] = set()
     hr_pool: list[str] = []
+    conv_hr = (
+        (*CONVECTIVE_HIGHRES_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS)
+        if enable_v4_6_3_shadow_models
+        else CONVECTIVE_HIGHRES_MODELS
+    )
     hr_sources = (
-        (*CONVECTIVE_HIGHRES_MODELS, *CLEAN_DNWP_HIGHRES_MODELS, *extra_highres_models)
+        (*conv_hr, *CLEAN_DNWP_HIGHRES_MODELS, *extra_highres_models)
         if use_clean_direct_nwp_slots
-        else (*CONVECTIVE_HIGHRES_MODELS, *extra_highres_models)
+        else (*conv_hr, *extra_highres_models)
     )
     for m_name in hr_sources:
         if m_name not in seen_hr:
             seen_hr.add(m_name)
             hr_pool.append(m_name)
     raw_hr, d_hr, b_hr = _agg_pool(hr_pool)
-    ai_pool = (*AI_SHADOW_MODELS, *CLEAN_DNWP_AI_MODELS) if use_clean_direct_nwp_slots else AI_SHADOW_MODELS
+    base_ai = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
+    ai_pool = (*base_ai, *CLEAN_DNWP_AI_MODELS) if use_clean_direct_nwp_slots else base_ai
     raw_ai, d_ai, b_ai = _agg_pool(ai_pool)
     raw_mos: float | None = None
     d_mos: float | None = None
@@ -1296,6 +1330,7 @@ def extract_minutely_15_peak_delta_c(
     polarity: Polarity,
     *,
     min_hours: int = 12,
+    exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> float:
     """Compute bounded average sub-hourly minutely_15 peak/trough delta against hourly curves."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
@@ -1319,6 +1354,9 @@ def extract_minutely_15_peak_delta_c(
         polarity=polarity,
         min_hours=min_hours,
     )
+    if exclude_models:
+        for k in tuple(exclude_models):
+            hourly_extremes.pop(k, None)
     if not hourly_extremes:
         return 0.0
 

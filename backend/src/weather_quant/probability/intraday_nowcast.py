@@ -18,6 +18,8 @@ from weather_quant.probability.student_t_emos import (
     HIGHRES_SHADOW_MODELS,
     MOS_SHADOW_MODELS,
     SYNOPTIC_SHADOW_MODELS,
+    V4_6_3_AI_SHADOW_MODELS,
+    V4_6_3_HIGHRES_SHADOW_MODELS,
     region_polarity_key,
 )
 
@@ -222,6 +224,7 @@ def build_intraday_prior_curve(
     skip_legacy_lamp_shift: bool = False,
     use_v4_6_aligned_calibration: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
+    enable_v4_6_3_shadow_models: bool = False,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -326,10 +329,16 @@ def build_intraday_prior_curve(
                         used_models.append(target_name)
 
         w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
+        ai_pool = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
         if use_clean_shadow_pools:
-            hr_pool = (*CONVECTIVE_HIGHRES_MODELS, "icon_eu") if include_icon_eu_in_highres else CONVECTIVE_HIGHRES_MODELS
+            base_conv = (
+                (*CONVECTIVE_HIGHRES_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS)
+                if enable_v4_6_3_shadow_models
+                else CONVECTIVE_HIGHRES_MODELS
+            )
+            hr_pool = (*base_conv, "icon_eu") if include_icon_eu_in_highres else base_conv
             hr_curve = _blend_weighted_curves(curves_by_model, hr_pool, w_map, n_hours)
-            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
+            ai_curve = _blend_weighted_curves(curves_by_model, ai_pool, w_map, n_hours)
             if hr_curve is None:
                 syn_pool = tuple(
                     m for m in SYNOPTIC_SHADOW_MODELS if not (include_icon_eu_in_highres and m == "icon_eu")
@@ -337,8 +346,13 @@ def build_intraday_prior_curve(
                 hr_curve = _blend_weighted_curves(curves_by_model, syn_pool, w_map, n_hours)
             mos_curve = _blend_weighted_curves(curves_by_model, MOS_SHADOW_MODELS, w_map, n_hours)
         else:
-            hr_curve = _blend_weighted_curves(curves_by_model, HIGHRES_SHADOW_MODELS, w_map, n_hours)
-            ai_curve = _blend_weighted_curves(curves_by_model, AI_SHADOW_MODELS, w_map, n_hours)
+            legacy_hr = (
+                (*HIGHRES_SHADOW_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS)
+                if enable_v4_6_3_shadow_models
+                else HIGHRES_SHADOW_MODELS
+            )
+            hr_curve = _blend_weighted_curves(curves_by_model, legacy_hr, w_map, n_hours)
+            ai_curve = _blend_weighted_curves(curves_by_model, ai_pool, w_map, n_hours)
             mos_curve = None
 
         w_old3 = float(family_weights[0]) if family_weights else 0.50
