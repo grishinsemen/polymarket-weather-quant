@@ -34,6 +34,20 @@ from weather_quant.probability.engine import (
     round_half_away,
     to_event_unit,
 )
+from weather_quant.probability.student_t_emos import (
+    ASIA_ONLY_NEW3_MODELS,
+    DEFAULT_REGIONAL_DEBIASED_HET_VAR,
+    DEFAULT_REGIONAL_FAMILY_HET_VAR,
+    DEFAULT_REGIONAL_FAMILY_WEIGHTS,
+    DEFAULT_REGIONAL_NWP_WEIGHTS,
+    DEFAULT_SHADOW_MODEL_WEIGHTS,
+    compute_debiased_family_var,
+    compute_phys_ai_mean_and_var,
+    compute_weighted_nwp_mean_and_var,
+    extract_phys_ai_family_means,
+    extract_shadow_model_extremes_c,
+    region_polarity_key,
+)
 from weather_quant.storage.database import Database
 
 _LOG_EPS = 1e-6
@@ -253,6 +267,149 @@ def _extract_day_window(
     return day_indices, day_trajectories, raw_extremes_c
 
 
+def _build_calibration_bias_obs(
+    cal_engine: EnsembleProbabilityEngine,
+    item: CalibrationDaySample,
+    day_indices: Sequence[int],
+    raw_extremes_c: Sequence[float],
+    layer2: Any,
+    history_bias: Sequence[DailyBiasObservation],
+) -> DailyBiasObservation:
+    """Build a DailyBiasObservation matching LIVE runtime parity (including shadow_extremes_c & family vars)."""
+    icao = item.station.icao.strip().upper()
+    raw_arr = np.asarray(raw_extremes_c, dtype=np.float64)
+    raw_mean = float(np.mean(raw_arr))
+    raw_std = float(np.std(raw_arr))
+    f_mean = layer2.forecast_ref_c
+    raw_basis_c = layer2.raw_mean_c
+    obs_old3_c: float | None = None
+    obs_hr_c: float | None = None
+    obs_ai_c: float | None = None
+    obs_shadow_ext: dict[str, float] | None = None
+    obs_im_var: float | None = None
+    obs_rp_key = region_polarity_key(item.station, item.polarity)
+
+    if cal_engine.use_shadow_phys_ai:
+        w_seq = (cal_engine.regional_nwp_weights or {}).get(obs_rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
+            obs_rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        )
+        weights_3 = (
+            (float(w_seq[0]), float(w_seq[1]), float(w_seq[2]))
+            if cal_engine.use_regional_nwp_weights
+            else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        )
+        f_seq = (cal_engine.regional_family_weights or {}).get(obs_rp_key) or DEFAULT_REGIONAL_FAMILY_WEIGHTS.get(
+            obs_rp_key, (0.5, 0.25, 0.25)
+        )
+        fam_3 = (float(f_seq[0]), float(f_seq[1]), float(f_seq[2]))
+        m_weights = (
+            cal_engine.shadow_model_weights
+            if cal_engine.shadow_model_weights is not None
+            else DEFAULT_SHADOW_MODEL_WEIGHTS
+        )
+        f_mean, _, _, _ = compute_phys_ai_mean_and_var(
+            ensemble=item.ensemble,
+            local_date=item.local_date,
+            station_timezone=item.station.timezone,
+            day_indices=day_indices,
+            polarity=item.polarity,
+            raw_extremes_c=raw_extremes_c,
+            nwp_weights=weights_3,
+            family_weights=fam_3,
+            model_weights=m_weights,
+            exclude_models=ASIA_ONLY_NEW3_MODELS,
+        )
+        obs_old3_c, obs_hr_c, obs_ai_c, obs_im_var, _ = extract_phys_ai_family_means(
+            ensemble=item.ensemble,
+            local_date=item.local_date,
+            station_timezone=item.station.timezone,
+            day_indices=day_indices,
+            polarity=item.polarity,
+            raw_extremes_c=raw_extremes_c,
+            nwp_weights=weights_3,
+            model_weights=m_weights,
+            exclude_models=ASIA_ONLY_NEW3_MODELS,
+        )
+        sh_map = extract_shadow_model_extremes_c(
+            ensemble=item.ensemble,
+            local_date=item.local_date,
+            station_timezone=item.station.timezone,
+            polarity=item.polarity,
+            use_clean_direct_nwp_slots=True,
+        )
+        obs_shadow_ext = {k: round(float(v), 4) for k, v in sh_map.items()} if sh_map else None
+        raw_basis_c = obs_old3_c
+    elif cal_engine.use_regional_nwp_weights:
+        w_seq = (cal_engine.regional_nwp_weights or {}).get(obs_rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
+            obs_rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        )
+        weights_3 = (float(w_seq[0]), float(w_seq[1]), float(w_seq[2]))
+        w_mean, obs_im_var, _ = compute_weighted_nwp_mean_and_var(
+            ensemble=item.ensemble,
+            day_indices=day_indices,
+            polarity=item.polarity,
+            raw_extremes_c=raw_extremes_c,
+            weights=weights_3,
+        )
+        f_mean = w_mean
+        raw_basis_c = raw_mean
+
+    obs_std_c: float | None = layer2.forecast_ref_std_c if layer2.forecast_ref_std_c > 1e-6 else (
+        raw_std if raw_std > 1e-6 else None
+    )
+    raw_obs_std_c: float | None = obs_std_c
+    if obs_im_var is not None:
+        het_seq = (cal_engine.regional_het_var or {}).get(
+            obs_rp_key, DEFAULT_REGIONAL_DEBIASED_HET_VAR.get(obs_rp_key, (1.0, 0.2))
+        )
+        c0, c1 = float(het_seq[0]), float(het_seq[1])
+        raw_obs_std_c = round(max(0.35, math.sqrt(max(0.05, c0 + c1 * obs_im_var))), 4)
+        fam_var_hist: float | None = None
+        if (
+            cal_engine.use_shadow_phys_ai
+            and cal_engine.use_family_variance
+            and obs_old3_c is not None
+            and (obs_hr_c is not None or obs_ai_c is not None)
+        ):
+            fam_var_hist = compute_debiased_family_var(
+                mu_old3=obs_old3_c,
+                mu_hr=obs_hr_c,
+                mu_ai=obs_ai_c,
+                recent_bias_obs=history_bias,
+                global_bias_obs=(),
+                event_local_date=item.local_date,
+                decision_time=item.observed_at_utc,
+                window_days=cal_engine.bias_window_days,
+                strict_temporal=False,
+            )
+        if fam_var_hist is not None:
+            f_het_seq = (cal_engine.regional_family_het_var or {}).get(
+                obs_rp_key, DEFAULT_REGIONAL_FAMILY_HET_VAR.get(obs_rp_key, (0.85, 0.20, 1.25))
+            )
+            c0_f, c1_f, c2_f = float(f_het_seq[0]), float(f_het_seq[1]), float(f_het_seq[2])
+            obs_std_c = round(
+                max(0.35, math.sqrt(max(0.05, c0_f + c1_f * obs_im_var + c2_f * fam_var_hist))), 4
+            )
+        else:
+            obs_std_c = raw_obs_std_c
+
+    return DailyBiasObservation(
+        local_date=item.local_date,
+        forecast_extreme_c=f_mean,
+        observed_extreme_c=item.actual_extreme_c,
+        forecast_std_c=obs_std_c,
+        observed_at_utc=item.observed_at_utc,
+        is_routine=True,
+        raw_forecast_extreme_c=raw_basis_c,
+        raw_forecast_std_c=raw_obs_std_c,
+        old3_extreme_c=obs_old3_c,
+        highres_extreme_c=obs_hr_c,
+        ai_extreme_c=obs_ai_c,
+        shadow_extremes_c=obs_shadow_ext,
+        station_icao=icao,
+    )
+
+
 def _summarize_records(records: list[dict[str, float | int | list[float]]], tail_threshold: float) -> CalibrationMetricsSummary:
     if not records:
         return CalibrationMetricsSummary()
@@ -457,16 +614,13 @@ def evaluate_calibration_walk_forward(
             day_new_obs.append(
                 (
                     icao,
-                    DailyBiasObservation(
-                        local_date=item.local_date,
-                        forecast_extreme_c=layer2.forecast_ref_c,
-                        raw_forecast_extreme_c=layer2.raw_mean_c,
-                        observed_extreme_c=item.actual_extreme_c,
-                        forecast_std_c=(
-                            layer2.forecast_ref_std_c if layer2.forecast_ref_std_c > 1e-6 else None
-                        ),
-                        observed_at_utc=item.observed_at_utc,
-                        is_routine=True,
+                    _build_calibration_bias_obs(
+                        cal_engine,
+                        item,
+                        day_indices,
+                        raw_extremes_c,
+                        layer2,
+                        history_bias,
                     ),
                 )
             )

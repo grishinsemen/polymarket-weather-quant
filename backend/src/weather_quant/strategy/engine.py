@@ -443,6 +443,7 @@ class StrategyParams(BaseModel):
     # V6.5.0 exit control flags (opt-in, default False to keep v6.3.4b unchanged)
     disable_profit_take: bool = False
     disable_early_exit: bool = False
+    disable_early_exit_highest: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -4478,6 +4479,7 @@ class StrategyEngine:
                     early_exit_time_ok = False
         if (
             not self.params.disable_early_exit
+            and not (self.params.disable_early_exit_highest and event.polarity == Polarity.HIGHEST)
             and early_exit_time_ok
             and metar_fresh
             and (

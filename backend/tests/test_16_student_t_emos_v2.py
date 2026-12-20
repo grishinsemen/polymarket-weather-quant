@@ -587,3 +587,91 @@ def test_align_warmstart_bias_basis_uses_raw_basis_without_model_hourly_means(tm
     assert st_v3_legacy.mu_c == pytest.approx(14.0, abs=0.1)
     assert st_v2_legacy.mu_c < 13.0
     assert abs(st_v3_weighted.mu_c - 14.0) < abs(st_v2_legacy.mu_c - 14.0)
+
+
+def test_calibration_bias_obs_preserves_shadow_extremes_and_station_icao() -> None:
+    from weather_quant.probability.calibration import (
+        CalibrationDaySample,
+        _build_calibration_bias_obs,
+        _extract_day_window,
+    )
+
+    station = get_station("WMKK")
+    assert station is not None
+    d = date(2026, 12, 18)
+    ts = [datetime(2026, 12, 18, h, 0, tzinfo=timezone.utc) for h in range(24)]
+    iso_ts = [t.isoformat() for t in ts]
+    ens = EnsembleSnapshot(
+        event_id="evt-cal-wmkk",
+        station_icao="WMKK",
+        fetched_at_utc=datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc),
+        ingested_at_utc=datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc),
+        models=["ecmwf_ifs025", "gfs_seamless", "icon_seamless"],
+        member_count=3,
+        hourly_timestamps_utc=ts,
+        member_temps_c=[
+            [31.0 for _ in range(24)],
+            [32.0 for _ in range(24)],
+            [33.0 for _ in range(24)],
+        ],
+        metadata={
+            "model_extremes_c": {"ecmwf_ifs025": 31.5, "gfs_seamless": 32.5, "icon_seamless": 32.0},
+            "shadow_models": {
+                "fetched_at_utc": "2026-12-17T15:00:00+00:00",
+                "highres_timestamps_utc": iso_ts,
+                "highres": {"ecmwf_aifs025_single": {"hourly_c": [33.2 for _ in range(24)]}},
+            },
+        },
+    )
+    sample = CalibrationDaySample(
+        station=station,
+        local_date=d,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        ensemble=ens,
+        actual_extreme_c=34.0,
+        observed_at_utc=datetime(2026, 12, 18, 16, 0, tzinfo=timezone.utc),
+    )
+    cal_engine = EnsembleProbabilityEngine.from_model_config(
+        {
+            "distribution_mode": "student_t_cdf",
+            "use_regional_nwp_weights": True,
+            "use_shadow_phys_ai": True,
+            "use_family_variance": True,
+            "use_per_model_debias": True,
+        }
+    )
+    day_indices, day_trajs, raw_ext = _extract_day_window(ens, station, d, Polarity.HIGHEST)
+    event = WeatherEvent(
+        event_id="evt-cal-wmkk",
+        slug="cal-wmkk",
+        title="Calibration WMKK",
+        url="https://polymarket.com",
+        station=station,
+        local_date=d,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        unit="C",
+        buckets=build_synthetic_degree_buckets(32, event_id="evt-cal-wmkk"),
+        discovered_at_utc=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+    )
+    layer2 = cal_engine.evaluate_premarket_layer2(
+        station=station,
+        event=event,
+        ensemble=ens,
+        day_indices=day_indices,
+        day_trajectories=day_trajs,
+        raw_extremes_c=raw_ext,
+        decision_time=datetime(2026, 12, 17, 16, 0, tzinfo=timezone.utc),
+        recent_bias_obs=[],
+        global_bias_obs=[],
+        strict_temporal=False,
+    )
+    obs = _build_calibration_bias_obs(cal_engine, sample, day_indices, raw_ext, layer2, [])
+    assert obs.station_icao == "WMKK"
+    assert obs.old3_extreme_c is not None
+    assert obs.ai_extreme_c is not None
+    assert obs.shadow_extremes_c is not None
+    assert "ecmwf_aifs025_single" in obs.shadow_extremes_c
+    assert obs.shadow_extremes_c["ecmwf_aifs025_single"] == pytest.approx(33.2)
+    assert obs.raw_forecast_std_c is not None and obs.raw_forecast_std_c > 0.0

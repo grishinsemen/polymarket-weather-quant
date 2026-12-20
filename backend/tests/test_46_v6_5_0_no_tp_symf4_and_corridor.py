@@ -607,3 +607,81 @@ async def test_cross_strategy_exit_attributes_to_position_and_never_orphans(tmp_
         assert await eng_new.store.list_resting_orders(ev.event_id) == []
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polarity,expect_exit", [(Polarity.HIGHEST, False), (Polarity.LOWEST, True)])
+async def test_disable_early_exit_highest_blocks_only_highest(
+    tmp_path: Path, polarity: Polarity, expect_exit: bool
+) -> None:
+    entry_time = datetime(2026, 12, 13, 19, 30, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 14, 11, 30, tzinfo=timezone.utc)
+    ev = _make_five_bucket_event(icao="EDDM", local_date=date(2026, 12, 14), polarity=polarity)
+
+    m_base = v6_5_0_multi_kelly_strict_manifest(entry_time)
+    assert StrategyParams.from_manifest(m_base).disable_early_exit_highest is False
+    m_flag = m_base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.0-test-no-ee-hi",
+            "config_json": {**m_base.config_json, "disable_early_exit_highest": True},
+        }
+    )
+
+    clock = VirtualClock(entry_time)
+    db = Database(str(tmp_path / f"ee_hi_{polarity.value}.db"))
+    await db.initialize()
+    try:
+        await db.upsert_weather_event(ev)
+        executor = PaperExecutor(db=db, clock=clock)
+        eng = StrategyEngine(db=db, executor=executor, clock=clock, manifest=m_flag)
+        await eng.initialize()
+        await eng.store.ensure_model_version("emos-phys-ai-v4.6.2b", entry_time)
+
+        seed_order = MakerOrder(
+            order_id=f"ord-seed-{polarity.value}",
+            event_id=ev.event_id,
+            station_icao=ev.station.icao,
+            bucket_id="b3",
+            token_id="tn3",
+            side="BUY",
+            outcome_side="NO",
+            limit_price=0.81,
+            size_shares=5.0,
+            size_usd=4.05,
+            expected_edge=0.10,
+            post_only=True,
+            phase=PHASE_PREMARKET,
+            status="OPEN",
+            model_version="emos-phys-ai-v4.6.2b",
+            strategy_version=m_flag.strategy_version,
+            created_at_utc=entry_time,
+            updated_at_utc=entry_time,
+        )
+        await executor.place_order(seed_order)
+        clock.advance(timedelta(minutes=5))
+        fills = await executor.on_book(_make_book(ev.event_id, "b3", "tn3", clock.now(), bid=0.79, ask=0.81))
+        assert len(fills) == 1
+
+        clock.set(t1)
+        metar = MetarObservation(
+            station_icao="EDDM",
+            observed_at_utc=t1 - timedelta(minutes=15),
+            ingested_at_utc=t1 - timedelta(minutes=14),
+            raw_report="METAR EDDM 141115Z 00000KT 9999 SKC 13/02 Q1015",
+            temp_c=13.0,
+            whole_temp_c=13.0,
+            is_routine=True,
+            is_speci=False,
+        )
+        books_1 = _make_books_from_mids(ev, [0.35, 0.25, 0.15, 0.22, 0.03], t1, half_spread=0.01)
+        snap_1 = _make_probs(ev, [0.35, 0.25, 0.15, 0.35, 0.05], t1)
+        res_1 = await eng.tick_event(ev, snap_1, books_1, latest_metar=metar)
+        sells = [o for o in res_1.placed if o.side == "SELL" and o.bucket_id == "b3"]
+        if expect_exit:
+            assert len(sells) == 1
+            assert any(R_EARLY_EXIT in s.reason_codes for s in res_1.signals if s.side == "SELL")
+        else:
+            assert sells == []
+            assert not any(R_EARLY_EXIT in s.reason_codes for s in res_1.signals)
+    finally:
+        await db.close()
