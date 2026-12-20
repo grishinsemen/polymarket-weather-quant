@@ -32,6 +32,7 @@ data/ml/raw_365d/
 logs/
 replays/results/*.txt
 replays/results/.batch_ctx_*
+replays/bundles/
 
 # OS / IDE / Local scratch
 .DS_Store

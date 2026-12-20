@@ -535,7 +535,7 @@ async def settle_expired_events(
                     "realized_pnl_usd": round(pos.realized_pnl_usd, 6),
                 },
             )
-        if resting_orders or open_positions:
+        if store.db is not None and (resting_orders or open_positions):
             await store.db.conn.commit()
     return settled_count
 
@@ -2705,3 +2705,16 @@ async def compare_exit_modes(
         winner_by_sharpe=winner,
         summary_log=summary_log,
     )
+
+
+# Public helper aliases for baked replay bundles (avoids cross-module private imports).
+metar_available_at_utc = _metar_available_at_utc
+get_zoneinfo = _get_zoneinfo
+group_routine_metars_by_station = _group_routine_metars_by_station
+coalesce_replay_ticks = _coalesce_replay_ticks
+select_freshest_ensemble = _select_freshest_ensemble
+build_prob_engine = _build_prob_engine
+resolve_winning_bucket_index = _resolve_winning_bucket_index
+compute_brier_score = _compute_brier_score
+compute_log_loss = _compute_log_loss
+deterministic_run_id = _deterministic_run_id
