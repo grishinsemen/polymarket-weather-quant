@@ -36,10 +36,12 @@ class ExternalMosFeedHub:
         clock: Clock | None = None,
         client: httpx.AsyncClient | None = None,
         refresh_minutes: int = 60,
+        failure_cooldown_minutes: int = 20,
         enabled: bool = True,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self._refresh = timedelta(minutes=max(5, refresh_minutes))
+        self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
         self.enabled = bool(enabled)
         self._mosmix = DwdMosmixClient(client=client, clock=self._clock, timeout_seconds=10.0)
         self._nws = NwsPointForecastClient(client=client, clock=self._clock, timeout_seconds=10.0)
@@ -59,8 +61,10 @@ class ExternalMosFeedHub:
         now_utc = ensure_utc(self._clock.now())
         key = (station.icao.strip().upper(), local_date)
         cached = self._cache.get(key)
-        if cached is not None and (now_utc - cached[0]) < self._refresh:
-            return dict(cached[1])
+        if cached is not None:
+            ttl = self._refresh if cached[1] else self._failure_cooldown
+            if (now_utc - cached[0]) < ttl:
+                return dict(cached[1])
 
         anchors: dict[str, float] = {}
         if station.country.strip().upper() == "US":

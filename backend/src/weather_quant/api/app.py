@@ -140,6 +140,9 @@ def create_app(
                     await websocket.send_json({"type": "pong"})
         except WebSocketDisconnect:
             pass
+        except RuntimeError as exc:
+            if type(exc).__name__ != "WebSocketDisconnected" and "close message has been sent" not in str(exc):
+                raise
         finally:
             radar_service.unregister_ws(websocket)
 

@@ -422,6 +422,7 @@ class ShadowModelFeedHub:
         enabled: bool = True,
         enable_shadow_ensembles: bool = False,
         timeout_seconds: float = 15.0,
+        failure_cooldown_minutes: int = 15,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self._external_client = client
@@ -433,6 +434,7 @@ class ShadowModelFeedHub:
             self._refresh_us = timedelta(minutes=max(5, refresh_minutes_us))
             self._refresh_global = timedelta(minutes=max(5, refresh_minutes_global))
         self._ens_refresh = timedelta(minutes=max(30, ensemble_refresh_minutes))
+        self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
         self._max_fetches_per_cycle = max(1, max_fetches_per_cycle)
         self._inter_request_delay = max(0.0, inter_request_delay_seconds)
         self.enabled = bool(enabled)
@@ -443,6 +445,7 @@ class ShadowModelFeedHub:
         self._ens_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
         self._hr_cache: dict[str, tuple[datetime, list[str], dict[str, Any]]] = {}
         self._hr_cloud_cache: dict[str, list[float | None]] = {}
+        self._failure_until: dict[tuple[str, str], datetime] = {}
         self._ens_cooldown_until: datetime | None = None
         self._ens_consecutive_429s: int = 0
         self._hr_cooldown_until: datetime | None = None
@@ -531,16 +534,20 @@ class ShadowModelFeedHub:
             return dict(cached[1])
 
         ens_models, hr_models, fetch_m15 = select_shadow_models_for_station(station)
+        ens_fail_until = self._failure_until.get(("ensemble", icao))
+        hr_fail_until = self._failure_until.get(("highres", icao))
         want_ens = (
             self._enable_shadow_ensembles
             and not ens_fresh
             and bool(ens_models)
             and not self._in_cooldown("ensemble", now_utc)
+            and not (ens_fail_until is not None and now_utc < ens_fail_until)
         )
         want_hr = (
             not hr_fresh
             and bool(hr_models)
             and not self._in_cooldown("highres", now_utc)
+            and not (hr_fail_until is not None and now_utc < hr_fail_until)
         )
 
         if (not want_ens and not want_hr) or self._cycle_fetch_count >= self._max_fetches_per_cycle:
@@ -582,8 +589,12 @@ class ShadowModelFeedHub:
                         if parsed_e:
                             ens_times, ens_agg = parsed_t, parsed_e
                             self._ens_cache[icao] = (now_utc, ens_times, ens_agg)
+                            self._failure_until.pop(("ensemble", icao), None)
                             fetched_any = True
+                        else:
+                            self._failure_until[("ensemble", icao)] = now_utc + self._failure_cooldown
                 except Exception as exc:
+                    self._failure_until[("ensemble", icao)] = now_utc + self._failure_cooldown
                     logger.debug("Shadow ensemble fetch failed for %s: %s", icao, exc)
 
             if want_ens and want_hr and self._inter_request_delay > 0.0 and self._external_client is None:
@@ -615,11 +626,15 @@ class ShadowModelFeedHub:
                         if parsed_h:
                             hr_times, hr_agg = parsed_ht, parsed_h
                             self._hr_cache[icao] = (now_utc, hr_times, hr_agg)
+                            self._failure_until.pop(("highres", icao), None)
                             cloud_series = _extract_shadow_cloud_cover(raw, hr_times)
                             if cloud_series:
                                 self._hr_cloud_cache[icao] = cloud_series
                             fetched_any = True
+                        else:
+                            self._failure_until[("highres", icao)] = now_utc + self._failure_cooldown
                 except Exception as exc:
+                    self._failure_until[("highres", icao)] = now_utc + self._failure_cooldown
                     logger.debug("Shadow highres fetch failed for %s: %s", icao, exc)
         finally:
             if owns_client:

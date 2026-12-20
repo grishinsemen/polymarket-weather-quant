@@ -1517,11 +1517,14 @@ class DirectNwpShadowFeed:
         s3_probe_cache_minutes: int = 20,
         enable_grib2_decode: bool = True,
         enable_icon_d2_eps_shadow: bool = False,
+        failure_cooldown_minutes: int = 20,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self.enabled = bool(enabled)
         self.enable_grib2_decode = bool(enable_grib2_decode)
         self.enable_icon_d2_eps_shadow = bool(enable_icon_d2_eps_shadow)
+        self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
+        self._failure_until: dict[str, datetime] = {}
         self._nws_hourly = NwsHourlyGridpointClient(client=client, clock=self._clock)
         self._national_local = OpenMeteoNationalLocalClient(client=client, clock=self._clock)
         self._s3_probe = NoaaS3IdxProbeClient(client=client, clock=self._clock)
@@ -1539,6 +1542,19 @@ class DirectNwpShadowFeed:
         self._ecmwf_aifs_series_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
         self._icon_d2_eps_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
         self._grib_hourly_cache: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
+
+    def _in_failure_cooldown(self, key: str, now_u: datetime) -> bool:
+        until = self._failure_until.get(key)
+        return until is not None and now_u < until
+
+    def _mark_failure(self, key: str, now_u: datetime) -> None:
+        expired = [k for k, until in self._failure_until.items() if now_u >= until]
+        for k in expired:
+            self._failure_until.pop(k, None)
+        self._failure_until[key] = now_u + self._failure_cooldown
+
+    def _clear_failure(self, key: str) -> None:
+        self._failure_until.pop(key, None)
 
     async def get_shadow_payload(
         self,
@@ -1565,20 +1581,28 @@ class DirectNwpShadowFeed:
                 )
                 if not nat_due and cached_nat is not None:
                     nat_data = cached_nat[1]
+                elif self._in_failure_cooldown(f"nat:{icao}", now_u):
+                    nat_data = cached_nat[1] if cached_nat is not None else {}
                 else:
                     try:
                         nat_data = await self._national_local.fetch_hourly(station) or {}
                     except Exception as exc:
                         logger.debug("DirectNwpShadowFeed national local failed for %s: %s", icao, exc)
-                        nat_data = cached_nat[1] if cached_nat is not None else {}
+                        nat_data = {}
                     if nat_data:
+                        self._clear_failure(f"nat:{icao}")
                         self._national_local_cache[icao] = (now_u, nat_data)
+                    else:
+                        self._mark_failure(f"nat:{icao}", now_u)
+                        nat_data = cached_nat[1] if cached_nat is not None else {}
                 if nat_data:
                     intl_payload["national_local_hourly"] = nat_data
 
             # Fleet-shared public direct feeds for EU/ASIA (ECMWF Open Data AIFS + DWD ICON-D2)
             if self._intl_direct_cache is not None and (now_u - self._intl_direct_cache[0]) < self._s3_ttl:
                 intl_probes = self._intl_direct_cache[1]
+            elif self._in_failure_cooldown("intl_probes", now_u):
+                intl_probes = self._intl_direct_cache[1] if self._intl_direct_cache is not None else {}
             else:
                 intl_probes = {}
                 try:
@@ -1594,15 +1618,22 @@ class DirectNwpShadowFeed:
                 except Exception as exc:
                     logger.debug("DirectNwpShadowFeed DWD ICON-D2 probe failed: %s", exc)
                 if intl_probes:
+                    self._clear_failure("intl_probes")
                     self._intl_direct_cache = (now_u, intl_probes)
+                else:
+                    self._mark_failure("intl_probes", now_u)
+                    intl_probes = self._intl_direct_cache[1] if self._intl_direct_cache is not None else {}
 
             if "ecmwf_aifs_direct_cycle" in intl_probes:
                 aifs_cyc = intl_probes["ecmwf_aifs_direct_cycle"]
                 intl_payload["ecmwf_aifs_direct_cycle"] = aifs_cyc
                 cyc_iso = aifs_cyc.get("cycle_init_utc") if isinstance(aifs_cyc, dict) else None
                 if self.enable_grib2_decode and isinstance(cyc_iso, str):
+                    aifs_fail_key = f"aifs_grib:{cyc_iso}"
                     if self._ecmwf_aifs_series_cache is not None and self._ecmwf_aifs_series_cache[0] == cyc_iso:
                         aifs_map = self._ecmwf_aifs_series_cache[1]
+                    elif self._in_failure_cooldown(aifs_fail_key, now_u):
+                        aifs_map = self._ecmwf_aifs_series_cache[1] if self._ecmwf_aifs_series_cache else {}
                     else:
                         intl_fleet = [s for s in STATION_CATALOG.values() if s.country.strip().upper() != "US"]
                         try:
@@ -1613,9 +1644,13 @@ class DirectNwpShadowFeed:
                             )
                         except Exception as exc:
                             logger.debug("DirectNwpShadowFeed ECMWF AIFS GRIB2 decode failed: %s", exc)
-                            aifs_map = self._ecmwf_aifs_series_cache[1] if self._ecmwf_aifs_series_cache else {}
+                            aifs_map = {}
                         if aifs_map:
+                            self._clear_failure(aifs_fail_key)
                             self._ecmwf_aifs_series_cache = (cyc_iso, aifs_map)
+                        else:
+                            self._mark_failure(aifs_fail_key, now_u)
+                            aifs_map = self._ecmwf_aifs_series_cache[1] if self._ecmwf_aifs_series_cache else {}
                     if icao in aifs_map:
                         intl_payload["ecmwf_aifs_direct_hourly"] = aifs_map[icao]
             if icao in ICON_D2_DOMAIN_STATIONS and "dwd_icon_d2_cycle" in intl_probes:
@@ -1623,8 +1658,11 @@ class DirectNwpShadowFeed:
                 intl_payload["dwd_icon_d2_cycle"] = dwd_cyc
                 dwd_cyc_iso = dwd_cyc.get("cycle_init_utc") if isinstance(dwd_cyc, dict) else None
                 if self.enable_grib2_decode and self.enable_icon_d2_eps_shadow and isinstance(dwd_cyc_iso, str):
+                    eps_fail_key = f"icon_d2_eps:{dwd_cyc_iso}"
                     if self._icon_d2_eps_cache is not None and self._icon_d2_eps_cache[0] == dwd_cyc_iso:
                         eps_map = self._icon_d2_eps_cache[1]
+                    elif self._in_failure_cooldown(eps_fail_key, now_u):
+                        eps_map = self._icon_d2_eps_cache[1] if self._icon_d2_eps_cache else {}
                     else:
                         d2_fleet = [
                             s for s in STATION_CATALOG.values() if s.icao.strip().upper() in ICON_D2_DOMAIN_STATIONS
@@ -1636,9 +1674,13 @@ class DirectNwpShadowFeed:
                             )
                         except Exception as exc:
                             logger.debug("DirectNwpShadowFeed DWD ICON-D2-EPS decode failed: %s", exc)
-                            eps_map = self._icon_d2_eps_cache[1] if self._icon_d2_eps_cache else {}
+                            eps_map = {}
                         if eps_map:
+                            self._clear_failure(eps_fail_key)
                             self._icon_d2_eps_cache = (dwd_cyc_iso, eps_map)
+                        else:
+                            self._mark_failure(eps_fail_key, now_u)
+                            eps_map = self._icon_d2_eps_cache[1] if self._icon_d2_eps_cache else {}
                     if icao in eps_map:
                         intl_payload["dwd_icon_d2_eps"] = eps_map[icao]
             return intl_payload
@@ -1657,22 +1699,34 @@ class DirectNwpShadowFeed:
             nws_data = cached_st[1]
             cached_mm = self._wfo_minmax_cache.get(icao)
             wfo_mm = cached_mm[1] if cached_mm is not None else {}
+        elif self._in_failure_cooldown(f"nws_hourly:{icao}", now_u):
+            nws_data = cached_st[1] if cached_st is not None else {}
+            cached_mm = self._wfo_minmax_cache.get(icao)
+            wfo_mm = cached_mm[1] if cached_mm is not None else {}
         else:
             try:
                 nws_data = await self._nws_hourly.fetch_hourly(station) or {}
             except Exception as exc:
                 logger.debug("DirectNwpShadowFeed NWS hourly failed for %s: %s", icao, exc)
-                nws_data = cached_st[1] if cached_st is not None else {}
+                nws_data = {}
             if nws_data:
                 self._station_cache[icao] = (now_u, nws_data)
             try:
                 wfo_mm = await self._nws_hourly.fetch_wfo_minmax(station) or {}
             except Exception as exc:
                 logger.debug("DirectNwpShadowFeed NWS WFO minmax failed for %s: %s", icao, exc)
-                cached_mm = self._wfo_minmax_cache.get(icao)
-                wfo_mm = cached_mm[1] if cached_mm is not None else {}
+                wfo_mm = {}
             if wfo_mm:
                 self._wfo_minmax_cache[icao] = (now_u, wfo_mm)
+            if not nws_data:
+                self._mark_failure(f"nws_hourly:{icao}", now_u)
+            else:
+                self._clear_failure(f"nws_hourly:{icao}")
+            if not nws_data and cached_st is not None:
+                nws_data = cached_st[1]
+            if not wfo_mm:
+                cached_mm = self._wfo_minmax_cache.get(icao)
+                wfo_mm = cached_mm[1] if cached_mm is not None else {}
         if nws_data:
             payload["nws_gridpoints_hourly"] = nws_data
         if wfo_mm:
@@ -1681,6 +1735,8 @@ class DirectNwpShadowFeed:
         # Fleet-shared NOAA S3 cycle probes (1 probe serves all US stations)
         if self._s3_cache is not None and (now_u - self._s3_cache[0]) < self._s3_ttl:
             s3_data = self._s3_cache[1]
+        elif self._in_failure_cooldown("s3_probes", now_u):
+            s3_data = self._s3_cache[1] if self._s3_cache is not None else {}
         else:
             s3_data = {}
             for model_name in ("hrrr", "hrrr_subh", "nbm"):
@@ -1692,7 +1748,11 @@ class DirectNwpShadowFeed:
                 if res is not None:
                     s3_data[f"{model_name}_s3_cycle"] = res
             if s3_data:
+                self._clear_failure("s3_probes")
                 self._s3_cache = (now_u, s3_data)
+            else:
+                self._mark_failure("s3_probes", now_u)
+                s3_data = self._s3_cache[1] if self._s3_cache is not None else {}
         if s3_data:
             payload.update(s3_data)
             if self.enable_grib2_decode:
@@ -1706,9 +1766,12 @@ class DirectNwpShadowFeed:
                     cyc_iso = cyc_info.get("cycle_init_utc") if isinstance(cyc_info, dict) else None
                     if not isinstance(cyc_iso, str):
                         continue
+                    grib_fail_key = f"s3_grib:{m_name}:{cyc_iso}"
                     cached_g = self._grib_hourly_cache.get(m_name)
                     if cached_g is not None and cached_g[0] == cyc_iso:
                         station_map = cached_g[1]
+                    elif self._in_failure_cooldown(grib_fail_key, now_u):
+                        station_map = cached_g[1] if cached_g is not None else {}
                     else:
                         try:
                             station_map = await self._s3_grib.fetch_cycle_hourly_temps(
@@ -1719,9 +1782,13 @@ class DirectNwpShadowFeed:
                             )
                         except Exception as exc:
                             logger.debug("DirectNwpShadowFeed GRIB2 decode %s failed: %s", m_name, exc)
-                            station_map = cached_g[1] if cached_g is not None else {}
+                            station_map = {}
                         if station_map:
+                            self._clear_failure(grib_fail_key)
                             self._grib_hourly_cache[m_name] = (cyc_iso, station_map)
+                        else:
+                            self._mark_failure(grib_fail_key, now_u)
+                            station_map = cached_g[1] if cached_g is not None else {}
                     st_series = station_map.get(icao)
                     if st_series:
                         payload[payload_key] = st_series

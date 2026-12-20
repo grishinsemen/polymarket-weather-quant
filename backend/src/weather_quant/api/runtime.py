@@ -63,6 +63,9 @@ class AutonomousRuntime:
         metar_poll_interval_seconds: int = 20,
         ws_reaction_cooldown_seconds: float = 2.0,
         hist_ensembles_refresh_minutes: int = 120,
+        orderbook_archive_interval_seconds: int = 60,
+        prediction_save_min_delta: float = 0.005,
+        prediction_save_heartbeat_minutes: int = 60,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -74,8 +77,12 @@ class AutonomousRuntime:
         self.metar_poll_interval_seconds = max(0, int(metar_poll_interval_seconds))
         self.ws_reaction_cooldown_seconds = max(0.0, float(ws_reaction_cooldown_seconds))
         self.hist_ensembles_refresh_minutes = max(1, int(hist_ensembles_refresh_minutes))
+        self.orderbook_archive_interval_seconds = max(0, int(orderbook_archive_interval_seconds))
+        self.prediction_save_min_delta = max(0.0, float(prediction_save_min_delta))
+        self.prediction_save_heartbeat_minutes = max(1, int(prediction_save_heartbeat_minutes))
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
+        self._orderbook_archive_task: asyncio.Task[None] | None = None
         self._pending_ws_event_ids: dict[str, None] = {}
         self._ws_drain_task: asyncio.Task[None] | None = None
         self._priority_waiters: int = 0
@@ -416,6 +423,74 @@ class AutonomousRuntime:
         )
         return {icao for icao, _ in ordered[: self.max_ensemble_fetches_per_cycle]}
 
+    async def _maybe_save_prob_snapshot(
+        self,
+        db: Database,
+        prob_snap: Any,
+        now_utc: datetime,
+    ) -> bool:
+        """Persist EventProbabilitySnapshot only on material drift, impossibility flip, or heartbeat."""
+        prob_sig = tuple(
+            (b.bucket_id, float(b.fair_probability), bool(b.is_impossible))
+            for b in prob_snap.buckets
+        )
+        sig_key = (prob_snap.event_id, prob_snap.model_version)
+        prev_saved = self._last_saved_prob_sig.get(sig_key)
+        should_save = prev_saved is None
+        if not should_save and prev_saved is not None:
+            prev_sig, prev_ts = prev_saved
+            if (now_utc - prev_ts) >= timedelta(minutes=self.prediction_save_heartbeat_minutes):
+                should_save = True
+            elif len(prev_sig) != len(prob_sig):
+                should_save = True
+            else:
+                min_delta = self.prediction_save_min_delta
+                for (p_bid, p_prob, p_imp), (c_bid, c_prob, c_imp) in zip(prev_sig, prob_sig):
+                    if p_bid != c_bid or p_imp != c_imp or abs(c_prob - p_prob) >= min_delta:
+                        should_save = True
+                        break
+        if should_save:
+            await save_event_probability_snapshot(db, prob_snap)
+            self._last_saved_prob_sig[sig_key] = (prob_sig, now_utc)
+            return True
+        return False
+
+    async def archive_orderbooks_once(self) -> int:
+        """Flush current in-memory CLOB orderbook snapshots to Parquet without blocking on _cycle_lock."""
+        clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+        now_utc = ensure_utc(clock.now())
+        events = list(self._reactive_events_by_id.values())
+        if not events:
+            db: Database = self.app.state.db
+            events = await db.list_weather_events(active_only=True)
+        if not events:
+            return 0
+        strategy_engine = getattr(self.app.state, "strategy_engine", None)
+        stale_threshold = (
+            strategy_engine.manifest.stale_feed_seconds
+            if strategy_engine is not None and hasattr(strategy_engine, "manifest")
+            else 30
+        )
+        stream = self._get_clob_stream()
+        book_snapshots = [
+            snap
+            for event in events
+            for bucket in event.buckets
+            if (
+                snap := stream.get_snapshot(
+                    bucket.token_id,
+                    now=now_utc,
+                    stale_threshold_seconds=stale_threshold,
+                )
+            )
+            is not None
+        ]
+        if not book_snapshots:
+            return 0
+        archive = self._get_archive_store()
+        await archive.awrite_orderbook_snapshots(book_snapshots)
+        return len(book_snapshots)
+
     async def _ensure_event_ensemble(
         self,
         event: WeatherEvent,
@@ -429,6 +504,7 @@ class AutonomousRuntime:
         station_active_dates: list[Any] | None = None,
         active_events: list[WeatherEvent] | None = None,
         allow_network_fetch: bool = True,
+        allow_enrichment: bool = True,
         inter_fetch_delay_seconds: float = 0.0,
     ) -> EnsembleSnapshot | None:
         icao = event.station.icao.upper()
@@ -448,24 +524,28 @@ class AutonomousRuntime:
                     if cached.event_id == event.event_id
                     else cached.model_copy(update={"event_id": event.event_id})
                 )
-                if mos_hub is not None:
-                    event_snap = await mos_hub.enrich_ensemble_for_dates(
-                        event_snap,
-                        event.station,
-                        target_dates,
-                        primary_date=event.local_date,
-                    )
-                    self._ensemble_cache[icao] = event_snap
-                if shadow_hub is not None:
-                    event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
-                    self._ensemble_cache[icao] = event_snap
-                if direct_nwp_feed is not None:
-                    direct_payload = await direct_nwp_feed.get_shadow_payload(event.station)
-                    if direct_payload:
-                        merged_meta = dict(event_snap.metadata or {})
-                        merged_meta["direct_nwp"] = direct_payload
-                        event_snap = event_snap.model_copy(update={"metadata": merged_meta})
+                if allow_enrichment:
+                    if mos_hub is not None:
+                        event_snap = await mos_hub.enrich_ensemble_for_dates(
+                            event_snap,
+                            event.station,
+                            target_dates,
+                            primary_date=event.local_date,
+                        )
                         self._ensemble_cache[icao] = event_snap
+                    if shadow_hub is not None:
+                        event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
+                        self._ensemble_cache[icao] = event_snap
+                    if direct_nwp_feed is not None:
+                        direct_payload = await direct_nwp_feed.get_shadow_payload(
+                            event.station,
+                            active_events=active_events or (),
+                        )
+                        if direct_payload:
+                            merged_meta = dict(event_snap.metadata or {})
+                            merged_meta["direct_nwp"] = direct_payload
+                            event_snap = event_snap.model_copy(update={"metadata": merged_meta})
+                            self._ensemble_cache[icao] = event_snap
                 new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 shadow_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
                 if shadow_updated:
@@ -489,7 +569,7 @@ class AutonomousRuntime:
                 if cached is not None and cached.event_id != event.event_id
                 else cached
             )
-            if fallback is not None:
+            if fallback is not None and allow_enrichment:
                 prev_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
                 if mos_hub is not None:
                     fallback = await mos_hub.enrich_ensemble_for_dates(
@@ -524,21 +604,25 @@ class AutonomousRuntime:
                 local_date=None,
             )
             self._ensemble_consecutive_429s = 0
-            if mos_hub is not None:
-                snap = await mos_hub.enrich_ensemble_for_dates(
-                    snap,
-                    event.station,
-                    target_dates,
-                    primary_date=event.local_date,
-                )
-            if shadow_hub is not None:
-                snap = await shadow_hub.enrich_ensemble(snap, event.station)
-            if direct_nwp_feed is not None:
-                direct_payload = await direct_nwp_feed.get_shadow_payload(event.station)
-                if direct_payload:
-                    merged_meta = dict(snap.metadata or {})
-                    merged_meta["direct_nwp"] = direct_payload
-                    snap = snap.model_copy(update={"metadata": merged_meta})
+            if allow_enrichment:
+                if mos_hub is not None:
+                    snap = await mos_hub.enrich_ensemble_for_dates(
+                        snap,
+                        event.station,
+                        target_dates,
+                        primary_date=event.local_date,
+                    )
+                if shadow_hub is not None:
+                    snap = await shadow_hub.enrich_ensemble(snap, event.station)
+                if direct_nwp_feed is not None:
+                    direct_payload = await direct_nwp_feed.get_shadow_payload(
+                        event.station,
+                        active_events=active_events or (),
+                    )
+                    if direct_payload:
+                        merged_meta = dict(snap.metadata or {})
+                        merged_meta["direct_nwp"] = direct_payload
+                        snap = snap.model_copy(update={"metadata": merged_meta})
             self._ensemble_cache[icao] = snap
             self._archived_ensemble_keys.add(
                 (icao, ensure_utc(snap.fetched_at_utc).isoformat())
@@ -666,21 +750,22 @@ class AutonomousRuntime:
 
             await radar.broadcast_live_tick(0.0)
 
-            book_snapshots = [
-                snap
-                for event in events
-                for bucket in event.buckets
-                if (
-                    snap := stream.get_snapshot(
-                        bucket.token_id,
-                        now=now_utc,
-                        stale_threshold_seconds=stale_threshold,
+            if self._orderbook_archive_task is None or self._orderbook_archive_task.done():
+                book_snapshots = [
+                    snap
+                    for event in events
+                    for bucket in event.buckets
+                    if (
+                        snap := stream.get_snapshot(
+                            bucket.token_id,
+                            now=now_utc,
+                            stale_threshold_seconds=stale_threshold,
+                        )
                     )
-                )
-                is not None
-            ]
-            if book_snapshots:
-                await archive.awrite_orderbook_snapshots(book_snapshots)
+                    is not None
+                ]
+                if book_snapshots:
+                    await archive.awrite_orderbook_snapshots(book_snapshots)
 
             # 3. Ensembles + Fair Probability (MOS when active & covered, else 3-layer baseline)
             await self._warm_ensemble_cache(archive, now_utc)
@@ -704,6 +789,9 @@ class AutonomousRuntime:
             direct_nwp_feed = self._get_direct_nwp_shadow_feed()
 
             # Build per-event station bias and cross-station hierarchical global bias pool by polarity
+            hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
+            for _snap in hist_ensembles:
+                hist_by_icao.setdefault(_snap.station_icao.strip().upper(), []).append(_snap)
             event_metars_cache: dict[str, list[MetarObservation]] = {}
             station_bias_by_event: dict[str, list[DailyBiasObservation]] = {}
             global_bias_by_polarity: dict[Polarity, list[DailyBiasObservation]] = {
@@ -720,7 +808,7 @@ class AutonomousRuntime:
                 s_bias = self._build_station_bias_obs(
                     prob_engine,
                     event,
-                    hist_ensembles,
+                    hist_by_icao.get(icao, ()),
                     event_metars_cache[icao],
                     now_utc,
                 )
@@ -738,6 +826,7 @@ class AutonomousRuntime:
                     active_dates_by_icao.setdefault(ev.station.icao.upper(), []).append(ev.local_date)
 
             due_ensemble_icaos = self._select_due_ensemble_stations(active_events, now_utc)
+            enriched_icaos: set[str] = set()
             fetched_network_count = 0
 
             for event in events:
@@ -745,6 +834,7 @@ class AutonomousRuntime:
                     continue
                 ev_icao = event.station.icao.upper()
                 can_fetch_here = ev_icao in due_ensemble_icaos
+                can_enrich_here = ev_icao not in enriched_icaos
                 delay_sec = 0.25 if (can_fetch_here and fetched_network_count > 0 and isinstance(clock, SystemClock)) else 0.0
                 prev_cached = self._ensemble_cache.get(ev_icao)
                 ensemble = await self._ensure_event_ensemble(
@@ -758,8 +848,11 @@ class AutonomousRuntime:
                     station_active_dates=active_dates_by_icao.get(ev_icao),
                     active_events=active_events,
                     allow_network_fetch=can_fetch_here,
+                    allow_enrichment=can_enrich_here,
                     inter_fetch_delay_seconds=delay_sec,
                 )
+                if can_enrich_here:
+                    enriched_icaos.add(ev_icao)
                 if can_fetch_here:
                     due_ensemble_icaos.discard(ev_icao)
                     if ensemble is not None and ensemble is not prev_cached:
@@ -798,20 +891,7 @@ class AutonomousRuntime:
                         exc,
                     )
                     continue
-                prob_sig = tuple(
-                    (b.bucket_id, round(float(b.fair_probability), 4), bool(b.is_impossible))
-                    for b in prob_snap.buckets
-                )
-                sig_key = (event.event_id, prob_snap.model_version)
-                prev_saved = self._last_saved_prob_sig.get(sig_key)
-                should_save = (
-                    prev_saved is None
-                    or prev_saved[0] != prob_sig
-                    or (now_utc - prev_saved[1]) >= timedelta(minutes=15)
-                )
-                if should_save:
-                    await save_event_probability_snapshot(db, prob_snap)
-                    self._last_saved_prob_sig[sig_key] = (prob_sig, now_utc)
+                await self._maybe_save_prob_snapshot(db, prob_snap, now_utc)
                 probs_computed += 1
 
             # 3b. Settle expired live positions whose local settlement day has closed
@@ -844,15 +924,31 @@ class AutonomousRuntime:
                         logger.info("Auto-settled %d expired live position(s)", settled_count)
 
             # 4. Strategy cycle + PaperExecutor + Telegram signal alerts
+            # Evaluate only live/future events plus any expired event that still has an open position or resting order
+            # (avoids iterating over 1,400+ historical events and bloating strategy_audit_log with PRE_SETTLEMENT_CUTOFF).
+            remaining_open_ids = (
+                {p.event_id for p in await strategy_engine.store.list_positions(status="OPEN")}
+                | {o.event_id for o in await strategy_engine.store.list_resting_orders()}
+                if settled_count > 0
+                else open_event_ids
+            )
+            active_event_ids = {ev.event_id for ev in active_events}
+            strategy_events = list(active_events)
+            missing_open_ids = remaining_open_ids - active_event_ids
+            if missing_open_ids:
+                by_id = {ev.event_id: ev for ev in events}
+                for ev_id in sorted(missing_open_ids):
+                    if ev_id in by_id:
+                        strategy_events.append(by_id[ev_id])
             tick_results = await strategy_engine.run_cycle(
-                events,
+                strategy_events,
                 stream,
                 latest_metars=latest_metars,
                 model_version=active_mv,
                 speci_alerts=getattr(radar, "latest_speci_alerts", None),
             )
-            signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, events, bot)
-            await self._refresh_reactive_watch_state(events, strategy_engine)
+            signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
+            await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
 
             # 5. Once-per-UTC-day lossless compaction of completed prior Parquet days & SQLite noise hygiene
             today_str = now_utc.date().isoformat()
@@ -1110,6 +1206,10 @@ class AutonomousRuntime:
 
             reacted_results: list[Any] = []
             station_metars_cache: dict[str, list[MetarObservation]] = {}
+            hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
+            for _snap in hist_ensembles:
+                hist_by_icao.setdefault(_snap.station_icao.strip().upper(), []).append(_snap)
+            enriched_icaos: set[str] = set()
             for event in affected_events:
                 icao = event.station.icao.upper()
                 if icao not in station_metars_cache:
@@ -1117,6 +1217,7 @@ class AutonomousRuntime:
                 intraday_metars = station_metars_cache[icao]
                 prob_snap = None
                 if icao in new_routine_icaos:
+                    can_enrich_here = icao not in enriched_icaos
                     ensemble = await self._ensure_event_ensemble(
                         event,
                         fetcher,
@@ -1128,12 +1229,15 @@ class AutonomousRuntime:
                         station_active_dates=active_dates_by_icao.get(icao),
                         active_events=active_events,
                         allow_network_fetch=False,
+                        allow_enrichment=can_enrich_here,
                     )
+                    if can_enrich_here:
+                        enriched_icaos.add(icao)
                     if ensemble is not None:
                         s_bias = self._build_station_bias_obs(
                             prob_engine,
                             event,
-                            hist_ensembles,
+                            hist_by_icao.get(icao, ()),
                             intraday_metars,
                             now_utc,
                         )
@@ -1158,7 +1262,7 @@ class AutonomousRuntime:
                                     model_version=active_mv,
                                     global_bias_obs=self._global_bias_by_polarity_cache.get(event.polarity, ()),
                                 )
-                            await save_event_probability_snapshot(db, prob_snap)
+                            await self._maybe_save_prob_snapshot(db, prob_snap, now_utc)
                         except (ValueError, ZoneInfoNotFoundError):
                             prob_snap = None
 
@@ -1206,6 +1310,12 @@ class AutonomousRuntime:
             self._task = asyncio.create_task(self._loop(interval_seconds))
         if self.metar_poll_interval_seconds > 0 and (self._metar_task is None or self._metar_task.done()):
             self._metar_task = asyncio.create_task(self._metar_loop(self.metar_poll_interval_seconds))
+        if self.orderbook_archive_interval_seconds > 0 and (
+            self._orderbook_archive_task is None or self._orderbook_archive_task.done()
+        ):
+            self._orderbook_archive_task = asyncio.create_task(
+                self._orderbook_archive_loop(self.orderbook_archive_interval_seconds)
+            )
         if not self._ws_callback_attached:
             stream = getattr(self.app.state, "clob_stream", None)
             add_cb = getattr(stream, "add_snapshot_callback", None)
@@ -1214,7 +1324,7 @@ class AutonomousRuntime:
                 self._ws_callback_attached = True
 
     async def stop(self) -> None:
-        for task_attr in ("_task", "_metar_task"):
+        for task_attr in ("_task", "_metar_task", "_orderbook_archive_task"):
             task = getattr(self, task_attr, None)
             if task is not None and not task.done():
                 task.cancel()
@@ -1253,3 +1363,13 @@ class AutonomousRuntime:
                 raise
             except Exception:
                 logger.exception("AutonomousRuntime METAR/SPECI reactive poll failed")
+
+    async def _orderbook_archive_loop(self, interval_seconds: int) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self.archive_orderbooks_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("AutonomousRuntime orderbook Parquet snapshot loop failed")

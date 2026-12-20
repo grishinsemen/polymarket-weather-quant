@@ -260,6 +260,8 @@ class Database:
                 ON positions(status, event_id);
             CREATE INDEX IF NOT EXISTS idx_fills_event_bucket_side
                 ON fills(event_id, bucket_id, side, outcome_side, filled_at_utc);
+            CREATE INDEX IF NOT EXISTS idx_signals_event_bucket_side_ts
+                ON signals(event_id, bucket_id, side, outcome_side, created_at_utc DESC);
             """
         )
 
