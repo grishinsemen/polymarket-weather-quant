@@ -435,10 +435,14 @@ class StrategyParams(BaseModel):
     cheap_flb_max_hours_to_peak: float = 12.0
     cheap_flb_min_edge: float = 0.08
     # Patch B: BUY NO market-mode distance guard, center disagreement gate & premarket μ-anchoring (all default None)
+    forbid_lowest_buy_no: bool = False
     min_buy_no_dist_from_market_mode_by_segment: dict[str, int] | None = None
     max_buy_no_center_disagreement_c_by_segment: dict[str, float] | None = None
     buy_no_market_center_anchor_by_segment: dict[str, float] | None = None
     buy_no_market_center_anchor_nu: float = 6.0
+    # V6.5.0 exit control flags (opt-in, default False to keep v6.3.4b unchanged)
+    disable_profit_take: bool = False
+    disable_early_exit: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -1287,6 +1291,47 @@ def v6_3_4b_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) 
                 "with premarket FLB BUY NO cap 0.88 for outer flanks"
             ),
         }
+    )
+
+
+def v6_5_0_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.0 ``kelly-multi-strict-v6.5.0``: V6.3.4b + no_tp, symF4 (US/EU LOWEST dist>=2) & 70-84c BUY NO band."""
+    base_cfg = dict(v6_3_4b_multi_kelly_strict_manifest(created_at_utc).config_json)
+    return StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.5.0",
+        description=(
+            "V6.5.0 No-TP + SymF4 + 70-84c Maker: V6.3.4b (40% reserve, LIVE 30s stale limit) + "
+            "disable_profit_take=True (keeps EARLY_EXIT), BUY NO price corridor [0.70, 0.84] across premarket & intraday, "
+            "and symmetric US/EU LOWEST market-mode distance guard (dist>=2)"
+        ),
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30,
+        cutoff_minutes_before_settlement=30,
+        config_json={
+            **base_cfg,
+            "disable_profit_take": True,
+            "disable_early_exit": False,
+            "min_buy_no_price": 0.70,
+            "max_buy_no_price": 0.84,
+            "premarket_flb_max_buy_no_price": 0.84,
+            "min_buy_no_dist_from_market_mode_by_segment": {
+                "US_HIGHEST": 2,
+                "EU_HIGHEST": 2,
+                "US_LOWEST": 2,
+                "EU_LOWEST": 2,
+                "OTHER_INTL_HIGHEST": 1,
+                "OTHER_INTL_LOWEST": 1,
+                "LOWEST": 1,
+            },
+        },
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
     )
 
 
@@ -2873,9 +2918,13 @@ class StrategyEngine:
     def _lookup_segment_value(
         mapping: Mapping[str, Any] | None,
         segment_key: str,
+        *,
+        region_segment_key: str | None = None,
     ) -> Any:
         if not mapping:
             return None
+        if region_segment_key is not None and region_segment_key in mapping:
+            return mapping[region_segment_key]
         if segment_key in mapping:
             return mapping[segment_key]
         return mapping.get("ALL")
@@ -2902,14 +2951,31 @@ class StrategyEngine:
             return {}
 
         seg_key = self._event_segment_key(event)
+        reg_seg_key: str | None = None
+        if event.polarity == Polarity.LOWEST:
+            reg = region_of_station(event.station)
+            if reg == "US":
+                reg_seg_key = "US_LOWEST"
+            elif reg == "EU":
+                reg_seg_key = "EU_LOWEST"
+            else:
+                reg_seg_key = "OTHER_INTL_LOWEST"
         req_dist_raw = self._lookup_segment_value(
-            self.params.min_buy_no_dist_from_market_mode_by_segment, seg_key
+            self.params.min_buy_no_dist_from_market_mode_by_segment,
+            seg_key,
+            region_segment_key=reg_seg_key,
         )
         max_gap_raw = self._lookup_segment_value(
-            self.params.max_buy_no_center_disagreement_c_by_segment, seg_key
+            self.params.max_buy_no_center_disagreement_c_by_segment,
+            seg_key,
+            region_segment_key=reg_seg_key,
         )
         anchor_alpha_raw = (
-            self._lookup_segment_value(self.params.buy_no_market_center_anchor_by_segment, seg_key)
+            self._lookup_segment_value(
+                self.params.buy_no_market_center_anchor_by_segment,
+                seg_key,
+                region_segment_key=reg_seg_key,
+            )
             if not intraday
             else None
         )
@@ -3679,7 +3745,11 @@ class StrategyEngine:
                         if abs(mu_m_e - mu_k_e) > max_gap_e + _EPS:
                             center_gap_blocked = True
 
-                if intraday and self.params.forbid_intraday_buy_no:
+                if self.params.forbid_lowest_buy_no and event.polarity == Polarity.LOWEST:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = "LOWEST_BUY_NO_DISABLED"
+                        skip_detail = {"polarity": event.polarity.value}
+                elif intraday and self.params.forbid_intraday_buy_no:
                     if not bucket_cands and skip_reason is None:
                         skip_reason = R_INTRADAY_NO_GUARD
                         skip_detail = {"phase": PHASE_INTRADAY}
@@ -4402,12 +4472,17 @@ class StrategyEngine:
                 local_hr_ex = local_dt_ex.hour + local_dt_ex.minute / 60.0
                 if local_hr_ex < self.params.early_exit_min_local_hour_highest - _EPS:
                     early_exit_time_ok = False
-        if early_exit_time_ok and metar_fresh and (
-            (
-                (entry_fair - fair) >= self.params.erosion_threshold - _EPS
-                and residual < self.manifest.min_edge - _EPS
+        if (
+            not self.params.disable_early_exit
+            and early_exit_time_ok
+            and metar_fresh
+            and (
+                (
+                    (entry_fair - fair) >= self.params.erosion_threshold - _EPS
+                    and residual < self.manifest.min_edge - _EPS
+                )
+                or fair_below_market
             )
-            or fair_below_market
         ):
             reasons = [R_EARLY_EXIT]
             exit_limit = passive_sell
@@ -4418,12 +4493,12 @@ class StrategyEngine:
                 floored = clamp_order_price(min(max(exit_limit, fair_floor), 1.0 - tick), tick)
                 if floored is not None:
                     exit_limit = floored
-        elif self.params.enable_dynamic_take_profit:
+        elif not self.params.disable_profit_take and self.params.enable_dynamic_take_profit:
             tp_limit = self._dynamic_take_profit_limit(book, pos.avg_entry_price, fair)
             if tp_limit is not None:
                 reasons = [R_DYNAMIC_TAKE_PROFIT]
                 exit_limit = tp_limit
-        else:
+        elif not self.params.disable_profit_take:
             fee_per_share = (
                 await self.store.entry_fee_per_share(
                     pos.event_id, pos.bucket_id, outcome_side=pos.outcome_side

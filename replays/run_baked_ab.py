@@ -49,7 +49,9 @@ from weather_quant.strategy.engine import (
     StrategyParams,
     default_strategy_manifest,
     v6_3_4_multi_kelly_strict_manifest,
+    v6_3_4b_multi_kelly_strict_manifest,
     v6_3_multi_kelly_strict_manifest,
+    v6_5_0_multi_kelly_strict_manifest,
 )
 
 PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -111,6 +113,8 @@ async def _load_model_and_strategy_readonly(
                     default_strategy_manifest(),
                     v6_3_multi_kelly_strict_manifest(),
                     v6_3_4_multi_kelly_strict_manifest(),
+                    v6_3_4b_multi_kelly_strict_manifest(),
+                    v6_5_0_multi_kelly_strict_manifest(),
                 )
             }
             strat_rec = builtins.get(strategy_version)
@@ -257,6 +261,13 @@ def main() -> int:
     parser.add_argument("--strategy", required=True, help="Base strategy version from DB or builtins.")
     parser.add_argument("--variants", help="JSON file with list of {name, overrides} objects.")
     parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="base_vs_no_tp", help="Built-in variant matrix.")
+    parser.add_argument(
+        "--stale-feed-seconds",
+        type=float,
+        default=900.0,
+        help="Replay-only stale_feed_seconds override (default 900 to match unified Dec Parquet archive cadence; "
+        "pass 0 to keep the strategy manifest value without altering LIVE 30s).",
+    )
     parser.add_argument("--eval-premarket", action="store_true", help="Compute Contour 1 premarket market slice (slower).")
     parser.add_argument("--skip-config-hash", action="store_true", help="Skip SHA-256 model config hash check.")
     parser.add_argument("--out", help="Optional path to save JSON report.")
@@ -296,10 +307,13 @@ def main() -> int:
     model_rec, base_strat = asyncio.run(
         _load_model_and_strategy_readonly(Path(args.db), args.model, args.strategy)
     )
-    variants = [
-        (str(spec["name"]), _build_variant_manifest(str(spec["name"]), base_strat, dict(spec.get("overrides") or {})))
-        for spec in variant_specs
-    ]
+    variants = []
+    for spec in variant_specs:
+        ov = dict(spec.get("overrides") or {})
+        if args.stale_feed_seconds and args.stale_feed_seconds > 0 and "stale_feed_seconds" not in ov:
+            ov["stale_feed_seconds"] = float(args.stale_feed_seconds)
+        variants.append((str(spec["name"]), _build_variant_manifest(str(spec["name"]), base_strat, ov)))
+    eff_stale_label = f"{args.stale_feed_seconds:g}s" if args.stale_feed_seconds and args.stale_feed_seconds > 0 else f"manifest({base_strat.stale_feed_seconds}s)"
 
     # 2) Existing segments: ensure this model's probability layer is present, fresh and complete.
     single_probs: Any | None = None
@@ -404,7 +418,7 @@ def main() -> int:
 
     total_s = time.perf_counter() - t_all
     print("\n" + "=" * 108)
-    print(f"BAKED A/B SUMMARY | model={model_rec.model_version} | base={base_strat.strategy_version} | bundles={len(bundle_dirs)} | wall={total_s:.1f}s")
+    print(f"BAKED A/B SUMMARY | model={model_rec.model_version} | base={base_strat.strategy_version} | stale={eff_stale_label} | bundles={len(bundle_dirs)} | wall={total_s:.1f}s")
     print("=" * 108)
     print(f"{'Variant':<18} {'RawPnL':>9} {'Settled':>9} {'MaxDD':>8} {'Ret/DD':>7} {'Sharpe':>7} {'Buys':>5} {'Sells':>5} {'WR%':>6} {'MkCLV30':>8} {'Fill%':>6} {'Time':>6}")
     print("-" * 108)
@@ -444,6 +458,7 @@ def main() -> int:
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "model_version": model_rec.model_version,
             "base_strategy_version": base_strat.strategy_version,
+            "stale_feed_seconds": eff_stale_label,
             "bundles": [p.name for p in bundle_dirs],
             "total_wall_s": round(total_s, 2),
             "summary": summary_rows,

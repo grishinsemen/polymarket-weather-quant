@@ -20,7 +20,8 @@ Polymarket Daily Weather Quant Engine & Pro Terminal (`backend/` Python 3.11 + F
   2. Only the brain is missing: add it with `replays/bake_bundle.py --bundles <dir> --add-model <model>` (orderbook layers stay untouched).
   3. A segment is missing: bake it with `replays/bake_bundle.py --start ... --end ... --models <model>`.
   4. Shortcut: `run_baked_ab.py --auto-bake` (with `--bundles` or `--start/--end`) does steps 1–3 itself.
-  5. After any change to the replay engine, strategy engine or executor, re-check parity (`backend/tests/test_44_baked_replay_parity.py`).
+  5. Replay-only freshness: `run_baked_ab.py` defaults to `--stale-feed-seconds 900.0` (matches the unified Dec Parquet archive cadence for `dec2_17` / `dec19`; pass `0` to keep the manifest `30s`, or `180` for `dec2_7` standalone). Starting `2026-12-22+`, clean ~60–67s Parquet cadence allows testing stricter replay thresholds. LIVE WebSocket stays `30s`; never compare runs with different `stale_feed_seconds`.
+  6. After any change to the replay engine, strategy engine or executor, re-check parity (`backend/tests/test_44_baked_replay_parity.py`).
 
 ## Non-Negotiable Domain Guardrails
 
