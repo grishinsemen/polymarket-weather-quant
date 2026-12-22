@@ -6,10 +6,12 @@ import asyncio
 import gc
 import hashlib
 import logging
+import math
+import os
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -22,6 +24,7 @@ from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, Orde
 from weather_quant.feeds.direct_nwp import DirectNwpShadowFeed, should_refresh_station_ensemble
 from weather_quant.feeds.hub import ExternalMosFeedHub, apply_date_mos_anchors
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
+from weather_quant.feeds.weathernext import WeatherNextGeeShadowFeed
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
 from weather_quant.probability.engine import (
     DailyBiasObservation,
@@ -47,6 +50,139 @@ def _ensemble_covers_event_date(snap: EnsembleSnapshot, event: WeatherEvent) -> 
     return ensemble_covers_local_date(snap, event.local_date, event.station.timezone)
 
 
+def _parse_iso_utc_safe(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    txt = raw.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _extract_intraday_lead_temp_c(meta: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(meta, Mapping):
+        return None
+    dnwp = meta.get("direct_nwp")
+    if not isinstance(dnwp, Mapping):
+        return None
+    lead = dnwp.get("intraday_lead_0p1c")
+    if not isinstance(lead, Mapping):
+        return None
+    raw_t = lead.get("temp_c")
+    if raw_t is None:
+        return None
+    try:
+        val = float(raw_t)
+    except (TypeError, ValueError):
+        return None
+    return round(val, 2) if math.isfinite(val) else None
+
+
+def _dnwp_entry_cycle_stamp(entry: Any) -> Any:
+    if not isinstance(entry, Mapping):
+        return None
+    for ts_key in ("cycle_init_utc", "updated_at_utc", "update_time_utc", "generated_at_utc"):
+        val = entry.get(ts_key)
+        if isinstance(val, str) and val:
+            return (ts_key, val)
+    ts_head = tuple((entry.get("hourly_timestamps_utc") or ())[:2])
+    vals_head = tuple(
+        round(float(x), 3)
+        for x in (entry.get("hourly_c") or ())[:6]
+        if isinstance(x, (int, float)) and math.isfinite(float(x))
+    )
+    max_by_d = entry.get("max_c_by_date")
+    min_by_d = entry.get("min_c_by_date")
+    max_t = (
+        tuple(
+            sorted(
+                (str(k), round(float(v), 3))
+                for k, v in max_by_d.items()
+                if isinstance(v, (int, float)) and math.isfinite(float(v))
+            )
+        )
+        if isinstance(max_by_d, Mapping)
+        else ()
+    )
+    min_t = (
+        tuple(
+            sorted(
+                (str(k), round(float(v), 3))
+                for k, v in min_by_d.items()
+                if isinstance(v, (int, float)) and math.isfinite(float(v))
+            )
+        )
+        if isinstance(min_by_d, Mapping)
+        else ()
+    )
+    return (ts_head, vals_head, max_t, min_t)
+
+
+def _compute_enrichment_core_sig(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
+    """Compute cycle/value dedupe signature for shadow enrichment (ignores fetched_at_utc & 5m intraday_lead)."""
+    if not isinstance(meta, Mapping):
+        return (None, None, (), ())
+    sh = meta.get("shadow_models")
+    sh_ts = str(sh.get("fetched_at_utc")) if isinstance(sh, Mapping) and sh.get("fetched_at_utc") else None
+
+    wn3 = meta.get("weathernext3_gee")
+    wn3_sig = (
+        (
+            str(wn3.get("collection_id") or ""),
+            str(wn3.get("init_time_utc") or ""),
+            str(wn3.get("ingestion_time_utc") or ""),
+        )
+        if isinstance(wn3, Mapping) and wn3
+        else None
+    )
+
+    mos_s_items: list[tuple[str, tuple[tuple[str, float], ...]]] = []
+    by_date = meta.get("mos_anchors_by_date")
+    if isinstance(by_date, Mapping):
+        for d_str in sorted(by_date.keys()):
+            amap = by_date.get(d_str)
+            if isinstance(amap, Mapping):
+                s_pairs = tuple(
+                    sorted(
+                        (str(ak), round(float(av), 3))
+                        for ak, av in amap.items()
+                        if str(ak).startswith("mosmix_s_")
+                        and isinstance(av, (int, float))
+                        and math.isfinite(float(av))
+                    )
+                )
+                if s_pairs:
+                    mos_s_items.append((str(d_str), s_pairs))
+    if not mos_s_items:
+        top_s = tuple(
+            sorted(
+                (str(ak), round(float(av), 3))
+                for ak, av in meta.items()
+                if str(ak).startswith("mosmix_s_")
+                and isinstance(av, (int, float))
+                and math.isfinite(float(av))
+            )
+        )
+        if top_s:
+            mos_s_items.append(("_top", top_s))
+
+    dnwp = meta.get("direct_nwp")
+    dnwp_items: list[tuple[str, Any]] = []
+    if isinstance(dnwp, Mapping):
+        for dk in sorted(dnwp.keys()):
+            if dk == "intraday_lead_0p1c":
+                continue
+            stamp = _dnwp_entry_cycle_stamp(dnwp.get(dk))
+            if stamp is not None:
+                dnwp_items.append((str(dk), stamp))
+
+    return (sh_ts, wn3_sig, tuple(mos_s_items), tuple(dnwp_items))
+
+
 class AutonomousRuntime:
     """Decoupled 24/7 async pipeline executing one full ingest -> model -> strategy -> alert cycle."""
 
@@ -66,6 +202,7 @@ class AutonomousRuntime:
         orderbook_archive_interval_seconds: int = 60,
         prediction_save_min_delta: float = 0.005,
         prediction_save_heartbeat_minutes: int = 60,
+        intraday_lead_archive_min_interval_seconds: float = 900.0,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -80,6 +217,9 @@ class AutonomousRuntime:
         self.orderbook_archive_interval_seconds = max(0, int(orderbook_archive_interval_seconds))
         self.prediction_save_min_delta = max(0.0, float(prediction_save_min_delta))
         self.prediction_save_heartbeat_minutes = max(1, int(prediction_save_heartbeat_minutes))
+        self.intraday_lead_archive_min_interval_seconds = max(
+            0.0, float(intraday_lead_archive_min_interval_seconds)
+        )
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
         self._orderbook_archive_task: asyncio.Task[None] | None = None
@@ -98,6 +238,8 @@ class AutonomousRuntime:
         self._ensemble_cooldown_until: datetime | None = None
         self._ensemble_consecutive_429s: int = 0
         self._archived_ensemble_keys: set[tuple[str, str]] = set()
+        self._archived_enrichment_sigs: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._last_intraday_lead_archived: dict[str, tuple[float, datetime]] = {}
         self._last_metar_by_station: dict[str, MetarObservation] = {}
         self._archived_metar_keys: set[tuple[str, str]] = set()
         self._metar_keys_warmed_from_archive: bool = False
@@ -202,8 +344,9 @@ class AutonomousRuntime:
         if not isinstance(hub, ExternalMosFeedHub):
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+            is_live = db.db_path != ":memory:"
             # Disable live external HTTP feeds in ephemeral :memory: test runs unless explicitly injected
-            hub = ExternalMosFeedHub(clock=clock, enabled=(db.db_path != ":memory:"))
+            hub = ExternalMosFeedHub(clock=clock, enabled=is_live, enable_mosmix_s_shadow=is_live)
             self.app.state.mos_feed_hub = hub
         return hub
 
@@ -233,6 +376,10 @@ class AutonomousRuntime:
             regional_het_var=prob_engine.regional_het_var,
             regional_family_het_var=prob_engine.regional_family_het_var,
             select_freshest_premarket=prob_engine.use_freshest_premarket_bias,
+            enable_phase0_drop1_cleanup=prob_engine.enable_phase0_drop1_cleanup,
+            enable_ncep_aigefs025_slot=prob_engine.enable_ncep_aigefs025_slot,
+            include_taf_shadow_slot=prob_engine.enable_intl_taf_anchor,
+            include_wn3_gee_slot=prob_engine.enable_wn3_gee_overlay,
         )
 
     def _get_shadow_feed_hub(self) -> ShadowModelFeedHub:
@@ -256,8 +403,35 @@ class AutonomousRuntime:
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
             is_live = db.db_path != ":memory:"
-            feed = DirectNwpShadowFeed(clock=clock, enabled=is_live)
+            feed = DirectNwpShadowFeed(
+                clock=clock,
+                enabled=is_live,
+                enable_c2_extremes_shadow=is_live,
+                enable_c3_regional_shadow=is_live,
+            )
             self.app.state.direct_nwp_shadow_feed = feed
+        return feed
+
+    def _get_weathernext_gee_feed(self, *, enable_overlay: bool = False) -> WeatherNextGeeShadowFeed:
+        feed = getattr(self.app.state, "weathernext_gee_feed", None)
+        db: Database = self.app.state.db
+        is_live = db.db_path != ":memory:" and "PYTEST_CURRENT_TEST" not in os.environ
+        env_enabled = os.getenv("WEATHER_QUANT_WN3_GEE_ENABLED", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        should_enable = bool(is_live and (enable_overlay or env_enabled))
+        if not isinstance(feed, WeatherNextGeeShadowFeed):
+            clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+            feed = WeatherNextGeeShadowFeed(
+                clock=clock,
+                enabled=should_enable,
+            )
+            self.app.state.weathernext_gee_feed = feed
+        elif should_enable and not feed.enabled:
+            feed.enabled = True
         return feed
 
     async def _get_strategy_engine(self) -> StrategyEngine:
@@ -360,12 +534,24 @@ class AutonomousRuntime:
             )
             for snap in recent:
                 icao = snap.station_icao.upper()
-                self._archived_ensemble_keys.add(
-                    (icao, ensure_utc(snap.fetched_at_utc).isoformat())
-                )
+                arch_key = (icao, ensure_utc(snap.fetched_at_utc).isoformat())
+                self._archived_ensemble_keys.add(arch_key)
                 prev = self._ensemble_cache.get(icao)
-                if prev is None or ensure_utc(snap.fetched_at_utc) > ensure_utc(prev.fetched_at_utc):
+                if prev is None or (
+                    ensure_utc(snap.fetched_at_utc),
+                    ensure_utc(snap.ingested_at_utc),
+                ) > (
+                    ensure_utc(prev.fetched_at_utc),
+                    ensure_utc(prev.ingested_at_utc),
+                ):
                     self._ensemble_cache[icao] = snap
+                    self._archived_enrichment_sigs[arch_key] = _compute_enrichment_core_sig(snap.metadata)
+                    lead_t = _extract_intraday_lead_temp_c(snap.metadata)
+                    if lead_t is not None:
+                        self._last_intraday_lead_archived[icao] = (
+                            lead_t,
+                            ensure_utc(snap.ingested_at_utc),
+                        )
         except Exception:
             logger.debug("Skipping archive ensemble warmup", exc_info=True)
 
@@ -491,6 +677,106 @@ class AutonomousRuntime:
         await archive.awrite_orderbook_snapshots(book_snapshots)
         return len(book_snapshots)
 
+    async def _enrich_and_maybe_archive_cached(
+        self,
+        *,
+        cached: EnsembleSnapshot,
+        event: WeatherEvent,
+        archive: ParquetArchiveStore,
+        now_utc: datetime,
+        target_dates: list[Any],
+        active_events: list[WeatherEvent] | None,
+        mos_hub: ExternalMosFeedHub | None,
+        shadow_hub: ShadowModelFeedHub | None,
+        direct_nwp_feed: DirectNwpShadowFeed | None,
+        wn3_gee_feed: WeatherNextGeeShadowFeed | None,
+        allow_enrichment: bool,
+        archive_if_unseen: bool,
+    ) -> EnsembleSnapshot:
+        """Enrich cached station snapshot without touching fetched_at_utc, deduplicating archive writes by cycle."""
+        icao = event.station.icao.upper()
+        now_u = ensure_utc(now_utc)
+        arch_key = (icao, ensure_utc(cached.fetched_at_utc).isoformat())
+        prev_shadow_ts = ((cached.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
+        baseline_core_sig = self._archived_enrichment_sigs.get(arch_key)
+        if baseline_core_sig is None:
+            baseline_core_sig = _compute_enrichment_core_sig(cached.metadata)
+            if arch_key in self._archived_ensemble_keys:
+                self._archived_enrichment_sigs[arch_key] = baseline_core_sig
+
+        event_snap = (
+            cached
+            if cached.event_id == event.event_id
+            else cached.model_copy(update={"event_id": event.event_id})
+        )
+        if allow_enrichment:
+            if mos_hub is not None:
+                event_snap = await mos_hub.enrich_ensemble_for_dates(
+                    event_snap,
+                    event.station,
+                    target_dates,
+                    primary_date=event.local_date,
+                )
+                self._ensemble_cache[icao] = event_snap
+            if shadow_hub is not None:
+                event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
+                self._ensemble_cache[icao] = event_snap
+            if direct_nwp_feed is not None:
+                direct_payload = await direct_nwp_feed.get_shadow_payload(
+                    event.station,
+                    active_events=active_events or (),
+                )
+                if direct_payload:
+                    merged_meta = dict(event_snap.metadata or {})
+                    merged_meta["direct_nwp"] = direct_payload
+                    event_snap = event_snap.model_copy(update={"metadata": merged_meta})
+                    self._ensemble_cache[icao] = event_snap
+            if wn3_gee_feed is not None and wn3_gee_feed.enabled:
+                wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
+                if wn3_payload:
+                    merged_meta = dict(event_snap.metadata or {})
+                    merged_meta["weathernext3_gee"] = wn3_payload
+                    event_snap = event_snap.model_copy(update={"metadata": merged_meta})
+                    self._ensemble_cache[icao] = event_snap
+
+        new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
+        shadow_models_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
+        if shadow_models_updated:
+            event_snap = event_snap.model_copy(update={"ingested_at_utc": now_u})
+            self._ensemble_cache[icao] = event_snap
+
+        new_core_sig = _compute_enrichment_core_sig(event_snap.metadata)
+        core_sig_changed = new_core_sig != baseline_core_sig
+
+        lead_temp_c = _extract_intraday_lead_temp_c(event_snap.metadata)
+        lead_updated_and_due = False
+        if lead_temp_c is not None:
+            prev_lead = self._last_intraday_lead_archived.get(icao)
+            if prev_lead is None:
+                lead_updated_and_due = True
+            else:
+                prev_temp_c, prev_arch_utc = prev_lead
+                temp_changed = abs(lead_temp_c - prev_temp_c) >= 0.05
+                elapsed_sec = (now_u - prev_arch_utc).total_seconds()
+                lead_updated_and_due = bool(
+                    temp_changed and elapsed_sec >= self.intraday_lead_archive_min_interval_seconds
+                )
+
+        enrichment_changed = shadow_models_updated or core_sig_changed or lead_updated_and_due
+        not_yet_archived = archive_if_unseen and arch_key not in self._archived_ensemble_keys
+        if not_yet_archived or enrichment_changed:
+            self._archived_ensemble_keys.add(arch_key)
+            self._archived_enrichment_sigs[arch_key] = new_core_sig
+            if lead_temp_c is not None:
+                self._last_intraday_lead_archived[icao] = (lead_temp_c, now_u)
+            archive_snap = (
+                event_snap
+                if (not enrichment_changed or ensure_utc(event_snap.ingested_at_utc) == now_u)
+                else event_snap.model_copy(update={"ingested_at_utc": now_u})
+            )
+            await archive.awrite_ensemble_snapshots([archive_snap])
+        return event_snap
+
     async def _ensure_event_ensemble(
         self,
         event: WeatherEvent,
@@ -501,6 +787,7 @@ class AutonomousRuntime:
         mos_hub: ExternalMosFeedHub | None = None,
         shadow_hub: ShadowModelFeedHub | None = None,
         direct_nwp_feed: DirectNwpShadowFeed | None = None,
+        wn3_gee_feed: WeatherNextGeeShadowFeed | None = None,
         station_active_dates: list[Any] | None = None,
         active_events: list[WeatherEvent] | None = None,
         allow_network_fetch: bool = True,
@@ -518,45 +805,20 @@ class AutonomousRuntime:
                 active_events if active_events is not None else [event],
             )
             if not is_due:
-                prev_shadow_ts = ((cached.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
-                event_snap = (
-                    cached
-                    if cached.event_id == event.event_id
-                    else cached.model_copy(update={"event_id": event.event_id})
+                event_snap = await self._enrich_and_maybe_archive_cached(
+                    cached=cached,
+                    event=event,
+                    archive=archive,
+                    now_utc=ensure_utc(now_utc),
+                    target_dates=target_dates,
+                    active_events=active_events,
+                    mos_hub=mos_hub,
+                    shadow_hub=shadow_hub,
+                    direct_nwp_feed=direct_nwp_feed,
+                    wn3_gee_feed=wn3_gee_feed,
+                    allow_enrichment=allow_enrichment,
+                    archive_if_unseen=True,
                 )
-                if allow_enrichment:
-                    if mos_hub is not None:
-                        event_snap = await mos_hub.enrich_ensemble_for_dates(
-                            event_snap,
-                            event.station,
-                            target_dates,
-                            primary_date=event.local_date,
-                        )
-                        self._ensemble_cache[icao] = event_snap
-                    if shadow_hub is not None:
-                        event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
-                        self._ensemble_cache[icao] = event_snap
-                    if direct_nwp_feed is not None:
-                        direct_payload = await direct_nwp_feed.get_shadow_payload(
-                            event.station,
-                            active_events=active_events or (),
-                        )
-                        if direct_payload:
-                            merged_meta = dict(event_snap.metadata or {})
-                            merged_meta["direct_nwp"] = direct_payload
-                            event_snap = event_snap.model_copy(update={"metadata": merged_meta})
-                            self._ensemble_cache[icao] = event_snap
-                new_shadow_ts = ((event_snap.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
-                shadow_updated = new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts
-                if shadow_updated:
-                    event_snap = event_snap.model_copy(
-                        update={"ingested_at_utc": ensure_utc(now_utc)}
-                    )
-                    self._ensemble_cache[icao] = event_snap
-                arch_key = (icao, ensure_utc(event_snap.fetched_at_utc).isoformat())
-                if arch_key not in self._archived_ensemble_keys or shadow_updated:
-                    self._archived_ensemble_keys.add(arch_key)
-                    await archive.awrite_ensemble_snapshots([event_snap])
                 return apply_date_mos_anchors(event_snap, event.local_date)
 
         in_cooldown = (
@@ -564,34 +826,23 @@ class AutonomousRuntime:
             and ensure_utc(now_utc) < self._ensemble_cooldown_until
         )
         if not allow_network_fetch or in_cooldown:
-            fallback = (
-                cached.model_copy(update={"event_id": event.event_id})
-                if cached is not None and cached.event_id != event.event_id
-                else cached
+            if cached is None:
+                return None
+            fallback = await self._enrich_and_maybe_archive_cached(
+                cached=cached,
+                event=event,
+                archive=archive,
+                now_utc=ensure_utc(now_utc),
+                target_dates=target_dates,
+                active_events=active_events,
+                mos_hub=mos_hub,
+                shadow_hub=shadow_hub,
+                direct_nwp_feed=direct_nwp_feed,
+                wn3_gee_feed=wn3_gee_feed,
+                allow_enrichment=allow_enrichment,
+                archive_if_unseen=False,
             )
-            if fallback is not None and allow_enrichment:
-                prev_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
-                if mos_hub is not None:
-                    fallback = await mos_hub.enrich_ensemble_for_dates(
-                        fallback,
-                        event.station,
-                        target_dates,
-                        primary_date=event.local_date,
-                    )
-                    self._ensemble_cache[icao] = fallback
-                if shadow_hub is not None:
-                    fallback = await shadow_hub.enrich_ensemble(fallback, event.station)
-                    self._ensemble_cache[icao] = fallback
-                new_shadow_ts = ((fallback.metadata or {}).get("shadow_models") or {}).get("fetched_at_utc")
-                if new_shadow_ts is not None and new_shadow_ts != prev_shadow_ts:
-                    fallback = fallback.model_copy(
-                        update={"ingested_at_utc": ensure_utc(now_utc)}
-                    )
-                    self._ensemble_cache[icao] = fallback
-                    arch_key = (icao, ensure_utc(fallback.fetched_at_utc).isoformat())
-                    self._archived_ensemble_keys.add(arch_key)
-                    await archive.awrite_ensemble_snapshots([fallback])
-            if fallback is None or not _ensemble_covers_event_date(fallback, event):
+            if not _ensemble_covers_event_date(fallback, event):
                 return None
             return apply_date_mos_anchors(fallback, event.local_date)
 
@@ -623,10 +874,19 @@ class AutonomousRuntime:
                         merged_meta = dict(snap.metadata or {})
                         merged_meta["direct_nwp"] = direct_payload
                         snap = snap.model_copy(update={"metadata": merged_meta})
+                if wn3_gee_feed is not None and wn3_gee_feed.enabled:
+                    wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
+                    if wn3_payload:
+                        merged_meta = dict(snap.metadata or {})
+                        merged_meta["weathernext3_gee"] = wn3_payload
+                        snap = snap.model_copy(update={"metadata": merged_meta})
             self._ensemble_cache[icao] = snap
-            self._archived_ensemble_keys.add(
-                (icao, ensure_utc(snap.fetched_at_utc).isoformat())
-            )
+            arch_key = (icao, ensure_utc(snap.fetched_at_utc).isoformat())
+            self._archived_ensemble_keys.add(arch_key)
+            self._archived_enrichment_sigs[arch_key] = _compute_enrichment_core_sig(snap.metadata)
+            lead_t = _extract_intraday_lead_temp_c(snap.metadata)
+            if lead_t is not None:
+                self._last_intraday_lead_archived[icao] = (lead_t, ensure_utc(now_utc))
             await archive.awrite_ensemble_snapshots([snap])
             if not _ensemble_covers_event_date(snap, event):
                 return None
@@ -781,12 +1041,17 @@ class AutonomousRuntime:
 
             fetcher = self._get_ensemble_fetcher()
             prob_engine = self._get_probability_engine(active_model_rec)
+            if not prob_engine.warmstart_prewarmed:
+                await asyncio.to_thread(prob_engine.prewarm_warmstart_caches)
             probs_computed = 0
             hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
             direct_nwp_feed = self._get_direct_nwp_shadow_feed()
+            wn3_gee_feed = self._get_weathernext_gee_feed(
+                enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
+            )
 
             # Build per-event station bias and cross-station hierarchical global bias pool by polarity
             hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
@@ -845,6 +1110,7 @@ class AutonomousRuntime:
                     mos_hub=mos_hub,
                     shadow_hub=shadow_hub,
                     direct_nwp_feed=direct_nwp_feed,
+                    wn3_gee_feed=wn3_gee_feed,
                     station_active_dates=active_dates_by_icao.get(ev_icao),
                     active_events=active_events,
                     allow_network_fetch=can_fetch_here,
@@ -950,33 +1216,43 @@ class AutonomousRuntime:
             signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
             await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
 
-            # 5. Once-per-UTC-day lossless compaction of completed prior Parquet days & SQLite noise hygiene
+            # 5. Once-per-UTC-day in-memory cache eviction, lossless compaction of completed prior Parquet days & SQLite noise hygiene
             today_str = now_utc.date().isoformat()
-            if db.db_path != ":memory:" and self._last_maintenance_date_utc != today_str:
+            if self._last_maintenance_date_utc != today_str:
                 self._last_maintenance_date_utc = today_str
-                try:
-                    report = await archive.acompact_completed_partitions(
-                        before_date_utc=now_utc.date(),
-                        min_age_minutes=60.0,
-                        dry_run=False,
-                    )
-                    compacted_cnt = sum(1 for p in report.partitions if p.status == "compacted")
-                    if compacted_cnt > 0:
-                        logger.info(
-                            "Losslessly compacted %d completed Parquet partition(s): %d -> %d files, saved %.2f MB (0 rows dropped)",
-                            compacted_cnt,
-                            report.total_files_before,
-                            report.total_files_after,
-                            report.bytes_saved / (1024 * 1024),
+                keep_event_ids = active_event_ids | remaining_open_ids
+                keep_token_ids = {b.token_id for ev in strategy_events for b in ev.buckets}
+                self.prune_ephemeral_caches(
+                    now_utc=now_utc,
+                    active_or_open_event_ids=keep_event_ids,
+                    active_token_ids=keep_token_ids,
+                    mos_hub=mos_hub,
+                    strategy_engine=strategy_engine,
+                )
+                if db.db_path != ":memory:":
+                    try:
+                        report = await archive.acompact_completed_partitions(
+                            before_date_utc=now_utc.date(),
+                            min_age_minutes=60.0,
+                            dry_run=False,
                         )
-                except Exception:
-                    logger.warning("Daily completed-partition Parquet compaction skipped", exc_info=True)
-                try:
-                    pruned = await db.prune_ephemeral_noise(now_utc=now_utc)
-                    if pruned["deleted_skip_audit_rows"] or pruned["deleted_superseded_predictions"]:
-                        logger.info("SQLite ephemeral hygiene pruned: %s", pruned)
-                except Exception:
-                    logger.warning("Daily SQLite ephemeral hygiene skipped", exc_info=True)
+                        compacted_cnt = sum(1 for p in report.partitions if p.status == "compacted")
+                        if compacted_cnt > 0:
+                            logger.info(
+                                "Losslessly compacted %d completed Parquet partition(s): %d -> %d files, saved %.2f MB (0 rows dropped)",
+                                compacted_cnt,
+                                report.total_files_before,
+                                report.total_files_after,
+                                report.bytes_saved / (1024 * 1024),
+                            )
+                    except Exception:
+                        logger.warning("Daily completed-partition Parquet compaction skipped", exc_info=True)
+                    try:
+                        pruned = await db.prune_ephemeral_noise(now_utc=now_utc)
+                        if pruned["deleted_skip_audit_rows"] or pruned["deleted_superseded_predictions"]:
+                            logger.info("SQLite ephemeral hygiene pruned: %s", pruned)
+                    except Exception:
+                        logger.warning("Daily SQLite ephemeral hygiene skipped", exc_info=True)
 
             await radar.broadcast_state(await radar.get_state())
             return {
@@ -985,6 +1261,91 @@ class AutonomousRuntime:
                 "signals_count": signals_count,
                 "fills_count": fills_count,
             }
+
+    def prune_ephemeral_caches(
+        self,
+        *,
+        now_utc: datetime,
+        active_or_open_event_ids: set[str],
+        active_token_ids: set[str],
+        mos_hub: ExternalMosFeedHub | None = None,
+        strategy_engine: StrategyEngine | None = None,
+    ) -> dict[str, int]:
+        """Evict expired/inactive keys across runtime, ExternalMosFeedHub, and StrategyEngine RAM caches."""
+        ref_u = ensure_utc(now_utc)
+        ens_cutoff = ref_u - timedelta(days=3)
+        metar_cutoff = ref_u - timedelta(days=8)
+        prob_cutoff = ref_u - timedelta(days=2)
+        ws_cutoff = ref_u - timedelta(days=1)
+
+        stale_ens_keys = [
+            k
+            for k in self._archived_ensemble_keys
+            if (dt := _parse_iso_utc_safe(k[1])) is not None and dt < ens_cutoff
+        ]
+        for k in stale_ens_keys:
+            self._archived_ensemble_keys.discard(k)
+            self._archived_enrichment_sigs.pop(k, None)
+
+        orphan_sig_keys = [
+            k
+            for k in self._archived_enrichment_sigs
+            if k not in self._archived_ensemble_keys
+            and (dt := _parse_iso_utc_safe(k[1])) is not None
+            and dt < ens_cutoff
+        ]
+        for k in orphan_sig_keys:
+            self._archived_enrichment_sigs.pop(k, None)
+
+        stale_metar_keys = [
+            k
+            for k in self._archived_metar_keys
+            if (dt := _parse_iso_utc_safe(k[1])) is not None and dt < metar_cutoff
+        ]
+        for k in stale_metar_keys:
+            self._archived_metar_keys.discard(k)
+
+        stale_prob_keys = [
+            k
+            for k, (_, saved_ts) in self._last_saved_prob_sig.items()
+            if k[0] not in active_or_open_event_ids and ensure_utc(saved_ts) < prob_cutoff
+        ]
+        for k in stale_prob_keys:
+            self._last_saved_prob_sig.pop(k, None)
+
+        stale_book_tokens = [tok for tok in self._last_book_top if tok not in active_token_ids]
+        for tok in stale_book_tokens:
+            self._last_book_top.pop(tok, None)
+
+        stale_ws_events = [
+            ev_id
+            for ev_id, ts in self._last_ws_reaction_utc.items()
+            if ev_id not in active_or_open_event_ids and ensure_utc(ts) < ws_cutoff
+        ]
+        for ev_id in stale_ws_events:
+            self._last_ws_reaction_utc.pop(ev_id, None)
+
+        stale_leads = [
+            icao
+            for icao, (_, ts) in self._last_intraday_lead_archived.items()
+            if ensure_utc(ts) < prob_cutoff
+        ]
+        for icao in stale_leads:
+            self._last_intraday_lead_archived.pop(icao, None)
+
+        prune_mos_fn = getattr(mos_hub, "prune_stale_entries", None)
+        mos_pruned = prune_mos_fn(ref_u) if callable(prune_mos_fn) else 0
+        prune_skip_fn = getattr(strategy_engine, "prune_stale_skips", None)
+        skip_pruned = prune_skip_fn(active_or_open_event_ids) if callable(prune_skip_fn) else 0
+        return {
+            "archived_ensemble_keys": len(stale_ens_keys),
+            "archived_metar_keys": len(stale_metar_keys),
+            "last_saved_prob_sig": len(stale_prob_keys),
+            "last_book_top": len(stale_book_tokens),
+            "last_ws_reaction_utc": len(stale_ws_events),
+            "mos_hub_cache": mos_pruned,
+            "strategy_last_skip": skip_pruned,
+        }
 
     async def _dispatch_tick_alerts(
         self,
@@ -1187,10 +1548,15 @@ class AutonomousRuntime:
                 existing_provider=getattr(self.app.state, "mos_provider", None),
             )
             prob_engine = self._get_probability_engine(active_model_rec)
+            if not prob_engine.warmstart_prewarmed:
+                await asyncio.to_thread(prob_engine.prewarm_warmstart_caches)
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
             shadow_hub.begin_cycle()
             direct_nwp_feed = self._get_direct_nwp_shadow_feed()
+            wn3_gee_feed = self._get_weathernext_gee_feed(
+                enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
+            )
             fetcher = self._get_ensemble_fetcher()
             hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
 
@@ -1226,6 +1592,7 @@ class AutonomousRuntime:
                         mos_hub=mos_hub,
                         shadow_hub=shadow_hub,
                         direct_nwp_feed=direct_nwp_feed,
+                        wn3_gee_feed=wn3_gee_feed,
                         station_active_dates=active_dates_by_icao.get(icao),
                         active_events=active_events,
                         allow_network_fetch=False,

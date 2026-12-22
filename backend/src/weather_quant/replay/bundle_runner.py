@@ -561,7 +561,10 @@ def _extract_bundle_book_layers_from_archive(
                 tbl = pq.read_table(fp)
                 col_names = set(tbl.column_names)
                 take_indices = [ridx for ridx, _ in pairs]
-                sub = tbl.take(take_indices) if len(take_indices) < tbl.num_rows else tbl
+                need_take = len(take_indices) < tbl.num_rows or any(
+                    ridx != pos for pos, ridx in enumerate(take_indices)
+                )
+                sub = tbl.take(take_indices) if need_take else tbl
                 del tbl
                 ev_c = sub.column("event_id").to_pylist()
                 bk_c = sub.column("bucket_id").to_pylist()
@@ -913,7 +916,10 @@ def bake_bundle_probs(
                 metars_by_station.setdefault(icao_pm, []).append(pm)
 
     ens_cover_cache: dict[tuple[int, Any, str], bool] = {}
-    rolling_bias_cache: dict[tuple[str, Any, Any], list[DailyBiasObservation]] = {}
+    rolling_bias_cache: dict[tuple[str, Any, Any, Any], list[DailyBiasObservation]] = {}
+    global_bias_tuple_cache: dict[tuple[str, Any, tuple[Any, ...]], tuple[DailyBiasObservation, ...]] = {}
+    station_items_sorted = tuple(sorted(station_by_icao.items()))
+    station_tzs_sorted = tuple(get_zoneinfo(st.timezone) for _, st in station_items_sorted)
     last_prob_input_stamp: dict[str, tuple[datetime | None, int, Any]] = {}
     checked_close_events: set[str] = set()
     probs_out: dict[ProbTupleKey, EventProbabilitySnapshot] = {}
@@ -1029,39 +1035,52 @@ def bake_bundle_probs(
                         regional_het_var=base_prob_engine.regional_het_var,
                         regional_family_het_var=base_prob_engine.regional_family_het_var,
                         select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                        enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                        enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                        include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
                     )
                 bias_obs = rolling_bias_cache[cache_key]
-                global_bias_obs = []
-                seen_gk: set[tuple[str, Any]] = set()
-                for other_icao, other_station in station_by_icao.items():
-                    o_tz = get_zoneinfo(other_station.timezone)
-                    o_day = tick_time.astimezone(o_tz).date()
-                    ok = (other_icao, event.polarity.value, event.local_date, o_day)
-                    if ok not in rolling_bias_cache:
-                        rolling_bias_cache[ok] = build_daily_bias_observations_from_history(
-                            station=other_station,
-                            polarity=event.polarity,
-                            remark_tenths_enabled=event.remark_tenths_enabled,
-                            ensembles=ens_history_by_station.get(other_icao, ()),
-                            metars=metar_history_by_station.get(other_icao, ()),
-                            before_local_date=event.local_date,
-                            window_days=base_prob_engine.bias_window_days,
-                            decision_time_utc=tick_time,
-                            use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
-                            regional_nwp_weights=base_prob_engine.regional_nwp_weights,
-                            use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
-                            regional_family_weights=base_prob_engine.regional_family_weights,
-                            shadow_model_weights=base_prob_engine.shadow_model_weights,
-                            use_family_variance=base_prob_engine.use_family_variance,
-                            regional_het_var=base_prob_engine.regional_het_var,
-                            regional_family_het_var=base_prob_engine.regional_family_het_var,
-                            select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
-                        )
-                    for b_item in rolling_bias_cache[ok]:
-                        gk = (other_icao, b_item.local_date)
-                        if gk not in seen_gk:
-                            seen_gk.add(gk)
-                            global_bias_obs.append(b_item)
+                o_days_key = tuple(tick_time.astimezone(o_tz).date() for o_tz in station_tzs_sorted)
+                gb_key = (event.polarity.value, event.local_date, o_days_key)
+                global_bias_obs_cached = global_bias_tuple_cache.get(gb_key)
+                if global_bias_obs_cached is None:
+                    g_tmp: list[DailyBiasObservation] = []
+                    seen_gk: set[tuple[str, Any]] = set()
+                    for (other_icao, other_station), o_day in zip(station_items_sorted, o_days_key):
+                        ok = (other_icao, event.polarity.value, event.local_date, o_day)
+                        if ok not in rolling_bias_cache:
+                            rolling_bias_cache[ok] = build_daily_bias_observations_from_history(
+                                station=other_station,
+                                polarity=event.polarity,
+                                remark_tenths_enabled=event.remark_tenths_enabled,
+                                ensembles=ens_history_by_station.get(other_icao, ()),
+                                metars=metar_history_by_station.get(other_icao, ()),
+                                before_local_date=event.local_date,
+                                window_days=base_prob_engine.bias_window_days,
+                                decision_time_utc=tick_time,
+                                use_regional_nwp_weights=base_prob_engine.use_regional_nwp_weights,
+                                regional_nwp_weights=base_prob_engine.regional_nwp_weights,
+                                use_shadow_phys_ai=base_prob_engine.use_shadow_phys_ai,
+                                regional_family_weights=base_prob_engine.regional_family_weights,
+                                shadow_model_weights=base_prob_engine.shadow_model_weights,
+                                use_family_variance=base_prob_engine.use_family_variance,
+                                regional_het_var=base_prob_engine.regional_het_var,
+                                regional_family_het_var=base_prob_engine.regional_family_het_var,
+                                select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                                enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                                enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                                include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                            )
+                        for b_item in rolling_bias_cache[ok]:
+                            gk = (other_icao, b_item.local_date)
+                            if gk not in seen_gk:
+                                seen_gk.add(gk)
+                                g_tmp.append(b_item)
+                    global_bias_obs_cached = tuple(g_tmp)
+                    if len(global_bias_tuple_cache) >= 32:
+                        global_bias_tuple_cache.clear()
+                    global_bias_tuple_cache[gb_key] = global_bias_obs_cached
+                global_bias_obs = global_bias_obs_cached
 
             try:
                 if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):
@@ -1994,7 +2013,13 @@ async def run_replay_on_bundle(
                         ),
                         None,
                     )
-                tick_res = await engine.tick_event(event, event_prob, event_books, latest_routine)
+                tick_res = await engine.tick_event(
+                    event,
+                    event_prob,
+                    event_books,
+                    latest_routine,
+                    ensemble_ingested_at_utc=ens.ingested_at_utc,
+                )
                 if (
                     tick_res.placed
                     or tick_res.cancelled

@@ -1795,6 +1795,23 @@ describe("WeatherQuantTerminal", () => {
               dll_vs_market: -0.24,
               alpha_tier: "DRAG",
             },
+            {
+              station_icao: "LLBG",
+              city: "Tel Aviv",
+              segment: "OTHER_INTL_HIGHEST",
+              trades: 1,
+              wins: 1,
+              losses: 0,
+              realized_wr: 1.0,
+              realized_pnl_usd: 2.0,
+              pnl_per_trade_usd: 2.0,
+              avg_mk_clv_30m: 0.0,
+              eval_days: 0,
+              model_mae_c: null,
+              market_mae_c: null,
+              dll_vs_market: null,
+              alpha_tier: "WATCH",
+            },
           ],
         }}
         calibrationReport={{
@@ -1924,6 +1941,63 @@ describe("WeatherQuantTerminal", () => {
     expect(within(auditCard).getByText("NZWN")).toBeInTheDocument();
     expect(within(auditCard).getByText("DRAG")).toBeInTheDocument();
     expect(within(auditCard).getByText("+0.085")).toBeInTheDocument();
+
+    // Sort Stations vs Market by Station (asc then desc)
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-icao"));
+    let stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("LLBG")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("RKSI")).toBeInTheDocument();
+
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-icao"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("LLBG")).toBeInTheDocument();
+
+    // Sort by ΔLL (desc first, then asc; null benchmark rows always stay at bottom)
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-dll"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("LLBG")).toBeInTheDocument();
+
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-dll"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("LLBG")).toBeInTheDocument();
+
+    // Sort by Mod° (asc first: lowest MAE first, null at bottom)
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-mod-mae"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("LLBG")).toBeInTheDocument();
+
+    // Sort by Tier (ALPHA -> WATCH -> DRAG, then reversed)
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-tier"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("LLBG")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("NZWN")).toBeInTheDocument();
+
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-tier"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("LLBG")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("RKSI")).toBeInTheDocument();
+
+    // Sort by PnL (desc first, then asc)
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-pnl"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("RKSI")).toBeInTheDocument();
+    expect(within(stationRows[1]).getByText("LLBG")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("NZWN")).toBeInTheDocument();
+
+    fireEvent.click(within(auditCard).getByTestId("sort-live-station-pnl"));
+    stationRows = within(auditCard).getAllByTestId("live-audit-station-row");
+    expect(within(stationRows[0]).getByText("NZWN")).toBeInTheDocument();
+    expect(within(stationRows[2]).getByText("RKSI")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("live-audit-pair-filter-toggle"));
     expect(onFetchLiveBuyNoAudit).toHaveBeenCalledWith(
@@ -2174,6 +2248,16 @@ describe("WeatherQuantTerminal", () => {
     fireEvent.click(screen.getByTestId("sort-cal-res-bias"));
     rows = within(calCard).getAllByTestId("calibration-station-row");
     expect(within(rows[0]).getByText("SBGR")).toBeInTheDocument();
+
+    // Toggling the ? FAQ popover opens the plain-Russian calibration guide and closes on close button
+    expect(within(calCard).queryByTestId("calibration-audit-faq-popover")).not.toBeInTheDocument();
+    fireEvent.click(within(calCard).getByTestId("calibration-audit-faq-btn"));
+    const calFaq = within(calCard).getByTestId("calibration-audit-faq-popover");
+    expect(calFaq).toHaveTextContent("Как читать Model Calibration Audit");
+    expect(calFaq).toHaveTextContent("75–85%");
+    expect(calFaq).toHaveTextContent("EMOS Adj");
+    fireEvent.click(within(calFaq).getByTestId("calibration-audit-faq-close"));
+    expect(within(calCard).queryByTestId("calibration-audit-faq-popover")).not.toBeInTheDocument();
   });
 
   it("toggles the plain-Russian orderbook and Fair Probability FAQ from the ? button in CityXRayPanel", () => {

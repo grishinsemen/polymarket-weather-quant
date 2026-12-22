@@ -133,6 +133,7 @@ class StationRadarService:
             try:
                 raw_events = await self.world_feed.fetch_weather_events()
                 discovered_icaos: list[str] = []
+                seen_quarantined_ids: set[str] = set()
                 for payload in raw_events:
                     parsed = parse_gamma_event(payload, discovered_at_utc=now_utc)
                     if isinstance(parsed, WeatherEvent):
@@ -140,6 +141,10 @@ class StationRadarService:
                         discovered_icaos.append(parsed.station.icao)
                     else:
                         await self.db.upsert_quarantined_event(parsed)
+                        seen_quarantined_ids.add(parsed.event_id)
+
+                if raw_events:
+                    await self.db.prune_quarantined_events(seen_quarantined_ids)
 
                 existing_events = await self.db.list_weather_events(active_only=True)
                 target_icaos = sorted(

@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
 
+from weather_quant.discovery.stations import STATION_CATALOG
 from weather_quant.domain.models import (
     EnsembleSnapshot,
     MetarObservation,
@@ -161,6 +162,75 @@ class OrderBookMetadataScan:
 
 
 _LEVEL_CACHE_LIMIT = 30_000
+_ENRICHMENT_META_MARKERS = ("shadow_models", "weathernext3_gee", "direct_nwp", "mosmix_s_")
+
+
+def _extract_enrichment_dedupe_tag(raw_meta: Any) -> str:
+    """Build deterministic dedupe tag across shadow_models, WN3 GEE, direct_nwp cycles, and MOSMIX_S."""
+    if not isinstance(raw_meta, str) or not any(m in raw_meta for m in _ENRICHMENT_META_MARKERS):
+        return ""
+    try:
+        parsed_m = json.loads(raw_meta)
+    except Exception:
+        return "1"
+    if not isinstance(parsed_m, dict):
+        return ""
+
+    parts: list[str] = []
+    sh = parsed_m.get("shadow_models")
+    if isinstance(sh, dict):
+        parts.append(str(sh.get("fetched_at_utc") or "1"))
+
+    wn3 = parsed_m.get("weathernext3_gee")
+    if isinstance(wn3, dict) and wn3:
+        parts.append(
+            f"wn3={wn3.get('collection_id', '')}:{wn3.get('init_time_utc', '')}:{wn3.get('ingestion_time_utc', '')}"
+        )
+
+    mos_s_tokens: list[str] = []
+    by_date = parsed_m.get("mos_anchors_by_date")
+    if isinstance(by_date, dict):
+        for d_str in sorted(by_date.keys()):
+            amap = by_date.get(d_str)
+            if isinstance(amap, dict):
+                for ak in sorted(amap.keys()):
+                    if str(ak).startswith("mosmix_s_"):
+                        mos_s_tokens.append(f"{d_str}:{ak}={amap[ak]}")
+    if not mos_s_tokens:
+        for ak in sorted(parsed_m.keys()):
+            if str(ak).startswith("mosmix_s_"):
+                mos_s_tokens.append(f"{ak}={parsed_m[ak]}")
+    if mos_s_tokens:
+        parts.append("mos_s=" + ",".join(mos_s_tokens))
+
+    dnwp = parsed_m.get("direct_nwp")
+    if isinstance(dnwp, dict) and dnwp:
+        dnwp_tokens: list[str] = []
+        for dk in sorted(dnwp.keys()):
+            dv = dnwp.get(dk)
+            if not isinstance(dv, dict):
+                continue
+            if dk == "intraday_lead_0p1c":
+                dnwp_tokens.append(f"lead={dv.get('temp_c')}:{dv.get('observed_at_utc')}")
+                continue
+            stamp = (
+                dv.get("cycle_init_utc")
+                or dv.get("updated_at_utc")
+                or dv.get("update_time_utc")
+                or dv.get("generated_at_utc")
+            )
+            if stamp:
+                dnwp_tokens.append(f"{dk}={stamp}")
+            else:
+                hc = dv.get("hourly_c")
+                mx = dv.get("max_c_by_date")
+                mn = dv.get("min_c_by_date")
+                head = hc[:4] if isinstance(hc, list) else None
+                dnwp_tokens.append(f"{dk}={head}:{mx}:{mn}")
+        if dnwp_tokens:
+            parts.append("dnwp=" + ",".join(dnwp_tokens))
+
+    return "|".join(parts)
 
 
 def _parse_levels_cached(raw_json: str, cache: dict[str, list[OrderLevel]]) -> list[OrderLevel]:
@@ -837,7 +907,7 @@ class ParquetArchiveStore:
         min_date = start_norm.date().isoformat() if start_norm is not None else None
 
         selected_by_file: dict[Path, list[int]] = {}
-        seen_keys: set[tuple[str, str]] = set()
+        seen_keys: set[tuple[str, str, str]] = set()
 
         for part_dir in sorted(kind_dir.glob("dt=*")):
             dt_str = part_dir.name.removeprefix("dt=")
@@ -872,16 +942,9 @@ class ParquetArchiveStore:
                     if target_icao is not None and icao_val != target_icao:
                         continue
                     if dedupe_by_station_fetch:
-                        shadow_tag = ""
-                        raw_meta = meta_col[idx] if meta_col is not None else None
-                        if isinstance(raw_meta, str) and "shadow_models" in raw_meta:
-                            try:
-                                parsed_m = json.loads(raw_meta)
-                                sh = parsed_m.get("shadow_models") if isinstance(parsed_m, dict) else None
-                                if isinstance(sh, dict):
-                                    shadow_tag = str(sh.get("fetched_at_utc") or "1")
-                            except Exception:
-                                shadow_tag = "1"
+                        shadow_tag = _extract_enrichment_dedupe_tag(
+                            meta_col[idx] if meta_col is not None else None
+                        )
                         dkey = (icao_val, _ensure_utc(ft_col[idx]).isoformat(), shadow_tag)
                         if dkey in seen_keys:
                             continue
@@ -928,6 +991,11 @@ class ParquetArchiveStore:
         max_date = end_norm.date().isoformat() if end_norm is not None else None
         allowed_icaos = {s.strip().upper() for s in stations_filter} if stations_filter else None
         tz_cache: dict[str, ZoneInfo | timezone] = {}
+        for cat_icao, cat_st in STATION_CATALOG.items():
+            try:
+                tz_cache[cat_icao.strip().upper()] = ZoneInfo(cat_st.timezone)
+            except Exception:
+                tz_cache[cat_icao.strip().upper()] = timezone.utc
         if tz_by_icao:
             for k, tz_name in tz_by_icao.items():
                 try:
@@ -969,10 +1037,26 @@ class ParquetArchiveStore:
                     elif keep == "latest" and tz_by_icao is not None:
                         st_tz = tz_cache.get(icao, timezone.utc)
                         eff_ts = fetched if fetched >= ingested else ingested
-                        key = (icao, eff_ts.astimezone(st_tz).date().isoformat())
+                        local_ing = ingested.astimezone(st_tz)
+                        pre02_tag = (
+                            "pre02"
+                            if (local_ing.hour, local_ing.minute, local_ing.second, local_ing.microsecond)
+                            <= (2, 0, 0, 0)
+                            else "post02"
+                        )
+                        key = (icao, eff_ts.astimezone(st_tz).date().isoformat(), pre02_tag)
                     elif keep == "latest":
-                        # 6-hour UTC buckets preserve premarket snapshots for all IANA timezones (UTC-8..UTC+13)
-                        key = (icao, ingested.date().isoformat(), str(ingested.hour // 6))
+                        # 6-hour UTC buckets + local 02:00 boundary tag preserve premarket snapshots (<= 02:00 local)
+                        # across all IANA timezones (UTC-8..UTC+13) even when post-02:00 shadow enrichments arrive
+                        st_tz = tz_cache.get(icao, timezone.utc)
+                        local_ing = ingested.astimezone(st_tz)
+                        pre02_tag = (
+                            "pre02"
+                            if (local_ing.hour, local_ing.minute, local_ing.second, local_ing.microsecond)
+                            <= (2, 0, 0, 0)
+                            else "post02"
+                        )
+                        key = (icao, ingested.date().isoformat(), str(ingested.hour // 6), pre02_tag)
                     else:
                         key = (icao, ingested.date().isoformat())
                     rank_ts = (fetched, ingested) if keep == "latest" else (ingested, fetched)

@@ -164,6 +164,8 @@ DEFAULT_SHADOW_MODEL_WEIGHTS: dict[str, float] = {
     "dnwp_ecmwf_aifs": 0.5500,
     "dnwp_hrrr": 0.4500,
     "dnwp_nbm": 0.5500,
+    # Opt-in clean 31-member NCEP AIGFS ensemble slot (unused unless enable_ncep_aigefs025_slot=True)
+    "ncep_aigefs025": 0.4000,
     # Opt-in 2026 shadow model weights (strictly unused unless enable_v4_6_3_shadow_models=True)
     "google_weathernext2_ensemble_mean": 0.7000,
     "ecmwf_aifs025_ensemble_mean": 0.6500,
@@ -185,6 +187,95 @@ def region_of_station(station: Station) -> Literal["US", "EU", "ASIA_OTHER"]:
 
 def region_polarity_key(station: Station, polarity: Polarity) -> str:
     return f"{region_of_station(station)}_{polarity.value}"
+
+
+ASIA_COASTAL_COUNTRIES: frozenset[str] = frozenset(
+    {"CN", "JP", "KR", "TW", "PH", "MY", "SG", "IN", "PK"}
+)
+
+# Phase 0 verified Drop-1 shortlist (Section 1.5; gfs_seamless is dropped from mu ONLY, kept in im_var_old3)
+PHASE0_DROP1_BY_REGION5_POLARITY: dict[tuple[str, str], frozenset[str]] = {
+    ("US", "HIGHEST"): frozenset({"ncep_aigfs025", "gfs_seamless"}),
+    ("US", "LOWEST"): frozenset({"gfs_seamless"}),
+    ("EU", "HIGHEST"): frozenset({"ncep_aigfs025"}),
+    ("EU", "LOWEST"): frozenset({"ncep_aigfs025", "gfs_seamless"}),
+    ("UK", "HIGHEST"): frozenset({"gfs_seamless"}),
+    ("UK", "LOWEST"): frozenset({"ncep_aigfs025"}),
+    ("ASIA/COASTAL", "HIGHEST"): frozenset(),
+    ("ASIA/COASTAL", "LOWEST"): frozenset(
+        {"ncep_aigfs025", "gfs_seamless", "jma_gsm", "meteofrance_arpege_world"}
+    ),
+    ("SOUTH/OTHER", "HIGHEST"): frozenset({"meteofrance_arpege_world"}),
+    ("SOUTH/OTHER", "LOWEST"): frozenset(
+        {"ncep_aigfs025", "gfs_seamless", "meteofrance_arpege_world"}
+    ),
+}
+
+
+def region5_of_station(station: Station) -> Literal["US", "EU", "UK", "ASIA/COASTAL", "SOUTH/OTHER"]:
+    """Map ICAO Station into the 5-region Phase 0 audit partition."""
+    c = station.country.strip().upper()
+    if c == "US":
+        return "US"
+    if c in {"GB", "UK"}:
+        return "UK"
+    if region_of_station(station) == "EU":
+        return "EU"
+    if c in ASIA_COASTAL_COUNTRIES:
+        return "ASIA/COASTAL"
+    return "SOUTH/OTHER"
+
+
+def phase0_drop1_models_for(
+    station: Station,
+    polarity: Polarity,
+) -> tuple[frozenset[str], bool]:
+    """Return ``(excluded_shadow_models, drop_gfs_mu_only)`` for Phase 0 Drop-1 cleanup.
+
+    Preserves ``meteofrance_arpege_world`` on ``NZWN`` (verified on 5m Jul-Nov OOS: +0.0387C MAE /
+    -0.0437 BktLL regression when dropped on NZWN).
+    """
+    r5 = region5_of_station(station)
+    pol = polarity.value.upper()
+    drops = PHASE0_DROP1_BY_REGION5_POLARITY.get((r5, pol), frozenset())
+    drop_gfs = "gfs_seamless" in drops
+    shadow_drops = frozenset(m for m in drops if m != "gfs_seamless")
+    if station.icao.strip().upper() == "NZWN":
+        shadow_drops = frozenset(m for m in shadow_drops if m != "meteofrance_arpege_world")
+    return shadow_drops, drop_gfs
+
+
+def phase2_d0_excluded_models_for(
+    station: Station,
+    polarity: Polarity,
+) -> frozenset[str]:
+    """Return shadow models to exclude under the confirmed Phase 0 D0 allowlist.
+
+    Confirmed allowlist:
+    - ``dwd_aicon_global_native``: global HI+LO, EXCEPT ``UK LOWEST``.
+    - ``google_weathernext2_ensemble_mean``: STRICTLY ``EU HIGHEST`` and ``UK`` (HI+LO).
+    - ``dwd_icon_d2_eps_ensemble_mean``: direct replacement for ``icon_d2`` in ``EU/UK HIGHEST`` (excl. ``EPWA``).
+    - ``ecmwf_aifs025_ensemble_mean``: 50/50 blend into ``ecmwf_aifs025_single`` (never duplicated).
+    - Rejected Phase 0 models (always excluded): ``meteoswiss_icon_ch2_ensemble_mean``,
+      ``ukmo_uk_ensemble_mean_2km``, ``google_weathernext3_ensemble_mean``, ``icon_global``, ``ecmwf_ifs``.
+    """
+    r5 = region5_of_station(station)
+    pol = polarity.value.upper()
+    icao = station.icao.strip().upper()
+    excluded: set[str] = {
+        "meteoswiss_icon_ch2_ensemble_mean",
+        "ukmo_uk_ensemble_mean_2km",
+        "google_weathernext3_ensemble_mean",
+        "icon_global",
+        "ecmwf_ifs",
+    }
+    if r5 == "UK" and pol == "LOWEST":
+        excluded.add("dwd_aicon_global_native")
+    if not ((r5 == "EU" and pol == "HIGHEST") or r5 == "UK"):
+        excluded.add("google_weathernext2_ensemble_mean")
+    if not (r5 in {"EU", "UK"} and pol == "HIGHEST" and icao != "EPWA"):
+        excluded.add("dwd_icon_d2_eps_ensemble_mean")
+    return frozenset(excluded)
 
 
 def _extract_model_extremes_c(
@@ -223,6 +314,7 @@ def compute_weighted_nwp_mean_and_var(
     polarity: Polarity,
     raw_extremes_c: Sequence[float],
     weights: tuple[float, float, float],
+    drop_gfs_mu_only: bool = False,
 ) -> tuple[float, float, float]:
     """Compute (weighted_mean_c, inter_model_var_c, raw_mean_c) from per-model hourly means.
 
@@ -243,11 +335,13 @@ def compute_weighted_nwp_mean_and_var(
 
     if e_val is not None and g_val is not None and i_val is not None:
         w_e, w_g, w_i = weights
+        if drop_gfs_mu_only:
+            w_g = 0.0
         w_sum = w_e + w_g + w_i
         if w_sum > _EPS:
             w_mean = (w_e * e_val + w_g * g_val + w_i * i_val) / w_sum
         else:
-            w_mean = (e_val + g_val + i_val) / 3.0
+            w_mean = (e_val + i_val) / 2.0 if drop_gfs_mu_only else (e_val + g_val + i_val) / 3.0
         eq_m = (e_val + g_val + i_val) / 3.0
         im_var = ((e_val - eq_m) ** 2 + (g_val - eq_m) ** 2 + (i_val - eq_m) ** 2) / 3.0
         return w_mean, im_var, raw_mean
@@ -459,6 +553,32 @@ def extract_clean_direct_nwp_slots_c(
     return out
 
 
+def extract_taf_shadow_slot_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    polarity: Polarity,
+) -> tuple[str, float] | None:
+    """Extract strictly local-date-matched TAF TX/TN value as ``('mos:taf_high_c'|'mos:taf_low_c', val_c)``."""
+    meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
+    by_date = meta.get("mos_anchors_by_date")
+    if not isinstance(by_date, dict):
+        return None
+    day_meta = by_date.get(local_date.isoformat())
+    if not isinstance(day_meta, dict):
+        return None
+    key = "taf_high_c" if polarity == Polarity.HIGHEST else "taf_low_c"
+    raw_v = day_meta.get(key)
+    if raw_v is None:
+        return None
+    try:
+        fv = float(raw_v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return f"mos:{key}", fv
+
+
 def extract_shadow_model_extremes_c(
     ensemble: EnsembleSnapshot,
     local_date: date,
@@ -470,6 +590,10 @@ def extract_shadow_model_extremes_c(
     use_direct_nwp_override: bool = False,
     use_clean_direct_nwp_slots: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
+    enable_ncep_aigefs025_slot: bool = False,
+    drop_nbm_when_dnwp_present: bool = False,
+    replace_icon_d2_with_d2_eps: bool = False,
+    blend_aifs_ens_with_single: bool = False,
 ) -> dict[str, float]:
     """Extract per-model local-date extremes from ``ensemble.metadata['shadow_models']``."""
     meta = ensemble.metadata if isinstance(ensemble.metadata, dict) else {}
@@ -480,6 +604,7 @@ def extract_shadow_model_extremes_c(
         station_tz = timezone.utc
 
     out: dict[str, float] = {}
+    aifs_blended_from_ens = False
     if isinstance(shadow, dict):
         out = _extract_series_extremes(
             shadow.get("highres_timestamps_utc"),
@@ -509,7 +634,11 @@ def extract_shadow_model_extremes_c(
             if use_v4_6_aligned_calibration and k == "ecmwf_aifs025_single" and k in out:
                 # Blend 51-member AIFS ensemble mean (lower variance/MAE) 50/50 with deterministic single run
                 out[k] = 0.5 * out[k] + 0.5 * v
-            elif not (use_v4_6_aligned_calibration and k == "ncep_aigefs025"):
+                aifs_blended_from_ens = True
+            elif k == "ncep_aigefs025" and use_v4_6_aligned_calibration:
+                if enable_ncep_aigefs025_slot:
+                    out["ncep_aigefs025"] = v
+            else:
                 out.setdefault(k, v)
 
     if use_direct_nwp_override:
@@ -531,9 +660,20 @@ def extract_shadow_model_extremes_c(
         )
         for k, v in clean_slots.items():
             out[k] = v
+    if blend_aifs_ens_with_single and "ecmwf_aifs025_ensemble_mean" in out:
+        aifs_ens_val = out.pop("ecmwf_aifs025_ensemble_mean")
+        if "ecmwf_aifs025_single" in out:
+            if not aifs_blended_from_ens:
+                out["ecmwf_aifs025_single"] = 0.5 * out["ecmwf_aifs025_single"] + 0.5 * aifs_ens_val
+        else:
+            out["ecmwf_aifs025_single"] = aifs_ens_val
+    if drop_nbm_when_dnwp_present and "dnwp_nbm" in out:
+        out.pop("ncep_nbm_conus", None)
     if exclude_models:
         for k in tuple(exclude_models):
             out.pop(k, None)
+    if replace_icon_d2_with_d2_eps and "dwd_icon_d2_eps_ensemble_mean" in out:
+        out.pop("icon_d2", None)
     return out
 
 
@@ -569,6 +709,11 @@ def extract_phys_ai_family_means(
     use_direct_nwp_override: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
     enable_v4_6_3_shadow_models: bool = False,
+    drop_gfs_mu_only: bool = False,
+    enable_ncep_aigefs025_slot: bool = False,
+    drop_nbm_when_dnwp_present: bool = False,
+    replace_icon_d2_with_d2_eps: bool = False,
+    blend_aifs_ens_with_single: bool = False,
 ) -> tuple[float, float | None, float | None, float, float]:
     """Return ``(mu_old3, mu_highres, mu_ai, im_var_old3, raw_mean)`` for one Station-date."""
     mu_old3, im_var, raw_mean = compute_weighted_nwp_mean_and_var(
@@ -577,6 +722,7 @@ def extract_phys_ai_family_means(
         polarity=polarity,
         raw_extremes_c=raw_extremes_c,
         weights=nwp_weights,
+        drop_gfs_mu_only=drop_gfs_mu_only,
     )
     shadow_extremes = extract_shadow_model_extremes_c(
         ensemble=ensemble,
@@ -586,6 +732,10 @@ def extract_phys_ai_family_means(
         use_v4_6_aligned_calibration=use_v4_6_aligned_calibration,
         use_direct_nwp_override=use_direct_nwp_override,
         exclude_models=exclude_models,
+        enable_ncep_aigefs025_slot=enable_ncep_aigefs025_slot,
+        drop_nbm_when_dnwp_present=drop_nbm_when_dnwp_present,
+        replace_icon_d2_with_d2_eps=replace_icon_d2_with_d2_eps,
+        blend_aifs_ens_with_single=blend_aifs_ens_with_single,
     )
     if not shadow_extremes:
         return mu_old3, None, None, im_var, raw_mean
@@ -594,6 +744,8 @@ def extract_phys_ai_family_means(
     base_hr = (*HIGHRES_SHADOW_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS) if enable_v4_6_3_shadow_models else HIGHRES_SHADOW_MODELS
     hr_pool = (*base_hr, *extra_highres_models) if extra_highres_models else base_hr
     ai_pool = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
+    if enable_ncep_aigefs025_slot:
+        ai_pool = (*ai_pool, "ncep_aigefs025")
     mu_hr = _weighted_shadow_family_mean(shadow_extremes, hr_pool, w_map)
     mu_ai = _weighted_shadow_family_mean(shadow_extremes, ai_pool, w_map)
     return mu_old3, mu_hr, mu_ai, im_var, raw_mean
@@ -615,6 +767,11 @@ def compute_phys_ai_mean_and_var(
     use_direct_nwp_override: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
     enable_v4_6_3_shadow_models: bool = False,
+    drop_gfs_mu_only: bool = False,
+    enable_ncep_aigefs025_slot: bool = False,
+    drop_nbm_when_dnwp_present: bool = False,
+    replace_icon_d2_with_d2_eps: bool = False,
+    blend_aifs_ens_with_single: bool = False,
 ) -> tuple[float, float, float, bool]:
     """Compute ``(blended_mean_c, im_var_c, raw_mean_c, shadow_active)`` combining Old3 + HighRes + AI."""
     mu_old3, mu_hr, mu_ai, im_var, raw_mean = extract_phys_ai_family_means(
@@ -631,6 +788,11 @@ def compute_phys_ai_mean_and_var(
         use_direct_nwp_override=use_direct_nwp_override,
         exclude_models=exclude_models,
         enable_v4_6_3_shadow_models=enable_v4_6_3_shadow_models,
+        drop_gfs_mu_only=drop_gfs_mu_only,
+        enable_ncep_aigefs025_slot=enable_ncep_aigefs025_slot,
+        drop_nbm_when_dnwp_present=drop_nbm_when_dnwp_present,
+        replace_icon_d2_with_d2_eps=replace_icon_d2_with_d2_eps,
+        blend_aifs_ens_with_single=blend_aifs_ens_with_single,
     )
     if mu_hr is None and mu_ai is None:
         return mu_old3, im_var, raw_mean, False
@@ -959,22 +1121,26 @@ def _ewma_shadow_model_bias(
     shrinkage_days: float,
     use_robust_t_location: bool = True,
     location_nu: float = 6.0,
+    precomputed_prior_bias: float | None = None,
 ) -> float:
     """Compute per-model EWMA station bias from ``obs.shadow_extremes_c[model_name]``."""
     hl = max(1.0, float(half_life_days))
-    g_errs: list[float] = []
-    for obs in global_valid:
-        sm = obs.shadow_extremes_c if hasattr(obs, "shadow_extremes_c") else None
-        if sm is None or not isinstance(sm, dict):
-            continue
-        val = sm.get(model_name)
-        if val is None:
-            continue
-        fval = float(val)
-        if not math.isfinite(fval):
-            continue
-        g_errs.append(float(obs.observed_extreme_c) - fval)
-    prior_bias = sorted(g_errs)[len(g_errs) // 2] if len(g_errs) >= 5 else 0.0
+    if precomputed_prior_bias is not None:
+        prior_bias = precomputed_prior_bias
+    else:
+        g_errs: list[float] = []
+        for obs in global_valid:
+            sm = obs.shadow_extremes_c if hasattr(obs, "shadow_extremes_c") else None
+            if sm is None or not isinstance(sm, dict):
+                continue
+            val = sm.get(model_name)
+            if val is None:
+                continue
+            fval = float(val)
+            if not math.isfinite(fval):
+                continue
+            g_errs.append(float(obs.observed_extreme_c) - fval)
+        prior_bias = sorted(g_errs)[len(g_errs) // 2] if len(g_errs) >= 5 else 0.0
 
     s_errs: list[float] = []
     s_w: list[float] = []
@@ -1002,6 +1168,91 @@ def _ewma_shadow_model_bias(
     return (n_eff * raw_b + shrinkage_days * prior_bias) / (n_eff + shrinkage_days)
 
 
+_GLOBAL_PM_CACHE: dict[tuple[int, date, int], tuple[Sequence[Any], datetime | None, list[Any], dict[str, float], float]] = {}
+_GLOBAL_SCALE_CACHE: dict[tuple[int, date, int, float, float, str], tuple[Sequence[Any], datetime | None, float]] = {}
+
+
+def _max_obs_utc(obs_list: Sequence[Any]) -> datetime | None:
+    max_ts: datetime | None = None
+    for obs in obs_list:
+        ts = obs.observed_at_utc
+        if ts is None:
+            continue
+        u = ts if ts.tzinfo is timezone.utc else (
+            ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        )
+        if max_ts is None or u > max_ts:
+            max_ts = u
+    return max_ts
+
+
+def _get_cached_global_pm_priors(
+    global_bias_obs: Sequence[Any],
+    *,
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int,
+    strict_temporal: bool,
+) -> tuple[list[Any], dict[str, float], float]:
+    """Compute (g_valid, shadow_model_prior_biases, old3_prior_bias) with O(1) identity-safe caching."""
+    dec_utc = decision_time if decision_time.tzinfo is timezone.utc else (
+        decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
+    )
+    ck = (id(global_bias_obs), event_local_date, int(window_days))
+    cached = _GLOBAL_PM_CACHE.get(ck)
+    if cached is not None and cached[0] is global_bias_obs:
+        max_ts = cached[1]
+        if max_ts is None or max_ts < dec_utc:
+            return cached[2], cached[3], cached[4]
+
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="global_per_model_bias_observation",
+        dedupe_by_date=False,
+    )
+    # Single pass over g_valid for all shadow models + old3 prior
+    errs_by_model: dict[str, list[float]] = {}
+    old3_g_errs: list[float] = []
+    for obs in g_valid:
+        y = float(obs.observed_extreme_c)
+        o3_val = _get_family_obs_value(obs, "old3_extreme_c")
+        if o3_val is not None:
+            old3_g_errs.append(y - o3_val)
+        sm = obs.shadow_extremes_c if hasattr(obs, "shadow_extremes_c") else None
+        if isinstance(sm, dict):
+            for mk, raw_v in sm.items():
+                if raw_v is None:
+                    continue
+                fv = float(raw_v)
+                if math.isfinite(fv):
+                    errs_by_model.setdefault(str(mk), []).append(y - fv)
+
+    prior_by_model: dict[str, float] = {}
+    for mk, vals in errs_by_model.items():
+        if len(vals) >= 5:
+            vals.sort()
+            prior_by_model[mk] = vals[len(vals) // 2]
+        else:
+            prior_by_model[mk] = 0.0
+
+    if len(old3_g_errs) >= 5:
+        med_g = float(np.median(old3_g_errs))
+        old3_prior = (len(old3_g_errs) / (len(old3_g_errs) + 10.0)) * med_g
+    else:
+        old3_prior = 0.0
+
+    max_ts_all = _max_obs_utc(global_bias_obs)
+    if max_ts_all is None or max_ts_all < dec_utc:
+        if len(_GLOBAL_PM_CACHE) >= 48:
+            _GLOBAL_PM_CACHE.clear()
+        _GLOBAL_PM_CACHE[ck] = (global_bias_obs, max_ts_all, g_valid, prior_by_model, old3_prior)
+    return g_valid, prior_by_model, old3_prior
+
+
 def compute_debiased_per_model_details(
     *,
     mu_old3: float,
@@ -1022,6 +1273,7 @@ def compute_debiased_per_model_details(
     skip_synoptic_fallback: bool = False,
     use_clean_direct_nwp_slots: bool = False,
     enable_v4_6_3_shadow_models: bool = False,
+    enable_ncep_aigefs025_slot: bool = False,
 ) -> PerModelDebiasResult:
     """Debias each physical/AI model independently before clean family aggregation.
 
@@ -1039,14 +1291,12 @@ def compute_debiased_per_model_details(
         label="per_model_bias_observation",
         dedupe_by_date=True,
     )
-    g_valid = _filter_valid_bias_obs(
+    g_valid, prior_by_model, old3_prior_b = _get_cached_global_pm_priors(
         global_bias_obs,
         event_local_date=event_local_date,
         decision_time=decision_time,
         window_days=window_days,
         strict_temporal=strict_temporal,
-        label="global_per_model_bias_observation",
-        dedupe_by_date=False,
     )
     w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
     w_old3 = float(family_weights[0])
@@ -1054,17 +1304,33 @@ def compute_debiased_per_model_details(
     w_ai = float(family_weights[2])
     w_mos = float(family_weights[3]) if len(family_weights) >= 4 else 0.0
 
-    b_old3 = _ewma_family_bias(
-        s_valid,
-        g_valid,
-        field_name="old3_extreme_c",
-        event_local_date=event_local_date,
-        half_life_days=half_life_days,
-        shrinkage_days=shrinkage_days,
-        use_robust_t_location=use_robust_t_location,
-        location_nu=location_nu,
-        use_n_eff=True,
-    )
+    # Fast exact old3 bias using cached old3_prior_b
+    hl_o3 = max(1.0, float(half_life_days))
+    w_o3_list: list[float] = []
+    e_o3_list: list[float] = []
+    for o in s_valid:
+        val_o3 = _get_family_obs_value(o, "old3_extreme_c")
+        if val_o3 is None:
+            continue
+        age_o3 = (event_local_date - o.local_date).days
+        if age_o3 <= 0:
+            continue
+        w_o3_list.append(0.5 ** ((age_o3 - 1) / hl_o3))
+        e_o3_list.append(float(o.observed_extreme_c) - val_o3)
+    if not e_o3_list:
+        b_old3 = old3_prior_b
+    else:
+        w_sum_o3 = sum(w_o3_list)
+        if w_sum_o3 <= _EPS:
+            b_old3 = old3_prior_b
+        else:
+            shrk_o3 = max(0.5, float(shrinkage_days))
+            if use_robust_t_location:
+                raw_b_o3 = solve_weighted_t_mle_location(e_o3_list, w_o3_list, nu=location_nu)
+            else:
+                raw_b_o3 = sum(w * e for w, e in zip(w_o3_list, e_o3_list)) / w_sum_o3
+            eff_o3 = (w_sum_o3 * w_sum_o3) / max(sum(w * w for w in w_o3_list), _EPS)
+            b_old3 = (eff_o3 * raw_b_o3 + shrk_o3 * old3_prior_b) / (eff_o3 + shrk_o3)
     d_old3 = float(mu_old3) + b_old3
 
     model_biases_c: dict[str, float] = {}
@@ -1087,6 +1353,7 @@ def compute_debiased_per_model_details(
                 shrinkage_days=shrinkage_days,
                 use_robust_t_location=use_robust_t_location,
                 location_nu=location_nu,
+                precomputed_prior_bias=prior_by_model.get(str(m_name), 0.0),
             )
             model_biases_c[str(m_name)] = b_m
             fval = float(val)
@@ -1117,6 +1384,8 @@ def compute_debiased_per_model_details(
             hr_pool.append(m_name)
     raw_hr, d_hr, b_hr = _agg_pool(hr_pool)
     base_ai = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
+    if enable_ncep_aigefs025_slot:
+        base_ai = (*base_ai, "ncep_aigefs025")
     ai_pool = (*base_ai, *CLEAN_DNWP_AI_MODELS) if use_clean_direct_nwp_slots else base_ai
     raw_ai, d_ai, b_ai = _agg_pool(ai_pool)
     raw_mos: float | None = None
@@ -1571,50 +1840,72 @@ def compute_ewma_t_mle_scale(
     hl = max(1.0, float(half_life_days))
     fallback_std = max(0.35, float(het_std_fallback_c))
 
-    # Global standardized residual prior centered at 1.0
+    # Global standardized residual prior centered at 1.0 (O(1) identity-safe cache when all obs < decision_time)
     dec_utc = decision_time if decision_time.tzinfo is timezone.utc else (
         decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
     )
-    g_z: list[float] = []
-    g_w: list[float] = []
-    g_errs: list[tuple[int, float, float]] = []
-    for obs in global_bias_obs:
-        if not obs.is_routine:
-            continue
-        age = (event_local_date - obs.local_date).days
-        if age <= 0 or age > window_days:
-            continue
-        obs_ts = obs.observed_at_utc
-        if obs_ts is not None:
-            obs_utc = obs_ts if obs_ts.tzinfo is timezone.utc else (
-                obs_ts.replace(tzinfo=timezone.utc) if obs_ts.tzinfo is None else obs_ts.astimezone(timezone.utc)
-            )
-            if obs_utc >= dec_utc:
-                if strict_temporal:
-                    assert_before_decision(obs_ts, decision_time, label="global_bias_observation")
-                continue
-        if obs_field == "raw_forecast_extreme_c":
-            raw_s = getattr(obs, "raw_forecast_std_c", None)
-            ref_s = float(raw_s) if (raw_s is not None and float(raw_s) > 0.25) else fallback_std
-        else:
-            ref_s = (
-                float(obs.forecast_std_c)
-                if (obs.forecast_std_c is not None and obs.forecast_std_c > 0.25)
-                else fallback_std
-            )
-        g_errs.append((age, float(obs.observed_extreme_c) - _obs_forecast_extreme_c(obs, obs_field), ref_s))
+    sc_key = (id(global_bias_obs), event_local_date, int(window_days), hl, float(nu), str(obs_field))
+    sc_cached = _GLOBAL_SCALE_CACHE.get(sc_key)
+    use_cached_gp = False
+    global_prior = 1.0
+    if sc_cached is not None and sc_cached[0] is global_bias_obs:
+        if sc_cached[1] is None or sc_cached[1] < dec_utc:
+            global_prior = sc_cached[2]
+            use_cached_gp = True
 
-    if len(g_errs) >= 15:
-        g_med = sorted(e for _, e, _ in g_errs)[len(g_errs) // 2]
-        for age, err, ref_s in g_errs:
-            g_z.append((err - g_med) / ref_s)
-            g_w.append(0.5 ** ((age - 1) / hl))
-        g_raw = solve_weighted_t_mle_sigma_mult(g_z, g_w, nu=nu)
-        gw_sum = sum(g_w)
-        gn_eff = (gw_sum * gw_sum) / max(sum(w * w for w in g_w), _EPS)
-        global_prior = max(0.75, min(1.35, (gn_eff * g_raw + 30.0 * 1.0) / (gn_eff + 30.0)))
-    else:
-        global_prior = 1.0
+    if not use_cached_gp:
+        g_z: list[float] = []
+        g_w: list[float] = []
+        g_errs: list[tuple[int, float, float]] = []
+        all_have_std = True
+        for obs in global_bias_obs:
+            if not obs.is_routine:
+                continue
+            age = (event_local_date - obs.local_date).days
+            if age <= 0 or age > window_days:
+                continue
+            obs_ts = obs.observed_at_utc
+            if obs_ts is not None:
+                obs_utc = obs_ts if obs_ts.tzinfo is timezone.utc else (
+                    obs_ts.replace(tzinfo=timezone.utc) if obs_ts.tzinfo is None else obs_ts.astimezone(timezone.utc)
+                )
+                if obs_utc >= dec_utc:
+                    if strict_temporal:
+                        assert_before_decision(obs_ts, decision_time, label="global_bias_observation")
+                    continue
+            if obs_field == "raw_forecast_extreme_c":
+                raw_s = getattr(obs, "raw_forecast_std_c", None)
+                if raw_s is not None and float(raw_s) > 0.25:
+                    ref_s = float(raw_s)
+                else:
+                    ref_s = fallback_std
+                    all_have_std = False
+            else:
+                if obs.forecast_std_c is not None and obs.forecast_std_c > 0.25:
+                    ref_s = float(obs.forecast_std_c)
+                else:
+                    ref_s = fallback_std
+                    all_have_std = False
+            g_errs.append((age, float(obs.observed_extreme_c) - _obs_forecast_extreme_c(obs, obs_field), ref_s))
+
+        if len(g_errs) >= 15:
+            g_med = sorted(e for _, e, _ in g_errs)[len(g_errs) // 2]
+            for age, err, ref_s in g_errs:
+                g_z.append((err - g_med) / ref_s)
+                g_w.append(0.5 ** ((age - 1) / hl))
+            g_raw = solve_weighted_t_mle_sigma_mult(g_z, g_w, nu=nu)
+            gw_sum = sum(g_w)
+            gn_eff = (gw_sum * gw_sum) / max(sum(w * w for w in g_w), _EPS)
+            global_prior = max(0.75, min(1.35, (gn_eff * g_raw + 30.0 * 1.0) / (gn_eff + 30.0)))
+        else:
+            global_prior = 1.0
+
+        if all_have_std:
+            max_ts_sc = _max_obs_utc(global_bias_obs)
+            if max_ts_sc is None or max_ts_sc < dec_utc:
+                if len(_GLOBAL_SCALE_CACHE) >= 48:
+                    _GLOBAL_SCALE_CACHE.clear()
+                _GLOBAL_SCALE_CACHE[sc_key] = (global_bias_obs, max_ts_sc, global_prior)
 
     s_valid = _filter_valid_bias_obs(
         recent_bias_obs,
@@ -1802,6 +2093,9 @@ def compute_external_mos_posterior(
     dedupe_nbm_anchor: bool = False,
     use_direct_nwp_anchor: bool = False,
     station_timezone: str | None = None,
+    enable_intl_taf_anchor: bool = False,
+    taf_bias_c: float = 0.0,
+    us_lowest_lamp_unc_c: float | None = None,
 ) -> tuple[float, float]:
     """Blend external $0 MOS/TAF/LAMP anchors and contract sigma_c smoothly on agreement.
 
@@ -1811,6 +2105,7 @@ def compute_external_mos_posterior(
         return 0.0, 1.0
     meta = ensemble.metadata
     by_date = meta.get("mos_anchors_by_date")
+    has_dated_day_meta = False
     if local_date is not None and isinstance(by_date, dict) and by_date:
         day_meta = by_date.get(local_date.isoformat())
         if not isinstance(day_meta, dict) or not day_meta:
@@ -1819,6 +2114,7 @@ def compute_external_mos_posterior(
             src_meta = {}
         else:
             src_meta = day_meta
+            has_dated_day_meta = True
     else:
         src_meta = meta
 
@@ -1830,6 +2126,7 @@ def compute_external_mos_posterior(
         else False
     )
     nbm_candidates = ("nbp",) if eff_skip_nbm else ("nbp", "nbm")
+    intl_taf_direct_val: float | None = None
     if use_v4_6_aligned_calibration:
         reg_u = (region or "").strip().upper()
         prefix_list_v46: list[tuple[str, ...]] = []
@@ -1838,19 +2135,55 @@ def compute_external_mos_posterior(
             if hours_to_close is None or float(hours_to_close) <= 30.0:
                 prefix_list_v46.append(("lamp",))
             prefix_list_v46.append(("nws_point",))
-            prefix_list_v46.append(("taf",))
+            if not enable_intl_taf_anchor or polarity == Polarity.HIGHEST:
+                prefix_list_v46.append(("taf",))
+            elif polarity == Polarity.LOWEST and has_dated_day_meta:
+                raw_taf = src_meta.get(f"taf_{suffix}")
+                if raw_taf is not None:
+                    try:
+                        ft = float(raw_taf)
+                        if math.isfinite(ft):
+                            intl_taf_direct_val = ft + float(taf_bias_c)
+                    except (TypeError, ValueError):
+                        pass
         elif reg_u == "EU":
             prefix_list_v46.append(("mosmix",))
-            prefix_list_v46.append(("taf",))
+            if not enable_intl_taf_anchor:
+                prefix_list_v46.append(("taf",))
+            elif polarity == Polarity.LOWEST and has_dated_day_meta:
+                # Hard ban on TAF in EU_HIGHEST (corr = -0.398); allow debiased TAF in LOWEST
+                raw_taf = src_meta.get(f"taf_{suffix}")
+                if raw_taf is not None:
+                    try:
+                        ft = float(raw_taf)
+                        if math.isfinite(ft):
+                            intl_taf_direct_val = ft + float(taf_bias_c)
+                    except (TypeError, ValueError):
+                        pass
         else:
             if enable_asia_mosmix_anchor:
                 prefix_list_v46.append(("mosmix",))
-            prefix_list_v46.append(("taf",))
+            if not enable_intl_taf_anchor:
+                prefix_list_v46.append(("taf",))
+            elif has_dated_day_meta:
+                raw_taf = src_meta.get(f"taf_{suffix}")
+                if raw_taf is not None:
+                    try:
+                        ft = float(raw_taf)
+                        if math.isfinite(ft):
+                            intl_taf_direct_val = ft + float(taf_bias_c)
+                    except (TypeError, ValueError):
+                        pass
         prefix_groups: tuple[tuple[str, ...], ...] = tuple(prefix_list_v46)
+        lamp_unc = (
+            max(0.35, float(us_lowest_lamp_unc_c))
+            if (us_lowest_lamp_unc_c is not None and reg_u == "US" and polarity == Polarity.LOWEST)
+            else 0.85
+        )
         default_unc_by_pref: dict[str, float] = {
             "mosmix": 0.80,
             "nbm": 0.85,
-            "lamp": 0.85,
+            "lamp": lamp_unc,
             "nws_point": 0.95,
             "taf": 1.45,
         }
@@ -1925,6 +2258,11 @@ def compute_external_mos_posterior(
                 entries.append(("dnwp_national_local", dnwp_slots["dnwp_national_local"], 0.80))
 
     if not entries:
+        if intl_taf_direct_val is not None:
+            reg_u_t = (region or "").strip().upper()
+            w_taf = 0.15 if (polarity == Polarity.HIGHEST and reg_u_t not in {"US", "EU"}) else 0.10
+            taf_delta = max(-2.5, min(2.5, intl_taf_direct_val - emos_mean_c))
+            return w_taf * taf_delta, 1.0
         return 0.0, 1.0
 
     eff_emos_std = max(0.35, float(emos_std_c)) if emos_std_c is not None else 1.0
@@ -1958,6 +2296,11 @@ def compute_external_mos_posterior(
 
     raw_delta = max(-2.5, min(2.5, anchor_mean - emos_mean_c))
     shift_c = eff_weight * raw_delta
+    if intl_taf_direct_val is not None:
+        reg_u_t = (region or "").strip().upper()
+        w_taf = 0.15 if (polarity == Polarity.HIGHEST and reg_u_t not in {"US", "EU"}) else 0.10
+        taf_delta = max(-2.5, min(2.5, intl_taf_direct_val - (emos_mean_c + shift_c)))
+        shift_c += w_taf * taf_delta
 
     sigma_scale = 1.0
     eff_shrink_str = (
@@ -2068,3 +2411,340 @@ def compute_nbp_relative_spread_scale(
     ref = max(0.5, float(ref_span_c))
     mult = (span / ref) ** max(0.0, min(0.8, float(alpha)))
     return max(0.75, min(1.35, mult))
+
+
+def compute_shadow_slot_ewma_bias(
+    *,
+    model_name: str,
+    recent_bias_obs: Sequence[Any],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    half_life_days: float = 8.0,
+    shrinkage_days: float = 4.5,
+    strict_temporal: bool = False,
+    use_robust_t_location: bool = True,
+    location_nu: float = 6.0,
+) -> float:
+    """Public causal EWMA bias estimator for any single shadow/MOS slot (e.g. ``mos:taf_high_c``)."""
+    s_valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="slot_bias_observation",
+        dedupe_by_date=True,
+    )
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="global_slot_bias_observation",
+        dedupe_by_date=False,
+    )
+    return _ewma_shadow_model_bias(
+        s_valid,
+        g_valid,
+        model_name=model_name,
+        event_local_date=event_local_date,
+        half_life_days=half_life_days,
+        shrinkage_days=shrinkage_days,
+        use_robust_t_location=use_robust_t_location,
+        location_nu=location_nu,
+    )
+
+
+def extract_forecast_dtr_c(day_trajectories: Sequence[Sequence[float]]) -> float | None:
+    """Compute forecasted diurnal temperature range (max - min of hourly ensemble mean) in °C."""
+    if not day_trajectories:
+        return None
+    n_h = len(day_trajectories[0])
+    if n_h < 6:
+        return None
+    n_m = len(day_trajectories)
+    hourly_means = [
+        sum(float(traj[h]) for traj in day_trajectories) / n_m
+        for h in range(n_h)
+    ]
+    dtr = max(hourly_means) - min(hourly_means)
+    return float(dtr) if math.isfinite(dtr) and dtr >= 0.0 else None
+
+
+def compute_dtr_kalman_adjustment_c(
+    *,
+    dtr_fcst_c: float | None,
+    recent_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    window_days: int = 60,
+    min_obs: int = 14,
+    max_abs_beta: float = 0.15,
+    q_alpha: float = 0.04,
+    q_beta: float = 0.0005,
+    r_obs: float = 1.5,
+    strict_temporal: bool = False,
+) -> float:
+    """Patch B1: 2-parameter AMOS Kalman filter DTR-dependent bias anomaly adjustment in °C.
+
+    Models ``err_t = alpha_t + beta_t * clip(DTR_fcst - DTR_bar, -6, +6)`` strictly causally
+    on station history (< event_local_date, observed_at_utc < decision_time) and returns
+    ONLY the zero-centered slope term ``beta_t * clip(DTR_fcst - DTR_bar, -6, +6)`` so
+    average-DTR days keep the exact calibrated Layer-0 EWMA center.
+    """
+    if dtr_fcst_c is None or not math.isfinite(float(dtr_fcst_c)):
+        return 0.0
+    s_valid = _filter_valid_bias_obs(
+        recent_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="dtr_kalman_observation",
+        dedupe_by_date=True,
+    )
+    dtr_obs = [
+        o for o in s_valid
+        if getattr(o, "forecast_dtr_c", None) is not None
+        and math.isfinite(float(o.forecast_dtr_c))
+    ]
+    if len(dtr_obs) < max(5, int(min_obs)):
+        return 0.0
+
+    dtr_obs.sort(key=lambda o: o.local_date)
+    dtr_bar = sum(float(o.forecast_dtr_c) for o in dtr_obs) / len(dtr_obs)
+
+    # 2x2 scalar Kalman filter state: theta = [alpha, beta], P = [[p00, p01], [p10, p11]]
+    alpha = 0.0
+    beta = 0.0
+    p00, p01, p11 = 1.0, 0.0, 0.005
+    qa = max(1e-5, float(q_alpha))
+    qb = max(1e-6, float(q_beta))
+    r = max(0.1, float(r_obs))
+    lim_beta = max(0.01, float(max_abs_beta))
+
+    for o in dtr_obs:
+        x = max(-6.0, min(6.0, float(o.forecast_dtr_c) - dtr_bar))
+        y = float(o.observed_extreme_c) - float(o.forecast_extreme_c)
+        # Predict step
+        p00 += qa
+        p11 += qb
+        # Innovation
+        pred = alpha + beta * x
+        innov = y - pred
+        # S = H P H^T + R
+        s_val = p00 + 2.0 * x * p01 + (x * x) * p11 + r
+        if s_val <= _EPS:
+            continue
+        k0 = (p00 + p01 * x) / s_val
+        k1 = (p01 + p11 * x) / s_val
+        alpha += k0 * innov
+        beta = max(-lim_beta, min(lim_beta, beta + k1 * innov))
+        # Joseph-safe / standard covariance update
+        np00 = max(1e-6, (1.0 - k0) * p00 - k0 * x * p01)
+        np01 = (1.0 - k0) * p01 - k0 * x * p11
+        np11 = max(1e-7, p11 - k1 * (p01 + x * p11))
+        p00, p01, p11 = np00, np01, np11
+
+    x_now = max(-6.0, min(6.0, float(dtr_fcst_c) - dtr_bar))
+    return float(beta * x_now)
+
+
+_ADAWEATHER_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, float]]] = {}
+
+
+def compute_adaweather_model_weights(
+    *,
+    base_weights: Mapping[str, float],
+    candidate_models: Sequence[str],
+    global_bias_obs: Sequence[Any],
+    event_local_date: date,
+    decision_time: datetime,
+    same_region_icaos: frozenset[str] | None = None,
+    window_days: int = 60,
+    gamma: float = 0.96,
+    eta: float = 0.35,
+    blend_lambda: float = 0.40,
+    min_obs_days: int = 14,
+    bias_half_life_days: float = 8.0,
+    bias_shrinkage_days: float = 4.5,
+    strict_temporal: bool = False,
+) -> dict[str, float]:
+    """Patch B2: Regularized online AdaWeather (Hedge) shadow model weights over prior.
+
+    Updates strictly causally on debiased squared errors for ``date < event_local_date``
+    within the station's region and blends ``(1 - lambda) * w_prior + lambda * w_ada``.
+    Models with fewer than ``min_obs_days`` observed days retain ``w_prior`` unchanged.
+    """
+    out = dict(base_weights)
+    cands = [str(m) for m in candidate_models]
+    if len(cands) < 2 or blend_lambda <= _EPS or eta <= _EPS:
+        return out
+
+    # Identity-safe cache: depends only on immutable global_bias_obs tuple + date + pool + hyperparameters
+    # (when strict_temporal=True and global_bias_obs is a tuple from replay baker, all rows are already < decision_time).
+    ada_ck: tuple[Any, ...] | None = None
+    if isinstance(global_bias_obs, tuple):
+        ada_ck = (
+            id(global_bias_obs),
+            len(global_bias_obs),
+            tuple(cands),
+            same_region_icaos,
+            event_local_date,
+            window_days,
+            gamma,
+            eta,
+            blend_lambda,
+            min_obs_days,
+            bias_half_life_days,
+            bias_shrinkage_days,
+            tuple(base_weights.get(m) for m in cands),
+        )
+        cached_ada = _ADAWEATHER_CACHE.get(ada_ck)
+        if cached_ada is not None and cached_ada[0] is global_bias_obs:
+            out.update(cached_ada[1])
+            return out
+
+    g_valid = _filter_valid_bias_obs(
+        global_bias_obs,
+        event_local_date=event_local_date,
+        decision_time=decision_time,
+        window_days=window_days,
+        strict_temporal=strict_temporal,
+        label="adaweather_bias_observation",
+        dedupe_by_date=False,
+    )
+    if same_region_icaos is not None:
+        g_valid = [
+            o for o in g_valid
+            if getattr(o, "station_icao", None)
+            and str(o.station_icao).strip().upper() in same_region_icaos
+        ]
+    if not g_valid:
+        if ada_ck is not None:
+            if len(_ADAWEATHER_CACHE) >= 256:
+                _ADAWEATHER_CACHE.clear()
+            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+        return out
+
+    # Group strictly by local_date in chronological order for causal per-station bias tracking
+    by_date: dict[date, list[Any]] = {}
+    for o in g_valid:
+        by_date.setdefault(o.local_date, []).append(o)
+    sorted_dates = sorted(by_date.keys())
+
+    hl = max(1.0, float(bias_half_life_days))
+    decay = 0.5 ** (1.0 / hl)
+    shrk = max(0.5, float(bias_shrinkage_days))
+    eff_gamma = max(0.5, min(0.999, float(gamma)))
+
+    ewma_mse_num: dict[str, float] = {m: 0.0 for m in cands}
+    ewma_mse_den: dict[str, float] = {m: 0.0 for m in cands}
+    obs_days_cnt: dict[str, int] = {m: 0 for m in cands}
+
+    # Causal rolling bias state per (station, model): (ewma_err_num, ewma_w_den, last_date)
+    st_bias_state: dict[tuple[str, str], tuple[float, float, date]] = {}
+    reg_errs_by_model: dict[str, list[float]] = {m: [] for m in cands}
+
+    for d in sorted_dates:
+        age = (event_local_date - d).days
+        if age <= 0:
+            continue
+        day_weight = eff_gamma ** (age - 1)
+        day_sq_errs: dict[str, list[float]] = {}
+        day_commits: list[tuple[str, str, float]] = []
+        # Compute per-model regional median once per day (reg_errs_by_model is updated only at end of day!)
+        day_prior_b = {
+            m: (float(np.median(reg_errs_by_model[m])) if len(reg_errs_by_model[m]) >= 5 else 0.0)
+            for m in cands
+        }
+
+        for o in by_date[d]:
+            sm = getattr(o, "shadow_extremes_c", None)
+            if not isinstance(sm, dict):
+                continue
+            st = str(getattr(o, "station_icao", "") or "").strip().upper()
+            obs_y = float(o.observed_extreme_c)
+            for m in cands:
+                raw_v = sm.get(m)
+                if raw_v is None:
+                    continue
+                fv = float(raw_v)
+                if not math.isfinite(fv):
+                    continue
+                prior_b = day_prior_b[m]
+                prev = st_bias_state.get((st, m))
+                if prev is not None:
+                    p_num, p_den, p_d = prev
+                    gap = max(1, (d - p_d).days)
+                    fac = decay ** gap
+                    c_num = p_num * fac
+                    c_den = p_den * fac
+                    raw_b = c_num / max(c_den, _EPS)
+                    b_causal = (c_den * raw_b + shrk * prior_b) / (c_den + shrk)
+                else:
+                    b_causal = prior_b
+                deb_err = obs_y - (fv + b_causal)
+                day_sq_errs.setdefault(m, []).append(deb_err * deb_err)
+                day_commits.append((st, m, obs_y - fv))
+
+        for m, sqs in day_sq_errs.items():
+            if not sqs:
+                continue
+            mse_d = sum(sqs) / len(sqs)
+            ewma_mse_num[m] += day_weight * mse_d
+            ewma_mse_den[m] += day_weight
+            obs_days_cnt[m] += 1
+
+        # Commit today's errors AFTER scoring today (strictly causal!)
+        for st, m, raw_err in day_commits:
+            reg_errs_by_model[m].append(raw_err)
+            prev = st_bias_state.get((st, m))
+            if prev is not None:
+                p_num, p_den, p_d = prev
+                gap = max(1, (d - p_d).days)
+                fac = decay ** gap
+                st_bias_state[(st, m)] = (p_num * fac + raw_err, p_den * fac + 1.0, d)
+            else:
+                st_bias_state[(st, m)] = (raw_err, 1.0, d)
+
+    eligible = [m for m in cands if obs_days_cnt[m] >= int(min_obs_days) and ewma_mse_den[m] > _EPS]
+    if len(eligible) < 2:
+        if ada_ck is not None:
+            if len(_ADAWEATHER_CACHE) >= 256:
+                _ADAWEATHER_CACHE.clear()
+            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+        return out
+
+    mses = {m: ewma_mse_num[m] / ewma_mse_den[m] for m in eligible}
+    min_mse = min(mses.values())
+    prior_sum = sum(max(0.05, float(base_weights.get(m, DEFAULT_SHADOW_MODEL_WEIGHTS.get(m, 0.30)))) for m in eligible)
+    raw_ada = {
+        m: max(0.05, float(base_weights.get(m, DEFAULT_SHADOW_MODEL_WEIGHTS.get(m, 0.30))))
+        * math.exp(-float(eta) * (mses[m] - min_mse))
+        for m in eligible
+    }
+    ada_sum = sum(raw_ada.values())
+    if ada_sum <= _EPS:
+        if ada_ck is not None:
+            if len(_ADAWEATHER_CACHE) >= 256:
+                _ADAWEATHER_CACHE.clear()
+            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+        return out
+
+    lam = max(0.0, min(1.0, float(blend_lambda)))
+    updates: dict[str, float] = {}
+    for m in eligible:
+        w_p = max(0.05, float(base_weights.get(m, DEFAULT_SHADOW_MODEL_WEIGHTS.get(m, 0.30))))
+        w_a = raw_ada[m] * (prior_sum / ada_sum)
+        val = max(0.05, (1.0 - lam) * w_p + lam * w_a)
+        out[m] = val
+        updates[m] = val
+    if ada_ck is not None:
+        if len(_ADAWEATHER_CACHE) >= 256:
+            _ADAWEATHER_CACHE.clear()
+        _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, updates)
+    return out

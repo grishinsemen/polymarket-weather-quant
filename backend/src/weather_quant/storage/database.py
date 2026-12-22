@@ -954,6 +954,27 @@ class Database:
         )
         await self.conn.commit()
 
+    async def prune_quarantined_events(self, keep_event_ids: set[str]) -> int:
+        """Delete quarantined events not in *keep_event_ids* (e.g. closed on Gamma)."""
+        async with self.conn.execute("SELECT event_id FROM quarantined_events") as cursor:
+            existing_ids = [row["event_id"] for row in await cursor.fetchall()]
+        stale_ids = [eid for eid in existing_ids if eid not in keep_event_ids]
+        if not stale_ids:
+            return 0
+        deleted = 0
+        chunk_size = 500
+        for idx in range(0, len(stale_ids), chunk_size):
+            chunk = stale_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = await self.conn.execute(
+                f"DELETE FROM quarantined_events WHERE event_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            deleted += int(cur.rowcount or 0)
+        if deleted > 0:
+            await self.conn.commit()
+        return deleted
+
     async def list_quarantined_events(self) -> list[QuarantinedEvent]:
         async with self.conn.execute(
             "SELECT * FROM quarantined_events ORDER BY quarantined_at_utc DESC"

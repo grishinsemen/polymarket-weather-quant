@@ -419,6 +419,7 @@ def parse_grib2_idx(
 
 
 _ECCODES_LOCK = threading.Lock()
+ECCODES_LOCK = _ECCODES_LOCK
 _GRID_STATION_STENCIL_CACHE: dict[
     tuple[int, int, int, int, int, str, str],
     tuple[tuple[int, float], ...],
@@ -1517,12 +1518,16 @@ class DirectNwpShadowFeed:
         s3_probe_cache_minutes: int = 20,
         enable_grib2_decode: bool = True,
         enable_icon_d2_eps_shadow: bool = False,
+        enable_c2_extremes_shadow: bool = False,
+        enable_c3_regional_shadow: bool = False,
         failure_cooldown_minutes: int = 20,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self.enabled = bool(enabled)
         self.enable_grib2_decode = bool(enable_grib2_decode)
         self.enable_icon_d2_eps_shadow = bool(enable_icon_d2_eps_shadow)
+        self.enable_c2_extremes_shadow = bool(enable_c2_extremes_shadow)
+        self.enable_c3_regional_shadow = bool(enable_c3_regional_shadow)
         self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
         self._failure_until: dict[str, datetime] = {}
         self._nws_hourly = NwsHourlyGridpointClient(client=client, clock=self._clock)
@@ -1532,6 +1537,23 @@ class DirectNwpShadowFeed:
         self._ecmwf_aifs = EcmwfAifsOpenDataClient(client=client, clock=self._clock)
         self._dwd_icon_d2 = DwdIconD2ProbeClient(client=client, clock=self._clock)
         self._dwd_icon_d2_eps = DwdIconD2EpsShadowClient(client=client, clock=self._clock)
+        from weather_quant.feeds.c2_extremes import (
+            EcmwfIfsExtremesClient,
+            NoaaNbmV51MinMaxClient,
+            NoaaRrfsV1Client,
+        )
+        from weather_quant.feeds.c3_regional import (
+            IntradaySubDegreeLeadClient,
+            MeteoSwissIconCh1Client,
+            MetNorwayLocationforecastClient,
+        )
+
+        self._rrfs_v1 = NoaaRrfsV1Client(client=client, clock=self._clock)
+        self._nbm_v51_minmax = NoaaNbmV51MinMaxClient(client=client, clock=self._clock)
+        self._ecmwf_ifs_ext = EcmwfIfsExtremesClient(client=client, clock=self._clock)
+        self._meteoswiss_ch1 = MeteoSwissIconCh1Client(client=client, clock=self._clock)
+        self._metno_client = MetNorwayLocationforecastClient(client=client, clock=self._clock)
+        self._intraday_lead = IntradaySubDegreeLeadClient(client=client, clock=self._clock)
         self._station_ttl = timedelta(minutes=max(5, station_cache_minutes))
         self._s3_ttl = timedelta(minutes=max(5, s3_probe_cache_minutes))
         self._station_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
@@ -1540,6 +1562,12 @@ class DirectNwpShadowFeed:
         self._s3_cache: tuple[datetime, dict[str, Any]] | None = None
         self._intl_direct_cache: tuple[datetime, dict[str, Any]] | None = None
         self._ecmwf_aifs_series_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self._ecmwf_ifs_ext_cache: tuple[str, dict[str, dict[str, dict[str, Any]]]] | None = None
+        self._rrfs_ext_cache: tuple[str, dict[str, dict[str, dict[str, Any]]]] | None = None
+        self._nbm_minmax_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self._meteoswiss_ch1_cache: tuple[datetime, str, dict[str, dict[str, Any]]] | None = None
+        self._metno_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
+        self._intraday_lead_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
         self._icon_d2_eps_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
         self._grib_hourly_cache: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
 
@@ -1617,6 +1645,13 @@ class DirectNwpShadowFeed:
                         intl_probes["dwd_icon_d2_cycle"] = dwd_res
                 except Exception as exc:
                     logger.debug("DirectNwpShadowFeed DWD ICON-D2 probe failed: %s", exc)
+                if self.enable_c2_extremes_shadow:
+                    try:
+                        ifs_res = await self._ecmwf_ifs_ext.probe_latest_cycle()
+                        if ifs_res is not None:
+                            intl_probes["ecmwf_ifs_extremes_cycle"] = ifs_res
+                    except Exception as exc:
+                        logger.debug("DirectNwpShadowFeed ECMWF IFS extremes probe failed: %s", exc)
                 if intl_probes:
                     self._clear_failure("intl_probes")
                     self._intl_direct_cache = (now_u, intl_probes)
@@ -1653,6 +1688,40 @@ class DirectNwpShadowFeed:
                             aifs_map = self._ecmwf_aifs_series_cache[1] if self._ecmwf_aifs_series_cache else {}
                     if icao in aifs_map:
                         intl_payload["ecmwf_aifs_direct_hourly"] = aifs_map[icao]
+            if self.enable_c2_extremes_shadow and "ecmwf_ifs_extremes_cycle" in intl_probes:
+                ifs_cyc = intl_probes["ecmwf_ifs_extremes_cycle"]
+                intl_payload["ecmwf_ifs_extremes_cycle"] = ifs_cyc
+                ifs_cyc_iso = ifs_cyc.get("cycle_init_utc") if isinstance(ifs_cyc, dict) else None
+                if self.enable_grib2_decode and isinstance(ifs_cyc_iso, str):
+                    ifs_fail_key = f"ecmwf_ifs_ext:{ifs_cyc_iso}"
+                    if self._ecmwf_ifs_ext_cache is not None and self._ecmwf_ifs_ext_cache[0] == ifs_cyc_iso:
+                        ifs_map = self._ecmwf_ifs_ext_cache[1]
+                    elif self._in_failure_cooldown(ifs_fail_key, now_u):
+                        ifs_map = self._ecmwf_ifs_ext_cache[1] if self._ecmwf_ifs_ext_cache else {}
+                    else:
+                        from weather_quant.feeds.c2_extremes import ECMWF_IFS_3H_STEPS
+
+                        all_fleet = list(STATION_CATALOG.values())
+                        try:
+                            ifs_map = await asyncio.wait_for(
+                                self._ecmwf_ifs_ext.fetch_cycle_extremes(
+                                    _parse_iso_utc(ifs_cyc_iso),
+                                    ECMWF_IFS_3H_STEPS,
+                                    all_fleet,
+                                ),
+                                timeout=35.0,
+                            )
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed ECMWF IFS mx2t3/mn2t3 decode failed: %r", exc)
+                            ifs_map = {}
+                        if ifs_map:
+                            self._clear_failure(ifs_fail_key)
+                            self._ecmwf_ifs_ext_cache = (ifs_cyc_iso, ifs_map)
+                        else:
+                            self._mark_failure(ifs_fail_key, now_u)
+                            ifs_map = self._ecmwf_ifs_ext_cache[1] if self._ecmwf_ifs_ext_cache else {}
+                    if icao in ifs_map:
+                        intl_payload.update(ifs_map[icao])
             if icao in ICON_D2_DOMAIN_STATIONS and "dwd_icon_d2_cycle" in intl_probes:
                 dwd_cyc = intl_probes["dwd_icon_d2_cycle"]
                 intl_payload["dwd_icon_d2_cycle"] = dwd_cyc
@@ -1683,6 +1752,83 @@ class DirectNwpShadowFeed:
                             eps_map = self._icon_d2_eps_cache[1] if self._icon_d2_eps_cache else {}
                     if icao in eps_map:
                         intl_payload["dwd_icon_d2_eps"] = eps_map[icao]
+
+            if self.enable_c3_regional_shadow:
+                from weather_quant.feeds.c3_regional import (
+                    ICON_CH1_EPS_STATIONS,
+                    INTRADAY_LEAD_STATIONS,
+                    METNO_TARGET_STATIONS,
+                )
+
+                # C3.2: MeteoSwiss STAC ICON-CH1-EPS (fleet-shared across 6 EU stations, 30m TTL)
+                if icao in ICON_CH1_EPS_STATIONS and self.enable_grib2_decode:
+                    ch1_cached = self._meteoswiss_ch1_cache
+                    if ch1_cached is not None and (now_u - ch1_cached[0]) < self._station_ttl:
+                        ch1_map = ch1_cached[2]
+                    elif self._in_failure_cooldown("meteoswiss_ch1", now_u):
+                        ch1_map = ch1_cached[2] if ch1_cached is not None else {}
+                    else:
+                        try:
+                            ch1_res = await asyncio.wait_for(
+                                self._meteoswiss_ch1.fetch_latest_cycle_hourly(),
+                                timeout=30.0,
+                            )
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed MeteoSwiss ICON-CH1 failed: %r", exc)
+                            ch1_res = None
+                        if ch1_res is not None:
+                            self._clear_failure("meteoswiss_ch1")
+                            self._meteoswiss_ch1_cache = (now_u, ch1_res[0], ch1_res[1])
+                            ch1_map = ch1_res[1]
+                        else:
+                            self._mark_failure("meteoswiss_ch1", now_u)
+                            ch1_map = ch1_cached[2] if ch1_cached is not None else {}
+                    if icao in ch1_map:
+                        intl_payload["meteoswiss_icon_ch1_hourly"] = ch1_map[icao]
+
+                # C3.3: MET Norway Locationforecast 2.0 (EFHK, 30m TTL)
+                if icao in METNO_TARGET_STATIONS:
+                    mn_cached = self._metno_cache.get(icao)
+                    if mn_cached is not None and (now_u - mn_cached[0]) < self._station_ttl:
+                        mn_data = mn_cached[1]
+                    elif self._in_failure_cooldown(f"metno:{icao}", now_u):
+                        mn_data = mn_cached[1] if mn_cached is not None else {}
+                    else:
+                        try:
+                            mn_data = await self._metno_client.fetch_hourly(station) or {}
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed MET Norway failed for %s: %s", icao, exc)
+                            mn_data = {}
+                        if mn_data:
+                            self._clear_failure(f"metno:{icao}")
+                            self._metno_cache[icao] = (now_u, mn_data)
+                        else:
+                            self._mark_failure(f"metno:{icao}", now_u)
+                            mn_data = mn_cached[1] if mn_cached is not None else {}
+                    if mn_data:
+                        intl_payload["metno_locationforecast_hourly"] = mn_data
+
+                # C3.4: 0.1C intraday leads (JMA AMeDAS 44166 for RJTT, NEA S24 for WSSS, 5m TTL)
+                if icao in INTRADAY_LEAD_STATIONS:
+                    lead_cached = self._intraday_lead_cache.get(icao)
+                    if lead_cached is not None and (now_u - lead_cached[0]) < timedelta(minutes=5):
+                        lead_data = lead_cached[1]
+                    elif self._in_failure_cooldown(f"lead01:{icao}", now_u):
+                        lead_data = lead_cached[1] if lead_cached is not None else {}
+                    else:
+                        try:
+                            lead_data = await self._intraday_lead.fetch_lead(station) or {}
+                        except Exception as exc:
+                            logger.debug("DirectNwpShadowFeed 0.1C lead failed for %s: %s", icao, exc)
+                            lead_data = {}
+                        if lead_data:
+                            self._clear_failure(f"lead01:{icao}")
+                            self._intraday_lead_cache[icao] = (now_u, lead_data)
+                        else:
+                            self._mark_failure(f"lead01:{icao}", now_u)
+                            lead_data = lead_cached[1] if lead_cached is not None else {}
+                    if lead_data:
+                        intl_payload["intraday_lead_0p1c"] = lead_data
             return intl_payload
 
         payload: dict[str, Any] = {}
@@ -1747,6 +1893,13 @@ class DirectNwpShadowFeed:
                     res = None
                 if res is not None:
                     s3_data[f"{model_name}_s3_cycle"] = res
+            if self.enable_c2_extremes_shadow:
+                try:
+                    rrfs_res = await self._rrfs_v1.probe_latest_cycle()
+                    if rrfs_res is not None:
+                        s3_data["rrfs_s3_cycle"] = rrfs_res
+                except Exception as exc:
+                    logger.debug("DirectNwpShadowFeed RRFS v1 S3 probe failed: %s", exc)
             if s3_data:
                 self._clear_failure("s3_probes")
                 self._s3_cache = (now_u, s3_data)
@@ -1792,4 +1945,71 @@ class DirectNwpShadowFeed:
                     st_series = station_map.get(icao)
                     if st_series:
                         payload[payload_key] = st_series
+                if self.enable_c2_extremes_shadow:
+                    # C2.1: NOAA RRFS v1 3km CONUS true TMAX:2m / TMIN:2m
+                    rrfs_cyc = s3_data.get("rrfs_s3_cycle")
+                    rrfs_cyc_iso = rrfs_cyc.get("cycle_init_utc") if isinstance(rrfs_cyc, dict) else None
+                    if isinstance(rrfs_cyc_iso, str):
+                        rrfs_fail_key = f"s3_rrfs_ext:{rrfs_cyc_iso}"
+                        if self._rrfs_ext_cache is not None and self._rrfs_ext_cache[0] == rrfs_cyc_iso:
+                            rrfs_map = self._rrfs_ext_cache[1]
+                        elif self._in_failure_cooldown(rrfs_fail_key, now_u):
+                            rrfs_map = self._rrfs_ext_cache[1] if self._rrfs_ext_cache else {}
+                        else:
+                            rrfs_dt = _parse_iso_utc(rrfs_cyc_iso)
+                            fh_end = 31 if rrfs_dt.hour in (0, 6, 12, 18) else 19
+                            try:
+                                rrfs_map = await asyncio.wait_for(
+                                    self._rrfs_v1.fetch_cycle_extremes(
+                                        rrfs_dt,
+                                        list(range(2, fh_end, 2)),
+                                        us_fleet,
+                                    ),
+                                    timeout=45.0,
+                                )
+                            except Exception as exc:
+                                logger.debug("DirectNwpShadowFeed RRFS v1 decode failed: %r", exc)
+                                rrfs_map = {}
+                            if rrfs_map:
+                                self._clear_failure(rrfs_fail_key)
+                                self._rrfs_ext_cache = (rrfs_cyc_iso, rrfs_map)
+                            else:
+                                self._mark_failure(rrfs_fail_key, now_u)
+                                rrfs_map = self._rrfs_ext_cache[1] if self._rrfs_ext_cache else {}
+                        if icao in rrfs_map:
+                            payload.update(rrfs_map[icao])
+
+                    # C2.2: NOAA NBM v5.1 calibrated 12h MaxT / MinT (reuses nbm_s3_cycle)
+                    nbm_cyc = s3_data.get("nbm_s3_cycle")
+                    nbm_cyc_iso = nbm_cyc.get("cycle_init_utc") if isinstance(nbm_cyc, dict) else None
+                    if isinstance(nbm_cyc_iso, str):
+                        nbm_mm_fail_key = f"s3_nbm_mm:{nbm_cyc_iso}"
+                        if self._nbm_minmax_cache is not None and self._nbm_minmax_cache[0] == nbm_cyc_iso:
+                            nbm_mm_map = self._nbm_minmax_cache[1]
+                        elif self._in_failure_cooldown(nbm_mm_fail_key, now_u):
+                            nbm_mm_map = self._nbm_minmax_cache[1] if self._nbm_minmax_cache else {}
+                        else:
+                            try:
+                                nbm_mm_map = await asyncio.wait_for(
+                                    self._nbm_v51_minmax.fetch_cycle_minmax(
+                                        _parse_iso_utc(nbm_cyc_iso),
+                                        us_fleet,
+                                    ),
+                                    timeout=30.0,
+                                )
+                            except Exception as exc:
+                                logger.debug("DirectNwpShadowFeed NBM v5.1 minmax decode failed: %r", exc)
+                                nbm_mm_map = {}
+                            if nbm_mm_map:
+                                self._clear_failure(nbm_mm_fail_key)
+                                self._nbm_minmax_cache = (nbm_cyc_iso, nbm_mm_map)
+                            else:
+                                self._mark_failure(nbm_mm_fail_key, now_u)
+                                nbm_mm_map = self._nbm_minmax_cache[1] if self._nbm_minmax_cache else {}
+                        if icao in nbm_mm_map:
+                            payload["nbm_v51_minmax"] = nbm_mm_map[icao]
+
+                    # C2.3: ECMWF IFS mx2t3 / mn2t3 also attached for US stations if fleet cache is warm
+                    if self._ecmwf_ifs_ext_cache is not None and icao in self._ecmwf_ifs_ext_cache[1]:
+                        payload.update(self._ecmwf_ifs_ext_cache[1][icao])
         return payload

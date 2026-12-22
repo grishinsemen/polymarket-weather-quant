@@ -225,6 +225,7 @@ def build_intraday_prior_curve(
     use_v4_6_aligned_calibration: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
     enable_v4_6_3_shadow_models: bool = False,
+    enable_ncep_aigefs025_slot: bool = False,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
     n_members = len(bias_trajectories)
@@ -300,7 +301,7 @@ def build_intraday_prior_curve(
             for m_name, payload in ens_dict.items():
                 if not isinstance(payload, dict):
                     continue
-                if use_v4_6_aligned_calibration and str(m_name) == "ncep_aigefs025":
+                if use_v4_6_aligned_calibration and str(m_name) == "ncep_aigefs025" and not enable_ncep_aigefs025_slot:
                     continue
                 target_name = alias.get(str(m_name), str(m_name))
                 if target_name in excluded_set or str(m_name) in excluded_set:
@@ -330,6 +331,8 @@ def build_intraday_prior_curve(
 
         w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
         ai_pool = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS
+        if enable_ncep_aigefs025_slot:
+            ai_pool = (*ai_pool, "ncep_aigefs025")
         if use_clean_shadow_pools:
             base_conv = (
                 (*CONVECTIVE_HIGHRES_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS)

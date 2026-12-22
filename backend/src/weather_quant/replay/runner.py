@@ -821,6 +821,9 @@ async def _execute_brain_only_replay(
                     regional_het_var=base_prob_engine.regional_het_var,
                     regional_family_het_var=base_prob_engine.regional_family_het_var,
                     select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                    enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                    enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                    include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
                 )
             bias_obs = rolling_bias_cache[ck]
             global_bias_obs = []
@@ -848,6 +851,9 @@ async def _execute_brain_only_replay(
                         regional_het_var=base_prob_engine.regional_het_var,
                         regional_family_het_var=base_prob_engine.regional_family_het_var,
                         select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                        enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                        enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                        include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
                     )
                 for b_item in rolling_bias_cache[ok]:
                     gk = (other_icao, b_item.local_date)
@@ -1589,6 +1595,9 @@ async def _execute_replay_isolated(
                                     regional_het_var=base_prob_engine.regional_het_var,
                                     regional_family_het_var=base_prob_engine.regional_family_het_var,
                                     select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                                    enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                                    enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                                    include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
                                 )
                             bias_obs = rolling_bias_cache[cache_key]
                             # Hierarchical cross-station pool strictly prior to tick_time
@@ -1617,6 +1626,9 @@ async def _execute_replay_isolated(
                                         regional_het_var=base_prob_engine.regional_het_var,
                                         regional_family_het_var=base_prob_engine.regional_family_het_var,
                                         select_freshest_premarket=base_prob_engine.use_freshest_premarket_bias,
+                                        enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
+                                        enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
+                                        include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
                                     )
                                 for b_item in rolling_bias_cache[ok]:
                                     gk = (other_icao, b_item.local_date)
@@ -1704,7 +1716,13 @@ async def _execute_replay_isolated(
                         ),
                         None,
                     )
-                    tick_res = await engine.tick_event(event, event_prob, event_books, latest_routine)
+                    tick_res = await engine.tick_event(
+                        event,
+                        event_prob,
+                        event_books,
+                        latest_routine,
+                        ensemble_ingested_at_utc=ens.ingested_at_utc,
+                    )
                     if (
                         tick_res.placed
                         or tick_res.cancelled

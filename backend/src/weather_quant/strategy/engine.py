@@ -241,6 +241,7 @@ R_PREMARKET_LEAD_TOO_FAR = "PREMARKET_LEAD_TOO_FAR"
 R_CLUSTER_CAP = "SYNOPTIC_CLUSTER_CAP"
 R_BUY_NO_TOO_CLOSE_TO_MODE = "BUY_NO_TOO_CLOSE_TO_MARKET_MODE"
 R_BUY_NO_CENTER_DISAGREEMENT = "BUY_NO_CENTER_DISAGREEMENT"
+R_STALE_CYCLE_CENTER_GAP = "STALE_CYCLE_CENTER_GAP"
 
 SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
     "KLGA": "US_EAST",
@@ -444,6 +445,10 @@ class StrategyParams(BaseModel):
     disable_profit_take: bool = False
     disable_early_exit: bool = False
     disable_early_exit_highest: bool = False
+    # Patch B3 (v4.6.3): Freshness gate for US_HIGHEST / EU_HIGHEST (opt-in, default False)
+    enable_us_eu_fresh_cycle_gate: bool = False
+    us_eu_fresh_cycle_max_age_hours: float = 4.0
+    us_eu_fresh_cycle_max_gap_c: float = 0.8
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -1350,6 +1355,26 @@ def v6_5_1_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
             "config_json": {
                 **dict(base.config_json),
                 "disable_early_exit_highest": True,
+            },
+            "is_active": False,
+        }
+    )
+
+
+def v6_5_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.2 ``kelly-multi-strict-v6.5.2``: V6.5.0 + full hold-to-settlement (disable_early_exit=True)."""
+    base = v6_5_0_multi_kelly_strict_manifest(created_at_utc)
+    return base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.2",
+            "description": (
+                "V6.5.2 Full Hold-to-Settlement + SymF4 + 70-84c Maker: V6.5.0 (40% reserve, LIVE 30s stale limit, "
+                "disable_profit_take=True, [0.70, 0.84], symF4) + disable_early_exit=True"
+            ),
+            "config_json": {
+                **dict(base.config_json),
+                "disable_early_exit": True,
+                "disable_early_exit_highest": False,
             },
             "is_active": False,
         }
@@ -2566,6 +2591,13 @@ class StrategyEngine:
             detail=detail,
         )
 
+    def prune_stale_skips(self, active_event_ids: set[str] | frozenset[str]) -> int:
+        """Evict cached skip signatures for settled/inactive events."""
+        stale_keys = [k for k in self._last_skip if k[0] not in active_event_ids]
+        for k in stale_keys:
+            self._last_skip.pop(k, None)
+        return len(stale_keys)
+
     # ---- helpers --------------------------------------------------------------------------
     def _is_stale(self, book: OrderBookSnapshot | None, now: datetime) -> bool:
         if book is None:
@@ -2969,7 +3001,8 @@ class StrategyEngine:
         need_dist = bool(self.params.min_buy_no_dist_from_market_mode_by_segment)
         need_gap = bool(self.params.max_buy_no_center_disagreement_c_by_segment)
         need_anchor = bool(self.params.buy_no_market_center_anchor_by_segment) and not intraday
-        if not (need_dist or need_gap or need_anchor) or not ordered_buckets:
+        need_fresh_gate = bool(self.params.enable_us_eu_fresh_cycle_gate)
+        if not (need_dist or need_gap or need_anchor or need_fresh_gate) or not ordered_buckets:
             return {}
 
         seg_key = self._event_segment_key(event)
@@ -3008,7 +3041,10 @@ class StrategyEngine:
             if anchor_alpha_raw is not None and float(anchor_alpha_raw) > 0.0
             else 0.0
         )
-        if req_dist is None and max_gap_c is None and anchor_alpha <= _EPS:
+        fresh_gate_active = (
+            need_fresh_gate and seg_key in {"US_HIGHEST", "EU_HIGHEST"}
+        )
+        if req_dist is None and max_gap_c is None and anchor_alpha <= _EPS and not fresh_gate_active:
             return {}
 
         n_b = len(ordered_buckets)
@@ -3058,7 +3094,7 @@ class StrategyEngine:
         sig_mod: float | None = None
         anchored_yes_by_bucket: dict[str, float] = {}
 
-        if valid_book_dist and (max_gap_c is not None or anchor_alpha > _EPS):
+        if valid_book_dist and (max_gap_c is not None or anchor_alpha > _EPS or fresh_gate_active):
             bounds_c = [bucket_effective_bounds_c(b) for b in ordered_buckets]
             finite_widths = [
                 hi - lo for lo, hi, _ in bounds_c if math.isfinite(lo) and math.isfinite(hi)
@@ -3134,6 +3170,7 @@ class StrategyEngine:
         books: Mapping[str, OrderBookSnapshot],
         latest_metar: MetarObservation | None = None,
         speci_alert: SpeciCancelAlert | None = None,
+        ensemble_ingested_at_utc: datetime | None = None,
     ) -> TickResult:
         """Evaluate one Weather Event: advance fills, manage exits, then place new entries.
 
@@ -3752,6 +3789,8 @@ class StrategyEngine:
                 no_book: OrderBookSnapshot | None = None
                 mode_dist_blocked = False
                 center_gap_blocked = False
+                stale_cycle_center_blocked = False
+                stale_cycle_age_h: float | None = None
                 b_dist_from_mode: int | None = None
                 if buy_no_mkt_ctx:
                     req_dist_e = buy_no_mkt_ctx.get("req_dist")
@@ -3767,6 +3806,21 @@ class StrategyEngine:
                     if max_gap_e is not None and mu_m_e is not None and mu_k_e is not None:
                         if abs(mu_m_e - mu_k_e) > max_gap_e + _EPS:
                             center_gap_blocked = True
+                    if (
+                        self.params.enable_us_eu_fresh_cycle_gate
+                        and buy_no_mkt_ctx.get("segment") in {"US_HIGHEST", "EU_HIGHEST"}
+                        and ensemble_ingested_at_utc is not None
+                        and mu_m_e is not None
+                        and mu_k_e is not None
+                    ):
+                        stale_cycle_age_h = (
+                            ensure_utc(now) - ensure_utc(ensemble_ingested_at_utc)
+                        ).total_seconds() / 3600.0
+                        if (
+                            stale_cycle_age_h > float(self.params.us_eu_fresh_cycle_max_age_hours) + _EPS
+                            and abs(mu_m_e - mu_k_e) > float(self.params.us_eu_fresh_cycle_max_gap_c) + _EPS
+                        ):
+                            stale_cycle_center_blocked = True
 
                 if self.params.forbid_lowest_buy_no and event.polarity == Polarity.LOWEST:
                     if not bucket_cands and skip_reason is None:
@@ -3795,6 +3849,17 @@ class StrategyEngine:
                             "mu_model_c": round(float(buy_no_mkt_ctx["mu_mod"]), 3),
                             "mu_market_c": round(float(buy_no_mkt_ctx["mu_mkt"]), 3),
                             "max_gap_c": buy_no_mkt_ctx.get("max_gap_c"),
+                            "segment": buy_no_mkt_ctx.get("segment"),
+                        }
+                elif stale_cycle_center_blocked:
+                    if not bucket_cands and skip_reason is None:
+                        skip_reason = R_STALE_CYCLE_CENTER_GAP
+                        skip_detail = {
+                            "ens_age_h": round(float(stale_cycle_age_h or 0.0), 3),
+                            "max_age_h": float(self.params.us_eu_fresh_cycle_max_age_hours),
+                            "mu_model_c": round(float(buy_no_mkt_ctx["mu_mod"]), 3),
+                            "mu_market_c": round(float(buy_no_mkt_ctx["mu_mkt"]), 3),
+                            "max_gap_c": float(self.params.us_eu_fresh_cycle_max_gap_c),
                             "segment": buy_no_mkt_ctx.get("segment"),
                         }
                 else:

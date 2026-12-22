@@ -35,6 +35,7 @@ from weather_quant.strategy.engine import (
     v6_3_5_multi_kelly_strict_manifest,
     v6_5_0_multi_kelly_strict_manifest,
     v6_5_1_multi_kelly_strict_manifest,
+    v6_5_2_multi_kelly_strict_manifest,
 )
 from weather_quant.strategy.paper_executor import PaperExecutor
 
@@ -710,3 +711,24 @@ def test_v6_5_1_manifest_invariants_and_v6_5_0_unchanged() -> None:
     assert m650.strategy_version == "kelly-multi-strict-v6.5.0"
     assert p650.disable_early_exit_highest is False
     assert "disable_early_exit_highest" not in (m650.config_json or {})
+
+
+def test_v6_5_2_manifest_invariants_and_full_hold_to_settlement() -> None:
+    now = datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)
+    m650 = v6_5_0_multi_kelly_strict_manifest(now)
+    m652 = v6_5_2_multi_kelly_strict_manifest(now)
+    p650 = StrategyParams.from_manifest(m650)
+    p652 = StrategyParams.from_manifest(m652)
+
+    assert m652.strategy_version == "kelly-multi-strict-v6.5.2"
+    assert m652.is_active is False
+    assert m652.stale_feed_seconds == 30
+    assert m652.intraday_cash_reserve_ratio == pytest.approx(0.4)
+    assert p652.disable_profit_take is True
+    assert p652.disable_early_exit is True
+    assert p652.disable_early_exit_highest is False
+    assert p652.min_buy_no_price == pytest.approx(0.70)
+    assert p652.max_buy_no_price == pytest.approx(0.84)
+    assert p652.premarket_flb_max_buy_no_price == pytest.approx(0.84)
+    assert p652.min_buy_no_dist_from_market_mode_by_segment == p650.min_buy_no_dist_from_market_mode_by_segment
+    assert p650.disable_early_exit is False

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 import math
+import struct
 import zipfile
+import zlib
+from collections.abc import AsyncIterator, Iterable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -12,13 +17,23 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from weather_quant.domain.clock import Clock, SystemClock
+from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import Station
 from weather_quant.feeds.models import ExternalMosForecast
+
+logger = logging.getLogger(__name__)
 
 DWD_MOSMIX_S_URL_TEMPLATE = (
     "https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/single_stations/"
     "{dwd_station_id}/kml/MOSMIX_L_LATEST_{dwd_station_id}.kmz"
+)
+DWD_MOSMIX_L_URL_TEMPLATE = DWD_MOSMIX_S_URL_TEMPLATE
+DWD_MOSMIX_S_GLOBAL_URL = (
+    "https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/"
+    "kml/MOSMIX_S_LATEST_240.kmz"
+)
+_MOSMIX_WANT_ELEMENTS: frozenset[str] = frozenset(
+    {"TTT", "E_TTT", "TX", "TN", "FF", "DD", "Td", "PPPP", "N", "Neff", "Rad1h"}
 )
 # Verified DWD MOSMIX_L 5-digit WMO station IDs for cataloged non-US ICAO airports.
 ICAO_TO_DWD_STATION_ID: dict[str, str] = {
@@ -99,48 +114,16 @@ def _parse_float_series(text: str | None) -> list[float | None]:
     return out
 
 
-def parse_mosmix_kml(
-    raw_bytes: bytes,
+def _build_mosmix_forecast_from_series(
     *,
     station: Station,
     target_local_date: date,
+    issue_time: datetime | None,
+    timestamps: list[datetime],
+    series_by_name: dict[str, list[float | None]],
     ingested_at_utc: datetime | None = None,
+    mosmix_tier: str | None = None,
 ) -> ExternalMosForecast | None:
-    """Parse a DWD MOSMIX KMZ or KML payload into a normalized ExternalMosForecast.
-
-    Extracts 2m temperature ``TTT`` (Kelvin -> °C) and forecast error ``E_TTT`` (K -> °C)
-    for ``target_local_date`` in ``station.timezone``.
-    """
-    xml_bytes = raw_bytes
-    if raw_bytes[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
-            if not kml_names:
-                return None
-            xml_bytes = zf.read(kml_names[0])
-
-    root = ET.fromstring(xml_bytes)
-    issue_time: datetime | None = None
-    timestamps: list[datetime] = []
-    series_by_name: dict[str, list[float | None]] = {}
-
-    for elem in root.iter():
-        name = _strip_ns(elem.tag)
-        if name == "IssueTime" and elem.text:
-            issue_time = _parse_iso_utc(elem.text)
-        elif name == "TimeStep" and elem.text:
-            timestamps.append(_parse_iso_utc(elem.text))
-        elif name == "Forecast":
-            el_name = None
-            for k, v in elem.attrib.items():
-                if _strip_ns(k) == "elementName":
-                    el_name = v
-                    break
-            if el_name in {"TTT", "E_TTT", "TX", "TN", "FF", "DD", "Td", "PPPP", "N", "Neff", "Rad1h"}:
-                for child in elem:
-                    if _strip_ns(child.tag) == "value":
-                        series_by_name[el_name] = _parse_float_series(child.text)
-
     ttt = series_by_name.get("TTT") or []
     if not timestamps or not ttt:
         return None
@@ -235,6 +218,8 @@ def parse_mosmix_kml(
         available = ingested_at_utc
 
     meta: dict[str, Any] = {"n_hours": len(day_temps_c)}
+    if mosmix_tier is not None:
+        meta["mosmix_tier"] = mosmix_tier
     if valid_tx:
         meta["tx_c"] = max(valid_tx)
     if valid_tn:
@@ -275,6 +260,211 @@ def parse_mosmix_kml(
     )
 
 
+def parse_mosmix_kml(
+    raw_bytes: bytes,
+    *,
+    station: Station,
+    target_local_date: date,
+    ingested_at_utc: datetime | None = None,
+) -> ExternalMosForecast | None:
+    """Parse a DWD MOSMIX KMZ or KML payload into a normalized ExternalMosForecast.
+
+    Extracts 2m temperature ``TTT`` (Kelvin -> °C) and forecast error ``E_TTT`` (K -> °C)
+    for ``target_local_date`` in ``station.timezone``.
+    """
+    xml_bytes = raw_bytes
+    if raw_bytes[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
+            if not kml_names:
+                return None
+            xml_bytes = zf.read(kml_names[0])
+
+    root = ET.fromstring(xml_bytes)
+    issue_time: datetime | None = None
+    timestamps: list[datetime] = []
+    series_by_name: dict[str, list[float | None]] = {}
+
+    for elem in root.iter():
+        name = _strip_ns(elem.tag)
+        if name == "IssueTime" and elem.text:
+            issue_time = _parse_iso_utc(elem.text)
+        elif name == "TimeStep" and elem.text:
+            timestamps.append(_parse_iso_utc(elem.text))
+        elif name == "Forecast":
+            el_name = None
+            for k, v in elem.attrib.items():
+                if _strip_ns(k) == "elementName":
+                    el_name = v
+                    break
+            if el_name in _MOSMIX_WANT_ELEMENTS:
+                for child in elem:
+                    if _strip_ns(child.tag) == "value":
+                        series_by_name[el_name] = _parse_float_series(child.text)
+
+    return _build_mosmix_forecast_from_series(
+        station=station,
+        target_local_date=target_local_date,
+        issue_time=issue_time,
+        timestamps=timestamps,
+        series_by_name=series_by_name,
+        ingested_at_utc=ingested_at_utc,
+    )
+
+
+class _MosmixSStreamParser:
+    """Zero-disk streaming KMZ (ZIP+DEFLATE) + XMLPullParser filtering only target WMO IDs."""
+
+    def __init__(self, target_dwd_ids: Iterable[str]) -> None:
+        self._target_ids: frozenset[str] = frozenset(s.strip().upper() for s in target_dwd_ids if s)
+        self._parser = ET.XMLPullParser(events=("start", "end"))
+        self._decomp = zlib.decompressobj(-15)
+        self._header_buf = bytearray()
+        self._header_parsed = False
+        self._method = 8
+        self._eof_reached = False
+
+        self.issue_time: datetime | None = None
+        self.timestamps: list[datetime] = []
+        self.stations_data: dict[str, dict[str, list[float | None]]] = {}
+        self.total_placemarks: int = 0
+
+        self._doc_elem: ET.Element | None = None
+        self._in_placemark = False
+        self._cur_name: str | None = None
+        self._keep_cur = False
+        self._cur_series: dict[str, list[float | None]] = {}
+        self._cur_el_name: str | None = None
+
+    def _drain_events(self) -> None:
+        for event, elem in self._parser.read_events():
+            tag = _strip_ns(elem.tag)
+            if event == "start":
+                if tag == "Document" and self._doc_elem is None:
+                    self._doc_elem = elem
+                elif tag == "Placemark":
+                    self._in_placemark = True
+                    self._cur_name = None
+                    self._keep_cur = False
+                    self._cur_series = {}
+                    self._cur_el_name = None
+                elif self._keep_cur and tag == "Forecast":
+                    self._cur_el_name = None
+                    for k, v in elem.attrib.items():
+                        if _strip_ns(k) == "elementName":
+                            self._cur_el_name = v
+                            break
+            else:
+                if not self._in_placemark:
+                    if tag == "IssueTime" and elem.text and self.issue_time is None:
+                        self.issue_time = _parse_iso_utc(elem.text)
+                    elif tag == "TimeStep" and elem.text:
+                        self.timestamps.append(_parse_iso_utc(elem.text))
+                    if tag in ("TimeStep", "IssueTime", "ProductID", "GeneratingProcess", "ReferencedModel"):
+                        elem.clear()
+                else:
+                    if tag == "name" and elem.text and self._cur_name is None:
+                        self._cur_name = elem.text.strip().upper()
+                        self._keep_cur = self._cur_name in self._target_ids
+                    elif self._keep_cur and tag == "value" and self._cur_el_name in _MOSMIX_WANT_ELEMENTS:
+                        self._cur_series[self._cur_el_name] = _parse_float_series(elem.text)
+                        elem.clear()
+                    elif tag == "Forecast":
+                        self._cur_el_name = None
+                        elem.clear()
+                    elif tag == "Placemark":
+                        self.total_placemarks += 1
+                        if self._keep_cur and self._cur_name and self._cur_series.get("TTT"):
+                            self.stations_data[self._cur_name] = self._cur_series
+                        self._cur_series = {}
+                        self._in_placemark = False
+                        elem.clear()
+                        if self._doc_elem is not None and len(self._doc_elem) > 64:
+                            self._doc_elem.clear()
+                    elif not self._keep_cur and tag in (
+                        "value",
+                        "ExtendedData",
+                        "Point",
+                        "coordinates",
+                        "description",
+                    ):
+                        elem.clear()
+
+    def feed_kmz_chunk(self, chunk: bytes) -> None:
+        if not chunk or self._eof_reached:
+            return
+        if not self._header_parsed:
+            self._header_buf.extend(chunk)
+            if len(self._header_buf) < 30:
+                return
+            if self._header_buf[:4] != b"PK\x03\x04":
+                raise ValueError("Invalid KMZ/ZIP local file header")
+            self._method = struct.unpack_from("<H", self._header_buf, 8)[0]
+            fname_len, extra_len = struct.unpack_from("<HH", self._header_buf, 26)
+            data_offset = 30 + fname_len + extra_len
+            if len(self._header_buf) < data_offset:
+                return
+            payload = bytes(self._header_buf[data_offset:])
+            self._header_buf.clear()
+            self._header_parsed = True
+        else:
+            payload = chunk
+        if not payload:
+            return
+        if self._method == 8:
+            xml_chunk = self._decomp.decompress(payload)
+            if xml_chunk:
+                self._parser.feed(xml_chunk)
+                self._drain_events()
+            if self._decomp.eof:
+                tail = self._decomp.flush()
+                if tail:
+                    self._parser.feed(tail)
+                    self._drain_events()
+                self._eof_reached = True
+        elif self._method == 0:
+            self._parser.feed(payload)
+            self._drain_events()
+        else:
+            raise ValueError(f"Unsupported ZIP compression method: {self._method}")
+
+    def finish(self) -> tuple[datetime | None, list[datetime], dict[str, dict[str, list[float | None]]]]:
+        if self._method == 8 and not self._eof_reached:
+            tail = self._decomp.flush()
+            if tail:
+                self._parser.feed(tail)
+                self._drain_events()
+        self._parser.close()
+        return self.issue_time, self.timestamps, self.stations_data
+
+
+def parse_mosmix_s_kmz_bytes(
+    raw_kmz: bytes,
+    *,
+    target_dwd_ids: Iterable[str] | None = None,
+    chunk_size: int = 65536,
+) -> tuple[datetime | None, list[datetime], dict[str, dict[str, list[float | None]]]]:
+    """Stream-parse a global MOSMIX_S KMZ payload in RAM for *target_dwd_ids* only."""
+    ids = target_dwd_ids if target_dwd_ids is not None else ICAO_TO_DWD_STATION_ID.values()
+    sp = _MosmixSStreamParser(ids)
+    step = max(64, int(chunk_size))
+    for pos in range(0, len(raw_kmz), step):
+        sp.feed_kmz_chunk(raw_kmz[pos : pos + step])
+    return sp.finish()
+
+
+async def _parse_mosmix_s_async_chunks(
+    chunks: AsyncIterator[bytes],
+    *,
+    target_dwd_ids: Iterable[str],
+) -> tuple[datetime | None, list[datetime], dict[str, dict[str, list[float | None]]]]:
+    sp = _MosmixSStreamParser(target_dwd_ids)
+    async for chunk in chunks:
+        if chunk:
+            await asyncio.to_thread(sp.feed_kmz_chunk, chunk)
+    return await asyncio.to_thread(sp.finish)
+
+
 class DwdMosmixClient:
     """Async client fetching DWD MOSMIX_L single-station KMZ bulletins."""
 
@@ -305,8 +495,10 @@ class DwdMosmixClient:
             resp = await client.get(url)
             resp.raise_for_status()
             now_utc = self._clock.now()
-            return parse_mosmix_kml(
-                resp.content,
+            raw_bytes = resp.content
+            return await asyncio.to_thread(
+                parse_mosmix_kml,
+                raw_bytes,
                 station=station,
                 target_local_date=target_local_date,
                 ingested_at_utc=now_utc,
@@ -314,3 +506,153 @@ class DwdMosmixClient:
         finally:
             if owns:
                 await client.aclose()
+
+
+class DwdMosmixSClient:
+    """Hourly streaming DWD MOSMIX_S client (0 B on disk, ~15 MB peak RAM, per-station MOSMIX_L fallback).
+
+    Downloads ``MOSMIX_S_LATEST_240.kmz`` at most once per hourly publication cycle (``:45`` UTC),
+    streaming ZIP+DEFLATE directly into ``XMLPullParser`` and retaining only the ~44 cataloged
+    WMO stations in memory. Enforces a negative-TTL cooldown on network/parse failures.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        clock: Clock | None = None,
+        fallback_client: DwdMosmixClient | None = None,
+        target_dwd_ids: Iterable[str] | None = None,
+        url: str = DWD_MOSMIX_S_GLOBAL_URL,
+        refresh_minutes: int = 55,
+        failure_cooldown_minutes: int = 20,
+        total_timeout_seconds: float = 55.0,
+    ) -> None:
+        self._external_client = client
+        self._clock: Clock = clock or SystemClock()
+        self._fallback = fallback_client or DwdMosmixClient(client=client, clock=self._clock, timeout_seconds=10.0)
+        self._target_ids: frozenset[str] = frozenset(
+            s.strip().upper()
+            for s in (target_dwd_ids if target_dwd_ids is not None else ICAO_TO_DWD_STATION_ID.values())
+            if s
+        )
+        self._url = url
+        self._refresh = timedelta(minutes=max(10, int(refresh_minutes)))
+        self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
+        self._total_timeout_seconds = max(5.0, float(total_timeout_seconds))
+        self._lock = asyncio.Lock()
+
+        self._fetched_at_utc: datetime | None = None
+        self._failed_at_utc: datetime | None = None
+        self._issue_time: datetime | None = None
+        self._timestamps: list[datetime] = []
+        self._stations_data: dict[str, dict[str, list[float | None]]] = {}
+
+    @staticmethod
+    def _latest_publish_mark(now_utc: datetime, minute_mark: int = 45) -> datetime:
+        mark = now_utc.replace(minute=minute_mark, second=0, microsecond=0)
+        if now_utc < mark:
+            mark -= timedelta(hours=1)
+        return mark
+
+    def _cache_is_fresh(self, now_utc: datetime) -> bool:
+        if self._fetched_at_utc is None or not self._stations_data:
+            return False
+        if (now_utc - self._fetched_at_utc) >= self._refresh:
+            return False
+        latest_mark = self._latest_publish_mark(now_utc)
+        if self._fetched_at_utc < latest_mark and (now_utc - self._fetched_at_utc) >= timedelta(minutes=15):
+            return False
+        return True
+
+    def _in_failure_cooldown(self, now_utc: datetime) -> bool:
+        if self._failed_at_utc is None:
+            return False
+        return (now_utc - self._failed_at_utc) < self._failure_cooldown
+
+    async def _ensure_loaded(self) -> bool:
+        now_utc = ensure_utc(self._clock.now())
+        if self._cache_is_fresh(now_utc):
+            return True
+        if self._in_failure_cooldown(now_utc):
+            return bool(self._stations_data)
+
+        async with self._lock:
+            now_utc = ensure_utc(self._clock.now())
+            if self._cache_is_fresh(now_utc):
+                return True
+            if self._in_failure_cooldown(now_utc):
+                return bool(self._stations_data)
+
+            owns = self._external_client is None
+            timeout = httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0)
+            client = self._external_client or httpx.AsyncClient(timeout=timeout)
+            try:
+                async def _stream_once() -> tuple[datetime | None, list[datetime], dict[str, dict[str, list[float | None]]]]:
+                    async with client.stream("GET", self._url) as resp:
+                        resp.raise_for_status()
+                        return await _parse_mosmix_s_async_chunks(
+                            resp.aiter_bytes(chunk_size=262144),
+                            target_dwd_ids=self._target_ids,
+                        )
+
+                issue_time, timestamps, stations_data = await asyncio.wait_for(
+                    _stream_once(),
+                    timeout=self._total_timeout_seconds,
+                )
+                if not timestamps or not stations_data:
+                    raise ValueError("MOSMIX_S stream returned empty timestamps or stations_data")
+                self._issue_time = issue_time
+                self._timestamps = timestamps
+                self._stations_data = stations_data
+                self._fetched_at_utc = ensure_utc(self._clock.now())
+                self._failed_at_utc = None
+                return True
+            except Exception as exc:
+                self._failed_at_utc = ensure_utc(self._clock.now())
+                logger.warning(
+                    "DWD MOSMIX_S stream fetch failed (cooldown %sm): %r",
+                    int(self._failure_cooldown.total_seconds() // 60),
+                    exc,
+                )
+                return bool(self._stations_data)
+            finally:
+                if owns:
+                    await client.aclose()
+
+    async def fetch_forecast(
+        self,
+        station: Station,
+        target_local_date: date,
+        *,
+        dwd_station_id: str | None = None,
+        fallback_to_mosmix_l: bool = True,
+    ) -> ExternalMosForecast | None:
+        icao_upper = station.icao.strip().upper()
+        sid = (dwd_station_id or ICAO_TO_DWD_STATION_ID.get(icao_upper) or icao_upper).strip().upper()
+        loaded = await self._ensure_loaded()
+        if loaded:
+            series = self._stations_data.get(sid)
+            if series:
+                res = _build_mosmix_forecast_from_series(
+                    station=station,
+                    target_local_date=target_local_date,
+                    issue_time=self._issue_time,
+                    timestamps=self._timestamps,
+                    series_by_name=series,
+                    ingested_at_utc=ensure_utc(self._clock.now()),
+                    mosmix_tier="mosmix_s",
+                )
+                if res is not None:
+                    return res
+
+        if fallback_to_mosmix_l:
+            try:
+                fb = await self._fallback.fetch_forecast(station, target_local_date, dwd_station_id=sid)
+                if fb is not None:
+                    meta = dict(fb.metadata or {})
+                    meta["mosmix_tier"] = "mosmix_l_fallback"
+                    return fb.model_copy(update={"metadata": meta})
+            except Exception as exc:
+                logger.debug("DWD MOSMIX_L fallback failed for %s: %s", icao_upper, exc)
+        return None

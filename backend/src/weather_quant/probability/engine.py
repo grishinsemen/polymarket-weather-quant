@@ -37,7 +37,10 @@ from weather_quant.probability.intraday_nowcast import (
 from weather_quant.probability.atmo_corrector import compute_atmo_residual_lgb_shift_c
 from weather_quant.probability.student_t_emos import (
     ASIA_ONLY_NEW3_MODELS,
+    CLEAN_DNWP_AI_MODELS,
+    CLEAN_DNWP_HIGHRES_MODELS,
     CLEAN_DNWP_MOS_MODELS,
+    CONVECTIVE_HIGHRES_MODELS,
     DEFAULT_REGIONAL_DEBIASED_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_HET_VAR,
     DEFAULT_REGIONAL_FAMILY_WEIGHTS,
@@ -49,9 +52,11 @@ from weather_quant.probability.student_t_emos import (
     V4_6_3_HIGHRES_SHADOW_MODELS,
     V4_6_3_OPT_IN_SHADOW_MODELS,
     apply_bucket_temperature_scale,
+    compute_adaweather_model_weights,
     compute_debiased_family_details,
     compute_debiased_family_var,
     compute_debiased_per_model_details,
+    compute_dtr_kalman_adjustment_c,
     compute_ewma_station_bias,
     compute_ewma_t_mle_scale,
     compute_external_mos_posterior,
@@ -59,17 +64,24 @@ from weather_quant.probability.student_t_emos import (
     compute_horizon_sigma_multiplier,
     compute_nbp_relative_spread_scale,
     compute_phys_ai_mean_and_var,
+    compute_shadow_slot_ewma_bias,
     compute_tsemos_ar1_shift_c,
     compute_weighted_nwp_mean_and_var,
     extract_ai_ensemble_daily_std_c,
+    extract_forecast_dtr_c,
     extract_minutely_15_peak_delta_c,
     extract_phys_ai_family_means,
     extract_shadow_model_extremes_c,
+    extract_taf_shadow_slot_c,
     has_weighted_nwp_means,
     map_shash_cdf_to_probabilities,
     map_student_t_cdf_to_probabilities,
+    phase0_drop1_models_for,
+    phase2_d0_excluded_models_for,
+    region5_of_station,
     region_of_station,
     region_polarity_key,
+    solve_weighted_t_mle_location,
 )
 
 if TYPE_CHECKING:
@@ -163,6 +175,7 @@ class DailyBiasObservation(BaseModel):
     ai_extreme_c: float | None = None
     shadow_extremes_c: dict[str, float] | None = None
     station_icao: str | None = None
+    forecast_dtr_c: float | None = None
 
 
 def to_event_unit(temp_c: float, unit: Literal["C", "F"]) -> float:
@@ -422,6 +435,352 @@ def _load_warmstart_bias_models(
     return by_key, {k: tuple(v) for k, v in by_pol.items()}
 
 
+DEFAULT_LAYER0_WARMSTART_PARQUET = ".scratch/brain-v463/backfill_90d_48stations.parquet"
+LAYER0_WARMSTART_NEW_MODEL_SLOTS: frozenset[str] = frozenset(
+    {
+        "dwd_aicon_global_native",
+        "google_weathernext2_ensemble_mean",
+        "dwd_icon_d2_eps_ensemble_mean",
+        "ecmwf_aifs025_ensemble_mean",
+    }
+)
+
+
+@lru_cache(maxsize=8)
+def _load_layer0_warmstart_parquet(
+    path_str: str,
+    mtime_ns: int,
+    nwp_weights_key: tuple[tuple[str, tuple[float, float, float]], ...],
+    drop_gfs_by_r5_pol: bool,
+) -> tuple[dict[str, tuple[DailyBiasObservation, ...]], dict[str, tuple[DailyBiasObservation, ...]]]:
+    """Load strictly read-only Phase 0 backfill Parquet into leak-free DailyBiasObservation tuples."""
+    del mtime_ns
+    p = Path(path_str)
+    if not p.exists():
+        return {}, {}
+    try:
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(
+            p,
+            columns=[
+                "station_icao",
+                "region3",
+                "region5",
+                "timezone",
+                "local_date",
+                "polarity",
+                "model",
+                "forecast_c",
+                "actual_c",
+            ],
+        )
+    except Exception:
+        return {}, {}
+
+    nwp_w_map = dict(nwp_weights_key)
+    grouped: dict[tuple[str, str, date], dict[str, Any]] = {}
+    st_list = tbl.column("station_icao").to_pylist()
+    r3_list = tbl.column("region3").to_pylist()
+    r5_list = tbl.column("region5").to_pylist()
+    tz_list = tbl.column("timezone").to_pylist()
+    ld_list = tbl.column("local_date").to_pylist()
+    pol_list = tbl.column("polarity").to_pylist()
+    mod_list = tbl.column("model").to_pylist()
+    fc_list = tbl.column("forecast_c").to_pylist()
+    act_list = tbl.column("actual_c").to_pylist()
+    del tbl
+
+    for st_raw, r3_raw, r5_raw, tz_raw, ld_raw, pol_raw, mod_raw, fc_raw, act_raw in zip(
+        st_list, r3_list, r5_list, tz_list, ld_list, pol_list, mod_list, fc_list, act_list
+    ):
+        if fc_raw is None or act_raw is None:
+            continue
+        fc_v = float(fc_raw)
+        act_v = float(act_raw)
+        if not (math.isfinite(fc_v) and math.isfinite(act_v)):
+            continue
+        st = str(st_raw).strip().upper()
+        pol = str(pol_raw).strip().upper()
+        ld = ld_raw if isinstance(ld_raw, date) else date.fromisoformat(str(ld_raw)[:10])
+        gkey = (st, pol, ld)
+        rec = grouped.get(gkey)
+        if rec is None:
+            rec = {
+                "r3": str(r3_raw).strip().upper(),
+                "r5": str(r5_raw).strip().upper(),
+                "tz": str(tz_raw).strip() or "UTC",
+                "actual_c": act_v,
+                "models": {},
+            }
+            grouped[gkey] = rec
+        rec["models"][str(mod_raw)] = fc_v
+
+    # Compute causal daily forecast DTR (old3 HIGHEST - old3 LOWEST) per (station, local_date)
+    old3_by_st_day_pol: dict[tuple[str, date, str], float] = {}
+    for (st, pol, ld), rec in grouped.items():
+        mdict = rec["models"]
+        rp_k = f"{rec['r3']}_{pol}"
+        w_e, w_g, w_i = nwp_w_map.get(rp_k, DEFAULT_REGIONAL_NWP_WEIGHTS.get(rp_k, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)))
+        drop_gfs = False
+        if drop_gfs_by_r5_pol:
+            r5 = rec["r5"]
+            if (r5, pol) in {
+                ("US", "HIGHEST"),
+                ("US", "LOWEST"),
+                ("EU", "LOWEST"),
+                ("UK", "HIGHEST"),
+                ("ASIA/COASTAL", "LOWEST"),
+                ("SOUTH/OTHER", "LOWEST"),
+            }:
+                drop_gfs = True
+        terms: list[tuple[float, float]] = []
+        if "ecmwf_ifs025" in mdict:
+            terms.append((mdict["ecmwf_ifs025"], w_e))
+        if "gfs_seamless" in mdict and not drop_gfs:
+            terms.append((mdict["gfs_seamless"], w_g))
+        if "icon_seamless" in mdict:
+            terms.append((mdict["icon_seamless"], w_i))
+        if terms:
+            w_s = sum(w for _, w in terms)
+            o3 = sum(v * w for v, w in terms) / max(w_s, 1e-9)
+            old3_by_st_day_pol[(st, ld, pol)] = o3
+
+    by_key_lists: dict[str, list[DailyBiasObservation]] = {}
+    by_pol_lists: dict[str, list[DailyBiasObservation]] = {}
+    tz_cache: dict[str, ZoneInfo | timezone] = {}
+
+    for (st, pol, ld), rec in sorted(grouped.items()):
+        mdict: dict[str, float] = rec["models"]
+        o3 = old3_by_st_day_pol.get((st, ld, pol))
+        if o3 is None:
+            o3 = sum(mdict.values()) / max(1, len(mdict))
+        tz_name = rec["tz"]
+        tz_obj = tz_cache.get(tz_name)
+        if tz_obj is None:
+            try:
+                tz_obj = ZoneInfo(tz_name)
+            except Exception:
+                tz_obj = timezone.utc
+            tz_cache[tz_name] = tz_obj
+        # Mark observation available strictly at the end of local_date (23:59:59 local -> UTC)
+        obs_utc = datetime(ld.year, ld.month, ld.day, 23, 59, 59, tzinfo=tz_obj).astimezone(timezone.utc)
+        hi_o3 = old3_by_st_day_pol.get((st, ld, "HIGHEST"))
+        lo_o3 = old3_by_st_day_pol.get((st, ld, "LOWEST"))
+        dtr_val = max(0.0, hi_o3 - lo_o3) if (hi_o3 is not None and lo_o3 is not None) else None
+        shadow_only = {
+            k: round(float(v), 4)
+            for k, v in mdict.items()
+            if k not in ("ecmwf_ifs025", "gfs_seamless", "icon_seamless")
+        }
+        obs = DailyBiasObservation(
+            local_date=ld,
+            forecast_extreme_c=round(float(o3), 4),
+            observed_extreme_c=float(rec["actual_c"]),
+            forecast_std_c=None,
+            observed_at_utc=obs_utc,
+            is_routine=True,
+            raw_forecast_extreme_c=round(float(o3), 4),
+            raw_forecast_std_c=None,
+            old3_extreme_c=round(float(o3), 4),
+            highres_extreme_c=None,
+            ai_extreme_c=None,
+            shadow_extremes_c=shadow_only or None,
+            station_icao=st,
+            forecast_dtr_c=round(float(dtr_val), 4) if dtr_val is not None else None,
+        )
+        ck = f"{st}_{pol}"
+        by_key_lists.setdefault(ck, []).append(obs)
+        by_pol_lists.setdefault(pol, []).append(obs)
+
+    return (
+        {k: tuple(v) for k, v in by_key_lists.items()},
+        {k: tuple(v) for k, v in by_pol_lists.items()},
+    )
+
+
+GEE_WN3_SLOT_NAME = "gee_wn3_0p05deg"
+GEE_WN3_COLLECTION_0P05DEG = "projects/gcp-public-data-weathernext/assets/weathernext_3_0_0_0p05deg"
+DEFAULT_WN3_WARMSTART_PATH = "data/models/gee_wn3_0p05deg_warmstart_2026-12-22.json"
+
+
+def _is_wn3_0p05deg_collection(raw_collection_id: Any) -> bool:
+    if not isinstance(raw_collection_id, str):
+        return False
+    cid = raw_collection_id.strip()
+    return (
+        cid == GEE_WN3_COLLECTION_0P05DEG
+        or cid.endswith("/weathernext_3_0_0_0p05deg")
+        or cid == "weathernext_3_0_0_0p05deg"
+    )
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def extract_wn3_gee_extreme_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    polarity: Polarity,
+    *,
+    decision_time_utc: datetime | None = None,
+) -> float | None:
+    """Extract strictly causal GEE WeatherNext 3 (0.05 deg) daily extreme from ``ensemble.metadata['weathernext3_gee']``."""
+    meta = ensemble.metadata or {}
+    payload = meta.get("weathernext3_gee")
+    if not isinstance(payload, Mapping):
+        return None
+    if not _is_wn3_0p05deg_collection(payload.get("collection_id")):
+        return None
+
+    dec_utc = _parse_utc_iso(decision_time_utc) if decision_time_utc is not None else None
+
+    # 1. Fast path: pre-extracted daily extremes keyed by YYYY-MM-DD (used in replays / warm caches)
+    daily_map = payload.get("daily_extremes_c")
+    if isinstance(daily_map, Mapping):
+        day_entry = daily_map.get(local_date.isoformat())
+        if isinstance(day_entry, Mapping):
+            ing_dt = _parse_utc_iso(day_entry.get("ingestion_time_utc") or payload.get("ingestion_time_utc"))
+            if dec_utc is not None and ing_dt is not None and ing_dt > dec_utc:
+                return None
+            key = "tmax_mean_c" if polarity == Polarity.HIGHEST else "tmin_mean_c"
+            raw_v = day_entry.get(key)
+            if raw_v is not None:
+                try:
+                    fv = float(raw_v)
+                    if math.isfinite(fv):
+                        return fv
+                except (TypeError, ValueError):
+                    pass
+
+    # 2. Live path: hourly_temp_c map from WeatherNextGeeShadowFeed
+    hourly = payload.get("hourly_temp_c")
+    if not isinstance(hourly, Mapping) or not hourly:
+        return None
+    ing_dt = _parse_utc_iso(payload.get("ingestion_time_utc"))
+    if dec_utc is not None and ing_dt is not None and ing_dt > dec_utc:
+        return None
+    try:
+        tz = ZoneInfo(station_timezone)
+    except Exception:
+        tz = timezone.utc
+    day_means: list[float] = []
+    day_p50: list[float] = []
+    for iso_ts, stats_map in hourly.items():
+        if not isinstance(stats_map, Mapping):
+            continue
+        dt = _parse_utc_iso(iso_ts)
+        if dt is None or dt.astimezone(tz).date() != local_date:
+            continue
+        m_v = stats_map.get("mean", stats_map.get("value"))
+        if m_v is not None:
+            try:
+                fm = float(m_v)
+                if math.isfinite(fm):
+                    day_means.append(fm)
+            except (TypeError, ValueError):
+                pass
+        p50_v = stats_map.get("p50")
+        if p50_v is not None:
+            try:
+                fp = float(p50_v)
+                if math.isfinite(fp):
+                    day_p50.append(fp)
+            except (TypeError, ValueError):
+                pass
+    primary = day_means or day_p50
+    if len(primary) < 4:
+        return None
+    return max(primary) if polarity == Polarity.HIGHEST else min(primary)
+
+
+@lru_cache(maxsize=4)
+def _load_wn3_warmstart_cache(
+    path_str: str,
+    mtime_ns: int,
+) -> tuple[
+    dict[tuple[str, str], tuple[tuple[date, float, datetime], ...]],
+    dict[tuple[str, str], tuple[tuple[date, float, datetime], ...]],
+    dict[tuple[str, str], float],
+]:
+    """Load strictly isolated GEE WN3 warmstart bias errors (observed - wn3_pred).
+
+    Returns ``(by_station_pol, by_region_pol, regional_prior_fallback)`` where each entry
+    is a tuple of ``(local_date, err_c, observed_at_utc)``. Never merged into base model slots.
+    """
+    del mtime_ns
+    p = Path(path_str)
+    if not p.exists():
+        return {}, {}, {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, {}, {}
+    if not isinstance(raw, Mapping):
+        return {}, {}, {}
+
+    by_st: dict[tuple[str, str], list[tuple[date, float, datetime]]] = {}
+    by_reg: dict[tuple[str, str], list[tuple[date, float, datetime]]] = {}
+    for row in raw.get("observations", ()):
+        if not isinstance(row, Mapping):
+            continue
+        icao = str(row.get("station_icao") or "").strip().upper()
+        reg = str(row.get("region3") or "").strip().upper()
+        pol = str(row.get("polarity") or "").strip().upper()
+        ld_s = str(row.get("local_date") or "").strip()
+        err_raw = row.get("err_c")
+        if not icao or not pol or not ld_s or err_raw is None:
+            continue
+        try:
+            ld = date.fromisoformat(ld_s[:10])
+            err_v = float(err_raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(err_v):
+            continue
+        obs_utc = _parse_utc_iso(row.get("observed_at_utc")) or datetime(
+            ld.year, ld.month, ld.day, 23, 59, 59, tzinfo=timezone.utc
+        )
+        by_st.setdefault((icao, pol), []).append((ld, err_v, obs_utc))
+        if reg:
+            by_reg.setdefault((reg, pol), []).append((ld, err_v, obs_utc))
+
+    priors: dict[tuple[str, str], float] = {}
+    raw_priors = raw.get("regional_prior_bias_c")
+    if isinstance(raw_priors, Mapping):
+        for k, v in raw_priors.items():
+            if not isinstance(k, str) or "_" not in k:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                reg_part, pol_part = k.rsplit("_", 1)
+                priors[(reg_part.strip().upper(), pol_part.strip().upper())] = fv
+
+    return (
+        {k: tuple(sorted(v, key=lambda x: x[0])) for k, v in by_st.items()},
+        {k: tuple(sorted(v, key=lambda x: x[0])) for k, v in by_reg.items()},
+        priors,
+    )
+
+
 class EnsembleProbabilityEngine:
     """Deep 3-layer calibrated Fair Probability engine.
 
@@ -502,6 +861,31 @@ class EnsembleProbabilityEngine:
         enable_asia_mosmix_anchor: bool = False,
         enable_asia_new3_models: bool = False,
         enable_v4_6_3_shadow_models: bool = False,
+        enable_phase2_d0_allowlist: bool = False,
+        # Phase 1 v4.6.3 opt-in flags (all default False -> bitwise parity with v4.6.2b/c)
+        enable_phase0_drop1_cleanup: bool = False,
+        enable_asia_aicon_only: bool = False,
+        enable_ncep_aigefs025_slot: bool = False,
+        enable_layer0_warmstart: bool = False,
+        layer0_warmstart_parquet_path: str | None = None,
+        layer0_warmstart_coldstart_min_days: int = 14,
+        us_lowest_lamp_unc_c: float | None = None,
+        enable_intl_taf_anchor: bool = False,
+        enable_dtr_kalman_bias: bool = False,
+        dtr_kalman_min_obs: int = 14,
+        dtr_kalman_max_abs_beta: float = 0.15,
+        enable_adaweather_online_weights: bool = False,
+        adaweather_eta: float = 0.35,
+        adaweather_lambda: float = 0.40,
+        adaweather_gamma: float = 0.96,
+        adaweather_min_obs_days: int = 14,
+        # Proposal 5.1: strictly opt-in GEE WeatherNext 3 (0.05 deg) overlay (default False -> 0-diff)
+        enable_wn3_gee_overlay: bool = False,
+        wn3_gee_weight: float = 0.0,
+        wn3_gee_weights: Mapping[str, float] | None = None,
+        wn3_gee_bias_half_life_days: float = 8.0,
+        wn3_gee_bias_shrinkage_days: float = 4.5,
+        wn3_gee_warmstart_path: str | None = None,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -546,6 +930,44 @@ class EnsembleProbabilityEngine:
         self.enable_asia_mosmix_anchor = bool(enable_asia_mosmix_anchor)
         self.enable_asia_new3_models = bool(enable_asia_new3_models)
         self.enable_v4_6_3_shadow_models = bool(enable_v4_6_3_shadow_models)
+        self.enable_phase2_d0_allowlist = bool(enable_phase2_d0_allowlist)
+        self.enable_phase0_drop1_cleanup = bool(enable_phase0_drop1_cleanup)
+        self.enable_asia_aicon_only = bool(enable_asia_aicon_only)
+        self.enable_ncep_aigefs025_slot = bool(enable_ncep_aigefs025_slot)
+        self.enable_layer0_warmstart = bool(enable_layer0_warmstart)
+        self.layer0_warmstart_parquet_path: str | None = (
+            str(layer0_warmstart_parquet_path)
+            if layer0_warmstart_parquet_path
+            else (DEFAULT_LAYER0_WARMSTART_PARQUET if enable_layer0_warmstart else None)
+        )
+        self.layer0_warmstart_coldstart_min_days = max(0, int(layer0_warmstart_coldstart_min_days))
+        self.us_lowest_lamp_unc_c: float | None = (
+            float(us_lowest_lamp_unc_c) if us_lowest_lamp_unc_c is not None else None
+        )
+        self.enable_intl_taf_anchor = bool(enable_intl_taf_anchor)
+        self.enable_dtr_kalman_bias = bool(enable_dtr_kalman_bias)
+        self.dtr_kalman_min_obs = max(5, int(dtr_kalman_min_obs))
+        self.dtr_kalman_max_abs_beta = max(0.01, min(0.5, float(dtr_kalman_max_abs_beta)))
+        self.enable_adaweather_online_weights = bool(enable_adaweather_online_weights)
+        self.adaweather_eta = max(0.01, min(2.0, float(adaweather_eta)))
+        self.adaweather_lambda = max(0.0, min(1.0, float(adaweather_lambda)))
+        self.adaweather_gamma = max(0.5, min(0.999, float(adaweather_gamma)))
+        self.adaweather_min_obs_days = max(5, int(adaweather_min_obs_days))
+        self.enable_wn3_gee_overlay = bool(enable_wn3_gee_overlay)
+        self.wn3_gee_weight = max(0.0, min(1.0, float(wn3_gee_weight)))
+        self.wn3_gee_weights: dict[str, float] | None = (
+            {str(k).strip().upper(): max(0.0, min(1.0, float(v))) for k, v in wn3_gee_weights.items()}
+            if wn3_gee_weights
+            else None
+        )
+        self.wn3_gee_bias_half_life_days = max(1.0, float(wn3_gee_bias_half_life_days))
+        self.wn3_gee_bias_shrinkage_days = max(0.5, float(wn3_gee_bias_shrinkage_days))
+        self.wn3_gee_warmstart_path: str | None = (
+            str(wn3_gee_warmstart_path)
+            if wn3_gee_warmstart_path
+            else (DEFAULT_WN3_WARMSTART_PATH if enable_wn3_gee_overlay else None)
+        )
+        self._wn3_bias_cache: dict[tuple[Any, ...], float] = {}
         self.use_direct_nwp_override = bool(use_direct_nwp_override)
         self.use_premarket_d1_boundary = bool(use_premarket_d1_boundary)
         self.ai_spread_aifs51_only = bool(ai_spread_aifs51_only)
@@ -646,6 +1068,60 @@ class EnsembleProbabilityEngine:
             else dict(DEFAULT_REGIONAL_FAMILY_HET_VAR)
         )
         self.warmstart_bias_path = str(warmstart_bias_path) if warmstart_bias_path else None
+        self._warmstart_prewarmed: bool = False
+        self._merged_global_cache: dict[tuple[Any, ...], tuple[Sequence[DailyBiasObservation], tuple[DailyBiasObservation, ...]]] = {}
+        self._merged_station_cache: dict[tuple[Any, ...], tuple[Sequence[DailyBiasObservation], tuple[DailyBiasObservation, ...]]] = {}
+
+    @property
+    def warmstart_prewarmed(self) -> bool:
+        return self._warmstart_prewarmed
+
+    def prewarm_warmstart_caches(self) -> None:
+        """Populate @lru_cache warmstart JSON/Parquet tables off the event loop before hot-path evaluation."""
+        if self._warmstart_prewarmed:
+            return
+        if self.warmstart_bias_path:
+            p = Path(self.warmstart_bias_path)
+            if p.exists():
+                try:
+                    mtime_ns = p.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = -1
+                if mtime_ns >= 0:
+                    _load_warmstart_bias_models(self.warmstart_bias_path, mtime_ns)
+        if self.enable_layer0_warmstart and self.layer0_warmstart_parquet_path:
+            lp = Path(self.layer0_warmstart_parquet_path)
+            if not lp.is_absolute() and not lp.exists():
+                cand_lp = Path(__file__).resolve().parents[4] / lp
+                if cand_lp.exists():
+                    lp = cand_lp
+            if lp.exists():
+                try:
+                    l_mtime = lp.stat().st_mtime_ns
+                except OSError:
+                    l_mtime = -1
+                if l_mtime >= 0:
+                    nwp_key = tuple(sorted((k, tuple(v)) for k, v in self.regional_nwp_weights.items()))
+                    _load_layer0_warmstart_parquet(
+                        str(lp),
+                        l_mtime,
+                        nwp_key,
+                        self.enable_phase0_drop1_cleanup,
+                    )
+        if self.wn3_gee_warmstart_path:
+            wp = Path(self.wn3_gee_warmstart_path)
+            if not wp.is_absolute() and not wp.exists():
+                cand_wp = Path(__file__).resolve().parents[4] / wp
+                if cand_wp.exists():
+                    wp = cand_wp
+            if wp.exists():
+                try:
+                    w_mtime = wp.stat().st_mtime_ns
+                except OSError:
+                    w_mtime = -1
+                if w_mtime >= 0:
+                    _load_wn3_warmstart_cache(str(wp), w_mtime)
+        self._warmstart_prewarmed = True
 
     @classmethod
     def from_model_config(cls, config_json: Mapping[str, Any] | None) -> "EnsembleProbabilityEngine":
@@ -734,18 +1210,218 @@ class EnsembleProbabilityEngine:
             enable_asia_mosmix_anchor=bool(cfg.get("enable_asia_mosmix_anchor", False)),
             enable_asia_new3_models=bool(cfg.get("enable_asia_new3_models", False)),
             enable_v4_6_3_shadow_models=bool(cfg.get("enable_v4_6_3_shadow_models", False)),
+            enable_phase2_d0_allowlist=bool(cfg.get("enable_phase2_d0_allowlist", False)),
+            enable_phase0_drop1_cleanup=bool(cfg.get("enable_phase0_drop1_cleanup", False)),
+            enable_asia_aicon_only=bool(cfg.get("enable_asia_aicon_only", False)),
+            enable_ncep_aigefs025_slot=bool(cfg.get("enable_ncep_aigefs025_slot", False)),
+            enable_layer0_warmstart=bool(cfg.get("enable_layer0_warmstart", False)),
+            layer0_warmstart_parquet_path=cfg.get("layer0_warmstart_parquet_path"),
+            layer0_warmstart_coldstart_min_days=int(cfg.get("layer0_warmstart_coldstart_min_days", 14)),
+            us_lowest_lamp_unc_c=(
+                float(cfg["us_lowest_lamp_unc_c"]) if cfg.get("us_lowest_lamp_unc_c") is not None else None
+            ),
+            enable_intl_taf_anchor=bool(cfg.get("enable_intl_taf_anchor", False)),
+            enable_dtr_kalman_bias=bool(cfg.get("enable_dtr_kalman_bias", False)),
+            dtr_kalman_min_obs=int(cfg.get("dtr_kalman_min_obs", 14)),
+            dtr_kalman_max_abs_beta=float(cfg.get("dtr_kalman_max_abs_beta", 0.15)),
+            enable_adaweather_online_weights=bool(cfg.get("enable_adaweather_online_weights", False)),
+            adaweather_eta=float(cfg.get("adaweather_eta", 0.35)),
+            adaweather_lambda=float(cfg.get("adaweather_lambda", 0.40)),
+            adaweather_gamma=float(cfg.get("adaweather_gamma", 0.96)),
+            adaweather_min_obs_days=int(cfg.get("adaweather_min_obs_days", 14)),
+            enable_wn3_gee_overlay=bool(cfg.get("enable_wn3_gee_overlay", False)),
+            wn3_gee_weight=float(cfg.get("wn3_gee_weight", 0.0)),
+            wn3_gee_weights=cfg.get("wn3_gee_weights"),
+            wn3_gee_bias_half_life_days=float(cfg.get("wn3_gee_bias_half_life_days", 8.0)),
+            wn3_gee_bias_shrinkage_days=float(cfg.get("wn3_gee_bias_shrinkage_days", 4.5)),
+            wn3_gee_warmstart_path=cfg.get("wn3_gee_warmstart_path"),
         )
 
-    def _excluded_shadow_models(self, station_region: str) -> frozenset[str] | None:
+    def _wn3_gee_weight_for(self, station: Station, polarity: Polarity) -> float:
+        """Resolve opt-in GEE WN3 blend weight (0.0 -> strict bitwise 0-diff no-op)."""
+        if not self.enable_wn3_gee_overlay:
+            return 0.0
+        if self.wn3_gee_weights:
+            reg = region_of_station(station)
+            pol = polarity.value.upper()
+            rp_key = f"{reg}_{pol}"
+            if rp_key in self.wn3_gee_weights:
+                return self.wn3_gee_weights[rp_key]
+            if pol in self.wn3_gee_weights:
+                return self.wn3_gee_weights[pol]
+            if "DEFAULT" in self.wn3_gee_weights:
+                return self.wn3_gee_weights["DEFAULT"]
+        return self.wn3_gee_weight
+
+    def _compute_wn3_gee_bias_c(
+        self,
+        *,
+        station: Station,
+        polarity: Polarity,
+        event_local_date: date,
+        decision_time: datetime,
+        recent_bias_obs: Sequence[DailyBiasObservation],
+        global_bias_obs: Sequence[DailyBiasObservation],
+    ) -> float:
+        """Causal EWMA bias for isolated ``gee_wn3_0p05deg`` slot (warmstart + live, never touches base slots)."""
+        dec_utc = (
+            decision_time
+            if decision_time.tzinfo is not None
+            else decision_time.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+        icao = station.icao.strip().upper()
+        reg = region_of_station(station)
+        pol = polarity.value.upper()
+
+        # O(1) memoization per (station, pol, event_local_date, dec_utc_hour, recent/global identity)
+        cache_key = (
+            icao,
+            pol,
+            event_local_date,
+            dec_utc.date(),
+            dec_utc.hour,
+            id(recent_bias_obs),
+            len(recent_bias_obs),
+            id(global_bias_obs),
+            len(global_bias_obs),
+            self.wn3_gee_warmstart_path,
+        )
+        cached_b = self._wn3_bias_cache.get(cache_key)
+        if cached_b is not None:
+            return cached_b
+
+        # 1. Load isolated WN3 warmstart cache (if present on disk)
+        ws_st: tuple[tuple[date, float, datetime], ...] = ()
+        ws_reg: tuple[tuple[date, float, datetime], ...] = ()
+        ws_priors: dict[tuple[str, str], float] = {}
+        if self.wn3_gee_warmstart_path:
+            wp = Path(self.wn3_gee_warmstart_path)
+            if not wp.is_absolute() and not wp.exists():
+                cand = Path(__file__).resolve().parents[4] / wp
+                if cand.exists():
+                    wp = cand
+            if wp.exists():
+                try:
+                    mtime_ns = wp.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = -1
+                if mtime_ns >= 0:
+                    by_st, by_reg, ws_priors = _load_wn3_warmstart_cache(str(wp), mtime_ns)
+                    ws_st = by_st.get((icao, pol), ())
+                    ws_reg = by_reg.get((reg, pol), ())
+
+        # 2. Collect strictly causal station errors (live overrides warmstart per local_date)
+        st_err_by_date: dict[date, float] = {}
+        for ld, err_v, obs_utc in ws_st:
+            age = (event_local_date - ld).days
+            if 1 <= age <= self.bias_window_days and obs_utc < dec_utc:
+                st_err_by_date[ld] = err_v
+        for obs in recent_bias_obs:
+            sm = obs.shadow_extremes_c
+            if not isinstance(sm, Mapping) or GEE_WN3_SLOT_NAME not in sm:
+                continue
+            age = (event_local_date - obs.local_date).days
+            if not (1 <= age <= self.bias_window_days):
+                continue
+            if obs.observed_at_utc is not None:
+                ou = _parse_utc_iso(obs.observed_at_utc)
+                if ou is not None and ou >= dec_utc:
+                    continue
+            raw_v = sm.get(GEE_WN3_SLOT_NAME)
+            if raw_v is not None and math.isfinite(float(raw_v)):
+                st_err_by_date[obs.local_date] = float(obs.observed_extreme_c) - float(raw_v)
+
+        # 3. Compute causal regional prior bias (fallback to static regional prior if <5 obs)
+        reg_vals: list[float] = [
+            err_v
+            for ld, err_v, obs_utc in ws_reg
+            if 1 <= (event_local_date - ld).days <= self.bias_window_days and obs_utc < dec_utc
+        ]
+        for obs in global_bias_obs:
+            sm = obs.shadow_extremes_c
+            if not isinstance(sm, Mapping) or GEE_WN3_SLOT_NAME not in sm:
+                continue
+            age = (event_local_date - obs.local_date).days
+            if not (1 <= age <= self.bias_window_days):
+                continue
+            if obs.observed_at_utc is not None:
+                ou = _parse_utc_iso(obs.observed_at_utc)
+                if ou is not None and ou >= dec_utc:
+                    continue
+            raw_v = sm.get(GEE_WN3_SLOT_NAME)
+            if raw_v is not None and math.isfinite(float(raw_v)):
+                reg_vals.append(float(obs.observed_extreme_c) - float(raw_v))
+
+        if len(reg_vals) >= 5:
+            reg_vals.sort()
+            prior_bias = reg_vals[len(reg_vals) // 2]
+        else:
+            prior_bias = ws_priors.get((reg, pol), 0.0)
+
+        if not st_err_by_date:
+            res_b = prior_bias
+        else:
+            hl = self.wn3_gee_bias_half_life_days
+            shrk = self.wn3_gee_bias_shrinkage_days
+            s_errs: list[float] = []
+            s_w: list[float] = []
+            for ld, err_v in st_err_by_date.items():
+                age = (event_local_date - ld).days
+                s_errs.append(err_v)
+                s_w.append(0.5 ** ((age - 1) / hl))
+            w_sum = sum(s_w)
+            if self.use_robust_t_bias and len(s_errs) >= 3:
+                raw_b = solve_weighted_t_mle_location(s_errs, s_w, nu=self.student_t_df)
+            else:
+                raw_b = sum(w * e for w, e in zip(s_w, s_errs)) / max(w_sum, 1e-9)
+            n_eff = (w_sum * w_sum) / max(sum(w * w for w in s_w), 1e-9)
+            res_b = (n_eff * raw_b + shrk * prior_bias) / (n_eff + shrk)
+
+        if len(self._wn3_bias_cache) >= 4096:
+            self._wn3_bias_cache.clear()
+        self._wn3_bias_cache[cache_key] = res_b
+        return res_b
+
+    def _excluded_shadow_models(
+        self,
+        station_region: str,
+        *,
+        station: Station | None = None,
+        polarity: Polarity | None = None,
+    ) -> frozenset[str] | None:
         excluded: set[str] = set()
         if not (self.enable_asia_new3_models and station_region == "ASIA_OTHER"):
             excluded.update(ASIA_ONLY_NEW3_MODELS)
-        if self.enable_v4_6_3_shadow_models:
+        if self.enable_asia_aicon_only and station_region == "ASIA_OTHER":
+            excluded.discard("dwd_aicon_global_native")
+        if self.enable_phase2_d0_allowlist:
+            excluded.discard("dwd_aicon_global_native")
+            if station is not None and polarity is not None:
+                excluded.update(phase2_d0_excluded_models_for(station, polarity))
+            else:
+                excluded.update(V4_6_3_COLLECT_ONLY_MODELS)
+        elif self.enable_v4_6_3_shadow_models:
             excluded.discard("dwd_aicon_global_native")
             excluded.update(V4_6_3_COLLECT_ONLY_MODELS)
         else:
             excluded.update(V4_6_3_OPT_IN_SHADOW_MODELS)
+        if self.enable_phase0_drop1_cleanup and station is not None and polarity is not None:
+            drop_shadows, _ = phase0_drop1_models_for(station, polarity)
+            excluded.update(drop_shadows)
         return frozenset(excluded) if excluded else None
+
+    def _drop_gfs_mu_only(self, station: Station, polarity: Polarity) -> bool:
+        if not self.enable_phase0_drop1_cleanup:
+            return False
+        _, drop_gfs = phase0_drop1_models_for(station, polarity)
+        return drop_gfs
+
+    def _drop_nbm_when_dnwp_present(self, station: Station, polarity: Polarity) -> bool:
+        return bool(
+            self.enable_phase0_drop1_cleanup
+            and region5_of_station(station) == "US"
+            and polarity == Polarity.HIGHEST
+        )
 
     def _model_weights_for_pool(self, rp_key: str) -> Mapping[str, float]:
         if self.regional_shadow_model_weights is not None and rp_key in self.regional_shadow_model_weights:
@@ -758,7 +1434,17 @@ class EnsembleProbabilityEngine:
             for model_name in ASIA_ONLY_NEW3_MODELS:
                 if model_name not in merged and model_name in DEFAULT_SHADOW_MODEL_WEIGHTS:
                     merged[model_name] = DEFAULT_SHADOW_MODEL_WEIGHTS[model_name]
-        if self.enable_v4_6_3_shadow_models:
+        if self.enable_asia_aicon_only and rp_key.startswith("ASIA_OTHER_"):
+            if merged is None:
+                merged = dict(weights)
+            if "dwd_aicon_global_native" not in merged:
+                merged["dwd_aicon_global_native"] = DEFAULT_SHADOW_MODEL_WEIGHTS["dwd_aicon_global_native"]
+        if self.enable_ncep_aigefs025_slot:
+            if merged is None:
+                merged = dict(weights)
+            if "ncep_aigefs025" not in merged:
+                merged["ncep_aigefs025"] = DEFAULT_SHADOW_MODEL_WEIGHTS["ncep_aigefs025"]
+        if self.enable_v4_6_3_shadow_models or self.enable_phase2_d0_allowlist:
             if merged is None:
                 merged = dict(weights)
             for model_name in ("dwd_aicon_global_native", *V4_6_3_AI_SHADOW_MODELS, *V4_6_3_HIGHRES_SHADOW_MODELS):
@@ -773,43 +1459,172 @@ class EnsembleProbabilityEngine:
         polarity: Polarity,
         recent_bias_obs: Sequence[DailyBiasObservation],
         global_bias_obs: Sequence[DailyBiasObservation],
-    ) -> tuple[list[DailyBiasObservation], list[DailyBiasObservation]]:
+        decision_time: datetime | None = None,
+    ) -> tuple[Sequence[DailyBiasObservation], Sequence[DailyBiasObservation]]:
         """Merge strictly pre-OOS warm-start DailyBiasObservations with live history (live takes precedence)."""
-        if not self.warmstart_bias_path:
-            return list(recent_bias_obs), list(global_bias_obs)
-        p = Path(self.warmstart_bias_path)
-        if not p.exists():
-            return list(recent_bias_obs), list(global_bias_obs)
-        try:
-            mtime_ns = p.stat().st_mtime_ns
-        except OSError:
-            return list(recent_bias_obs), list(global_bias_obs)
-        by_key, by_pol = _load_warmstart_bias_models(self.warmstart_bias_path, mtime_ns)
-        if not by_key:
-            return list(recent_bias_obs), list(global_bias_obs)
+        # Identity-safe caches for station and global bias merges (avoid repeated stat/model_copy on 60k+ replay keys)
+        dec_utc_g = (
+            (
+                decision_time
+                if decision_time.tzinfo is not None
+                else decision_time.replace(tzinfo=timezone.utc)
+            ).astimezone(timezone.utc)
+            if decision_time is not None
+            else None
+        )
+        ws_day_key = (
+            (dec_utc_g.date(), dec_utc_g.hour == 23 and dec_utc_g.minute == 59 and dec_utc_g.second >= 59)
+            if (self.enable_layer0_warmstart and dec_utc_g is not None)
+            else None
+        )
+        icao_u = station_icao.strip().upper()
+        s_cache_key = (
+            icao_u,
+            polarity.value,
+            id(recent_bias_obs),
+            len(recent_bias_obs),
+            ws_day_key,
+        )
+        cached_s = self._merged_station_cache.get(s_cache_key)
+        reuse_merged_station = cached_s is not None and cached_s[0] is recent_bias_obs
+        live_station_out: tuple[DailyBiasObservation, ...] | None = cached_s[1] if reuse_merged_station else None
 
-        key = f"{station_icao.strip().upper()}_{polarity.value}"
-        live_station = list(recent_bias_obs)
-        live_dates = {o.local_date for o in live_station}
-        for obs in by_key.get(key, ()):
-            if obs.local_date not in live_dates:
-                live_station.append(obs)
-                live_dates.add(obs.local_date)
+        g_cache_key = (
+            id(global_bias_obs),
+            len(global_bias_obs),
+            polarity.value,
+            ws_day_key,
+        )
+        cached_g = self._merged_global_cache.get(g_cache_key)
+        reuse_merged_global = cached_g is not None and cached_g[0] is global_bias_obs
+        merged_global_out: tuple[DailyBiasObservation, ...] | None = cached_g[1] if reuse_merged_global else None
 
-        merged_global = list(global_bias_obs)
-        seen_global_keys: set[tuple[str, date]] = {
-            (o.station_icao.strip().upper(), o.local_date)
-            for o in merged_global
-            if o.station_icao
-        }
-        for obs in by_pol.get(polarity.value, ()):
-            if obs.station_icao:
-                gk = (obs.station_icao.strip().upper(), obs.local_date)
-                if gk in seen_global_keys:
-                    continue
-                seen_global_keys.add(gk)
-            merged_global.append(obs)
-        return live_station, merged_global
+        if reuse_merged_station and reuse_merged_global:
+            assert live_station_out is not None and merged_global_out is not None
+            return live_station_out, merged_global_out
+
+        live_station: list[DailyBiasObservation] = [] if reuse_merged_station else list(recent_bias_obs)
+        merged_global: list[DailyBiasObservation] = [] if reuse_merged_global else list(global_bias_obs)
+
+        if self.warmstart_bias_path:
+            p = Path(self.warmstart_bias_path)
+            if p.exists():
+                try:
+                    mtime_ns = p.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = -1
+                if mtime_ns >= 0:
+                    by_key, by_pol = _load_warmstart_bias_models(self.warmstart_bias_path, mtime_ns)
+                    if by_key:
+                        if not reuse_merged_station:
+                            key = f"{icao_u}_{polarity.value}"
+                            live_dates = {o.local_date for o in live_station}
+                            for obs in by_key.get(key, ()):
+                                if obs.local_date not in live_dates:
+                                    live_station.append(obs)
+                                    live_dates.add(obs.local_date)
+
+                        if not reuse_merged_global:
+                            seen_global_keys: set[tuple[str, date]] = {
+                                (o.station_icao.strip().upper(), o.local_date)
+                                for o in merged_global
+                                if o.station_icao
+                            }
+                            for obs in by_pol.get(polarity.value, ()):
+                                if obs.station_icao:
+                                    gk = (obs.station_icao.strip().upper(), obs.local_date)
+                                    if gk in seen_global_keys:
+                                        continue
+                                    seen_global_keys.add(gk)
+                                merged_global.append(obs)
+
+        if self.enable_layer0_warmstart and self.layer0_warmstart_parquet_path:
+            lp = Path(self.layer0_warmstart_parquet_path)
+            if not lp.is_absolute() and not lp.exists():
+                cand_lp = Path(__file__).resolve().parents[4] / lp
+                if cand_lp.exists():
+                    lp = cand_lp
+            if lp.exists():
+                try:
+                    l_mtime = lp.stat().st_mtime_ns
+                except OSError:
+                    l_mtime = -1
+                if l_mtime >= 0:
+                    nwp_key = tuple(sorted((k, tuple(v)) for k, v in self.regional_nwp_weights.items()))
+                    l_by_key, l_by_pol = _load_layer0_warmstart_parquet(
+                        str(lp),
+                        l_mtime,
+                        nwp_key,
+                        self.enable_phase0_drop1_cleanup,
+                    )
+                    if l_by_key:
+                        allow_new_slot_backfill = bool(
+                            self.enable_v4_6_3_shadow_models
+                            or self.enable_asia_aicon_only
+                            or self.enable_phase2_d0_allowlist
+                        )
+                        # Strictly warm-start ONLY the 4 new 2026 slots on existing dates across ALL 48 stations
+                        # (including <14d NEW-15): NEVER append previous-runs-api dates or touch legacy v4.6.2b slots.
+                        if allow_new_slot_backfill:
+                            if not reuse_merged_station:
+                                st_key = f"{icao_u}_{polarity.value.upper()}"
+                                live_by_date = {o.local_date: idx for idx, o in enumerate(live_station)}
+                                for w_obs in l_by_key.get(st_key, ()):
+                                    if dec_utc_g is not None and w_obs.observed_at_utc is not None and w_obs.observed_at_utc >= dec_utc_g:
+                                        continue
+                                    existing_idx = live_by_date.get(w_obs.local_date)
+                                    if existing_idx is None or not w_obs.shadow_extremes_c:
+                                        continue
+                                    cur = live_station[existing_idx]
+                                    cur_sm = dict(cur.shadow_extremes_c or {})
+                                    added_any = False
+                                    for mk, mv in w_obs.shadow_extremes_c.items():
+                                        if mk in cur_sm or mk not in LAYER0_WARMSTART_NEW_MODEL_SLOTS:
+                                            continue
+                                        cur_sm[mk] = mv
+                                        added_any = True
+                                    if added_any:
+                                        live_station[existing_idx] = cur.model_copy(update={"shadow_extremes_c": cur_sm})
+
+                            if not reuse_merged_global:
+                                g_idx_by_key: dict[tuple[str, date], int] = {
+                                    (o.station_icao.strip().upper(), o.local_date): idx
+                                    for idx, o in enumerate(merged_global)
+                                    if o.station_icao
+                                }
+                                for w_obs in l_by_pol.get(polarity.value.upper(), ()):
+                                    if not w_obs.station_icao or not w_obs.shadow_extremes_c:
+                                        continue
+                                    if dec_utc_g is not None and w_obs.observed_at_utc is not None and w_obs.observed_at_utc >= dec_utc_g:
+                                        continue
+                                    gk = (w_obs.station_icao.strip().upper(), w_obs.local_date)
+                                    g_idx = g_idx_by_key.get(gk)
+                                    if g_idx is None:
+                                        continue
+                                    cur_g = merged_global[g_idx]
+                                    cur_sm = dict(cur_g.shadow_extremes_c or {})
+                                    added_any = False
+                                    for mk, mv in w_obs.shadow_extremes_c.items():
+                                        if mk in cur_sm or mk not in LAYER0_WARMSTART_NEW_MODEL_SLOTS:
+                                            continue
+                                        cur_sm[mk] = mv
+                                        added_any = True
+                                    if added_any:
+                                        merged_global[g_idx] = cur_g.model_copy(update={"shadow_extremes_c": cur_sm})
+
+        if live_station_out is None:
+            live_station_out = tuple(live_station)
+            if len(self._merged_station_cache) >= 512:
+                self._merged_station_cache.clear()
+            self._merged_station_cache[s_cache_key] = (recent_bias_obs, live_station_out)
+
+        if merged_global_out is None:
+            merged_global_out = tuple(merged_global)
+            if len(self._merged_global_cache) >= 32:
+                self._merged_global_cache.clear()
+            self._merged_global_cache[g_cache_key] = (global_bias_obs, merged_global_out)
+
+        return live_station_out, merged_global_out
 
     def _compute_global_prior(
         self,
@@ -1257,8 +2072,11 @@ class EnsembleProbabilityEngine:
                     else (self.use_v4_5_intraday_nowcast and self.use_lamp_taf_anchors)
                 ),
                 use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
-                exclude_models=self._excluded_shadow_models(region_of_station(station)),
+                exclude_models=self._excluded_shadow_models(
+                    region_of_station(station), station=station, polarity=event.polarity
+                ),
                 enable_v4_6_3_shadow_models=self.enable_v4_6_3_shadow_models,
+                enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
             )
             nowcast_feats = extract_intraday_metar_features(
                 valid_obs=valid_obs,
@@ -1451,6 +2269,7 @@ class EnsembleProbabilityEngine:
             polarity=event.polarity,
             recent_bias_obs=recent_bias_obs,
             global_bias_obs=global_bias_obs,
+            decision_time=decision_time,
         )
         no_impossible = [False] * len(event.buckets)
         raw_mean_c = sum(raw_extremes_c) / len(raw_extremes_c)
@@ -1494,7 +2313,11 @@ class EnsembleProbabilityEngine:
                 ensemble, day_indices, event.polarity
             )
             shadow_active = False
-            exclude_shadow_models = self._excluded_shadow_models(station_region)
+            exclude_shadow_models = self._excluded_shadow_models(
+                station_region, station=station, polarity=event.polarity
+            )
+            drop_gfs_mu = self._drop_gfs_mu_only(station, event.polarity)
+            drop_nbm_if_dnwp = self._drop_nbm_when_dnwp_present(station, event.polarity)
             if self.use_shadow_phys_ai:
                 fam_w_full = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
                 fam_w = (fam_w_full[0], fam_w_full[1], fam_w_full[2])
@@ -1512,7 +2335,12 @@ class EnsembleProbabilityEngine:
                     use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
                     use_direct_nwp_override=self.use_direct_nwp_override,
                     exclude_models=exclude_shadow_models,
-                    enable_v4_6_3_shadow_models=self.enable_v4_6_3_shadow_models,
+                    enable_v4_6_3_shadow_models=(self.enable_v4_6_3_shadow_models or self.enable_phase2_d0_allowlist),
+                    drop_gfs_mu_only=drop_gfs_mu,
+                    enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
+                    drop_nbm_when_dnwp_present=drop_nbm_if_dnwp,
+                    replace_icon_d2_with_d2_eps=self.enable_phase2_d0_allowlist,
+                    blend_aifs_ens_with_single=self.enable_phase2_d0_allowlist,
                 )
             elif self.use_regional_nwp_weights:
                 w_mean_c, im_var_c, raw_mean_c = compute_weighted_nwp_mean_and_var(
@@ -1521,6 +2349,7 @@ class EnsembleProbabilityEngine:
                     polarity=event.polarity,
                     raw_extremes_c=raw_extremes_c,
                     weights=nwp_w,
+                    drop_gfs_mu_only=drop_gfs_mu,
                 )
             else:
                 w_mean_c = raw_mean_c
@@ -1555,7 +2384,7 @@ class EnsembleProbabilityEngine:
                 self.use_family_variance or self.use_per_family_debias or self.use_per_model_debias
             ):
                 eff_nwp_w = nwp_w if self.use_regional_nwp_weights else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
-                pool_model_w = self._model_weights_for_pool(rp_key)
+                pool_model_w: Mapping[str, float] = self._model_weights_for_pool(rp_key)
                 mu_old3_f, mu_hr_f, mu_ai_f, _, _ = extract_phys_ai_family_means(
                     ensemble=ensemble,
                     local_date=event.local_date,
@@ -1569,7 +2398,12 @@ class EnsembleProbabilityEngine:
                     use_v4_6_aligned_calibration=self.use_v4_6_aligned_calibration,
                     use_direct_nwp_override=self.use_direct_nwp_override,
                     exclude_models=exclude_shadow_models,
-                    enable_v4_6_3_shadow_models=self.enable_v4_6_3_shadow_models,
+                    enable_v4_6_3_shadow_models=(self.enable_v4_6_3_shadow_models or self.enable_phase2_d0_allowlist),
+                    drop_gfs_mu_only=drop_gfs_mu,
+                    enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
+                    drop_nbm_when_dnwp_present=drop_nbm_if_dnwp,
+                    replace_icon_d2_with_d2_eps=self.enable_phase2_d0_allowlist,
+                    blend_aifs_ens_with_single=self.enable_phase2_d0_allowlist,
                 )
                 if self.use_per_model_debias:
                     fam_w_pm: Sequence[float] = self.regional_family_weights.get(rp_key, (0.5, 0.25, 0.25))
@@ -1582,7 +2416,58 @@ class EnsembleProbabilityEngine:
                         use_direct_nwp_override=self.use_direct_nwp_override,
                         use_clean_direct_nwp_slots=self.use_clean_direct_nwp_slots,
                         exclude_models=exclude_shadow_models,
+                        enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
+                        drop_nbm_when_dnwp_present=drop_nbm_if_dnwp,
+                        replace_icon_d2_with_d2_eps=self.enable_phase2_d0_allowlist,
+                        blend_aifs_ens_with_single=self.enable_phase2_d0_allowlist,
                     )
+                    if self.enable_adaweather_online_weights and len(shadow_ext_map) >= 2:
+                        from weather_quant.discovery.stations import STATION_CATALOG
+
+                        same_reg_icaos = frozenset(
+                            st_c.icao.strip().upper()
+                            for st_c in STATION_CATALOG.values()
+                            if region_of_station(st_c) == station_region
+                        )
+                        ada_w = dict(pool_model_w)
+                        ada_hr_cands = [
+                            m for m in (*CONVECTIVE_HIGHRES_MODELS, *CLEAN_DNWP_HIGHRES_MODELS, *extra_hr)
+                            if m in shadow_ext_map
+                        ]
+                        ada_ai_cands = [
+                            m for m in (
+                                "ecmwf_aifs025_single",
+                                "ncep_aigfs025",
+                                "dwd_aicon_global_native",
+                                "ncep_aigefs025",
+                                *V4_6_3_AI_SHADOW_MODELS,
+                                *CLEAN_DNWP_AI_MODELS,
+                            )
+                            if m in shadow_ext_map
+                        ]
+                        ada_mos_cands = [
+                            m for m in (*MOS_SHADOW_MODELS, *CLEAN_DNWP_MOS_MODELS)
+                            if m in shadow_ext_map
+                        ]
+                        for cands_pool in (ada_hr_cands, ada_ai_cands, ada_mos_cands):
+                            if len(cands_pool) >= 2:
+                                ada_w = compute_adaweather_model_weights(
+                                    base_weights=ada_w,
+                                    candidate_models=cands_pool,
+                                    global_bias_obs=eff_global_bias,
+                                    event_local_date=event.local_date,
+                                    decision_time=decision_time,
+                                    same_region_icaos=same_reg_icaos,
+                                    window_days=self.bias_window_days,
+                                    gamma=self.adaweather_gamma,
+                                    eta=self.adaweather_eta,
+                                    blend_lambda=self.adaweather_lambda,
+                                    min_obs_days=self.adaweather_min_obs_days,
+                                    bias_half_life_days=bias_hl,
+                                    bias_shrinkage_days=self.bias_shrinkage_days,
+                                    strict_temporal=strict_temporal,
+                                )
+                        pool_model_w = ada_w
                     if self.use_horizon_family_weights:
                         has_mos_shadow = any(m in shadow_ext_map for m in MOS_SHADOW_MODELS) or (
                             self.use_clean_direct_nwp_slots
@@ -1609,7 +2494,8 @@ class EnsembleProbabilityEngine:
                         extra_highres_models=extra_hr,
                         skip_synoptic_fallback=self.use_v4_6_aligned_calibration,
                         use_clean_direct_nwp_slots=self.use_clean_direct_nwp_slots,
-                        enable_v4_6_3_shadow_models=self.enable_v4_6_3_shadow_models,
+                        enable_v4_6_3_shadow_models=(self.enable_v4_6_3_shadow_models or self.enable_phase2_d0_allowlist),
+                        enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
                     )
                     per_family_mu_c = pm_res.debiased_mean_c
                     per_family_bias_c = pm_res.effective_bias_c
@@ -1739,6 +2625,23 @@ class EnsembleProbabilityEngine:
                         0.35,
                         math.sqrt((1.0 - w_ai_var) * (sigma_prior_c ** 2) + w_ai_var * ai_cal_var),
                     )
+            taf_bias_c = 0.0
+            if self.enable_intl_taf_anchor:
+                taf_slot = extract_taf_shadow_slot_c(ensemble, event.local_date, event.polarity)
+                if taf_slot is not None:
+                    taf_bias_c = compute_shadow_slot_ewma_bias(
+                        model_name=taf_slot[0],
+                        recent_bias_obs=eff_recent_bias,
+                        global_bias_obs=eff_global_bias,
+                        event_local_date=event.local_date,
+                        decision_time=decision_time,
+                        window_days=self.bias_window_days,
+                        half_life_days=bias_hl,
+                        shrinkage_days=self.bias_shrinkage_days,
+                        strict_temporal=strict_temporal,
+                        use_robust_t_location=self.use_robust_t_bias,
+                        location_nu=self.student_t_df,
+                    )
             anchor_shift_c, sigma_scale = compute_external_mos_posterior(
                 ensemble=ensemble,
                 polarity=event.polarity,
@@ -1756,7 +2659,23 @@ class EnsembleProbabilityEngine:
                 dedupe_nbm_anchor=self.dedupe_nbm_anchor,
                 use_direct_nwp_anchor=self.use_direct_nwp_anchor,
                 station_timezone=station.timezone,
+                enable_intl_taf_anchor=self.enable_intl_taf_anchor,
+                taf_bias_c=taf_bias_c,
+                us_lowest_lamp_unc_c=self.us_lowest_lamp_unc_c,
             )
+            dtr_kalman_shift_c = 0.0
+            if self.enable_dtr_kalman_bias:
+                dtr_fcst_c = extract_forecast_dtr_c(day_trajectories)
+                dtr_kalman_shift_c = compute_dtr_kalman_adjustment_c(
+                    dtr_fcst_c=dtr_fcst_c,
+                    recent_bias_obs=eff_recent_bias,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    window_days=self.bias_window_days,
+                    min_obs=self.dtr_kalman_min_obs,
+                    max_abs_beta=self.dtr_kalman_max_abs_beta,
+                    strict_temporal=strict_temporal,
+                )
             ar1_shift_c = 0.0
             if self.use_tsemos_ar1:
                 ar1_seg_key = (
@@ -1807,7 +2726,27 @@ class EnsembleProbabilityEngine:
                 if self.use_atmo_residual_lgb
                 else 0.0
             )
-            mu_c = base_mu_c + anchor_shift_c + ar1_shift_c + atmo_lgb_shift_c
+            mu_c = base_mu_c + anchor_shift_c + ar1_shift_c + atmo_lgb_shift_c + dtr_kalman_shift_c
+            if self.enable_wn3_gee_overlay:
+                wn3_w = self._wn3_gee_weight_for(station, event.polarity)
+                if wn3_w > 0.0:
+                    wn3_val_c = extract_wn3_gee_extreme_c(
+                        ensemble,
+                        event.local_date,
+                        station.timezone,
+                        event.polarity,
+                        decision_time_utc=decision_time,
+                    )
+                    if wn3_val_c is not None:
+                        wn3_bias_c = self._compute_wn3_gee_bias_c(
+                            station=station,
+                            polarity=event.polarity,
+                            event_local_date=event.local_date,
+                            decision_time=decision_time,
+                            recent_bias_obs=recent_bias_obs,
+                            global_bias_obs=global_bias_obs,
+                        )
+                        mu_c = (1.0 - wn3_w) * mu_c + wn3_w * (wn3_val_c + wn3_bias_c)
             sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
 
             bounds_c = [
@@ -1871,7 +2810,7 @@ class EnsembleProbabilityEngine:
                 ai_bias_c=ai_bias_c,
                 mos_bias_c=mos_bias_c,
                 model_biases_c=model_biases_c,
-                post_blend_shift_c=premarket_m15_delta_c + anchor_shift_c,
+                post_blend_shift_c=premarket_m15_delta_c + anchor_shift_c + dtr_kalman_shift_c,
             )
 
         bias_c, scale = self._compute_station_bias(
@@ -2477,6 +3416,10 @@ def build_daily_bias_observations_from_history(
     regional_het_var: Mapping[str, Sequence[float]] | None = None,
     regional_family_het_var: Mapping[str, Sequence[float]] | None = None,
     select_freshest_premarket: bool = False,
+    enable_phase0_drop1_cleanup: bool = False,
+    enable_ncep_aigefs025_slot: bool = False,
+    include_taf_shadow_slot: bool = False,
+    include_wn3_gee_slot: bool = False,
 ) -> list[DailyBiasObservation]:
     """Build leak-free historical DailyBiasObservation pairs strictly prior to *before_local_date*.
 
@@ -2609,6 +3552,15 @@ def build_daily_bias_observations_from_history(
         obs_shadow_ext: dict[str, float] | None = None
         obs_im_var: float | None = None
         obs_rp_key = region_polarity_key(station, polarity)
+        obs_drop_gfs = (
+            phase0_drop1_models_for(station, polarity)[1] if enable_phase0_drop1_cleanup else False
+        )
+        day_trajs_hist = [
+            [float(traj[i]) for i in day_indices]
+            for traj in snap.member_temps_c
+            if len(traj) > max(day_indices)
+        ]
+        obs_dtr_c = extract_forecast_dtr_c(day_trajs_hist)
         if use_shadow_phys_ai:
             w_seq = (regional_nwp_weights or {}).get(obs_rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
                 obs_rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
@@ -2634,6 +3586,8 @@ def build_daily_bias_observations_from_history(
                 family_weights=fam_3,
                 model_weights=m_weights,
                 exclude_models=ASIA_ONLY_NEW3_MODELS,
+                drop_gfs_mu_only=obs_drop_gfs,
+                enable_ncep_aigefs025_slot=enable_ncep_aigefs025_slot,
             )
             obs_old3_c, obs_hr_c, obs_ai_c, obs_im_var, _ = extract_phys_ai_family_means(
                 ensemble=snap,
@@ -2645,14 +3599,32 @@ def build_daily_bias_observations_from_history(
                 nwp_weights=weights_3,
                 model_weights=m_weights,
                 exclude_models=ASIA_ONLY_NEW3_MODELS,
+                drop_gfs_mu_only=obs_drop_gfs,
+                enable_ncep_aigefs025_slot=enable_ncep_aigefs025_slot,
             )
             sh_map = extract_shadow_model_extremes_c(
                 ensemble=snap,
                 local_date=d,
                 station_timezone=station.timezone,
                 polarity=polarity,
+                use_v4_6_aligned_calibration=enable_ncep_aigefs025_slot,
                 use_clean_direct_nwp_slots=True,
+                enable_ncep_aigefs025_slot=enable_ncep_aigefs025_slot,
             )
+            if include_taf_shadow_slot:
+                taf_slot_h = extract_taf_shadow_slot_c(snap, d, polarity)
+                if taf_slot_h is not None:
+                    sh_map[taf_slot_h[0]] = taf_slot_h[1]
+            if include_wn3_gee_slot:
+                wn3_slot_v = extract_wn3_gee_extreme_c(
+                    snap,
+                    d,
+                    station.timezone,
+                    polarity,
+                    decision_time_utc=snap.fetched_at_utc,
+                )
+                if wn3_slot_v is not None:
+                    sh_map[GEE_WN3_SLOT_NAME] = wn3_slot_v
             obs_shadow_ext = {k: round(float(v), 4) for k, v in sh_map.items()} if sh_map else None
             raw_basis_c = obs_old3_c
         elif use_regional_nwp_weights:
@@ -2666,6 +3638,7 @@ def build_daily_bias_observations_from_history(
                 polarity=polarity,
                 raw_extremes_c=extremes,
                 weights=weights_3,
+                drop_gfs_mu_only=obs_drop_gfs,
             )
             f_mean = w_mean
         obs_temps = [
@@ -2730,6 +3703,7 @@ def build_daily_bias_observations_from_history(
                 ai_extreme_c=obs_ai_c,
                 shadow_extremes_c=obs_shadow_ext,
                 station_icao=target_icao,
+                forecast_dtr_c=round(float(obs_dtr_c), 4) if obs_dtr_c is not None else None,
             )
         )
     return out

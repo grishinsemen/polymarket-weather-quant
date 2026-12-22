@@ -12,12 +12,15 @@ from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import EnsembleSnapshot, Station
 from weather_quant.feeds.iem_mos import IemMosClient
 from weather_quant.feeds.models import ExternalMosForecast
-from weather_quant.feeds.mosmix import DwdMosmixClient
+from weather_quant.feeds.mosmix import DwdMosmixClient, DwdMosmixSClient
 from weather_quant.feeds.noaa_text import NoaaTextMosClient
 from weather_quant.feeds.nws_point import NwsPointForecastClient
 from weather_quant.feeds.taf import AviationWeatherTafClient
 
 logger = logging.getLogger(__name__)
+
+# Non-US stations covered by NOAA NBM NBS on IEM MOS API (Phase 2 C3.1)
+IEM_NBS_EXTRA_ICAOS: frozenset[str] = frozenset({"CYYZ"})
 
 
 class ExternalMosFeedHub:
@@ -38,12 +41,20 @@ class ExternalMosFeedHub:
         refresh_minutes: int = 60,
         failure_cooldown_minutes: int = 20,
         enabled: bool = True,
+        enable_mosmix_s_shadow: bool = False,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
         self._refresh = timedelta(minutes=max(5, refresh_minutes))
         self._failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
         self.enabled = bool(enabled)
+        self.enable_mosmix_s_shadow = bool(enable_mosmix_s_shadow)
         self._mosmix = DwdMosmixClient(client=client, clock=self._clock, timeout_seconds=10.0)
+        self._mosmix_s = DwdMosmixSClient(
+            client=client,
+            clock=self._clock,
+            fallback_client=self._mosmix,
+            failure_cooldown_minutes=failure_cooldown_minutes,
+        )
         self._nws = NwsPointForecastClient(client=client, clock=self._clock, timeout_seconds=10.0)
         self._iem = IemMosClient(client=client, clock=self._clock, timeout_seconds=15.0)
         self._noaa = NoaaTextMosClient(client=client, clock=self._clock, timeout_seconds=25.0)
@@ -100,6 +111,18 @@ class ExternalMosFeedHub:
                 prefix="mosmix",
                 coro=self._mosmix.fetch_forecast(station, local_date),
             )
+            if self.enable_mosmix_s_shadow:
+                await self._collect_source(
+                    anchors,
+                    prefix="mosmix_s",
+                    coro=self._mosmix_s.fetch_forecast(station, local_date, fallback_to_mosmix_l=True),
+                )
+            if station.icao.strip().upper() in IEM_NBS_EXTRA_ICAOS:
+                await self._collect_source(
+                    anchors,
+                    prefix="nbm",
+                    coro=self._iem.fetch_nbm_nbs(station, local_date),
+                )
         await self._collect_source(
             anchors,
             prefix="taf",
@@ -108,6 +131,25 @@ class ExternalMosFeedHub:
 
         self._cache[key] = (now_utc, dict(anchors))
         return anchors
+
+    def prune_stale_entries(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        retention_days: int = 2,
+    ) -> int:
+        """Evict expired (station, local_date) entries older than *retention_days* from in-memory cache."""
+        ref_utc = ensure_utc(now_utc if now_utc is not None else self._clock.now())
+        min_date = (ref_utc - timedelta(days=max(1, int(retention_days)))).date()
+        max_age = timedelta(days=max(1, int(retention_days)))
+        stale_keys = [
+            k
+            for k, (ts, _) in self._cache.items()
+            if k[1] < min_date or (ref_utc - ensure_utc(ts)) > max_age
+        ]
+        for k in stale_keys:
+            self._cache.pop(k, None)
+        return len(stale_keys)
 
     async def _collect_source(
         self,

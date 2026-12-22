@@ -37,7 +37,6 @@ WN3_GEE_COLLECTION_0P05DEG = "projects/gcp-public-data-weathernext/assets/weathe
 WN3_GEE_COLLECTION_0P1DEG = "projects/gcp-public-data-weathernext/assets/weathernext_3_0_0_0p1deg"
 WN3_DEFAULT_COLLECTIONS: tuple[str, ...] = (
     WN3_GEE_COLLECTION_0P05DEG,
-    WN3_GEE_COLLECTION_0P1DEG,
 )
 
 # Recognize temperature_2m / station_head_temperature_2m / 2m_temperature scalar, mean, std, and quantile bands
@@ -142,10 +141,11 @@ class WeatherNextGeeShadowFeed:
         clock: Clock | None = None,
         project_id: str | None = None,
         collection_id: str = WN3_GEE_COLLECTION_0P05DEG,
-        fallback_collection_id: str | None = WN3_GEE_COLLECTION_0P1DEG,
+        fallback_collection_id: str | None = None,
         enabled: bool | None = None,
         cache_ttl_minutes: int = 60,
         failure_cooldown_minutes: int = 20,
+        rpc_timeout_seconds: float = 25.0,
         max_lead_hours: int = 72,
         scale_meters: int = 5500,
         ee_module: Any | None = None,
@@ -167,6 +167,7 @@ class WeatherNextGeeShadowFeed:
             self.enabled = bool(enabled)
         self.cache_ttl = timedelta(minutes=max(5, int(cache_ttl_minutes)))
         self.failure_cooldown = timedelta(minutes=max(1, int(failure_cooldown_minutes)))
+        self.rpc_timeout_seconds = max(1.0, float(rpc_timeout_seconds))
         self.max_lead_hours = max(6, int(max_lead_hours))
         self.scale_meters = max(1000, int(scale_meters))
 
@@ -176,7 +177,14 @@ class WeatherNextGeeShadowFeed:
         self._init_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._batch_cache: dict[str, tuple[datetime, dict[str, dict[str, Any]]]] = {}
+        self._enriched_icaos: frozenset[str] = frozenset()
         self._failure_until: dict[str, datetime] = {}
+
+    @property
+    def enriched_icaos(self) -> frozenset[str]:
+        """Set of station ICAOs currently populated in the live in-memory batch cache."""
+        with self._cache_lock:
+            return self._enriched_icaos
 
     def _in_cooldown(self, key: str, now_utc: datetime) -> bool:
         until = self._failure_until.get(key)
@@ -427,18 +435,24 @@ class WeatherNextGeeShadowFeed:
             batch_list.append(station)
 
         try:
-            batch_res = await asyncio.to_thread(
-                self.fetch_batch_sync,
-                batch_list,
-                collection_id=self.collection_id,
-                as_of_utc=now_utc,
-            )
-            if not batch_res and self.fallback_collection_id:
-                batch_res = await asyncio.to_thread(
+            batch_res = await asyncio.wait_for(
+                asyncio.to_thread(
                     self.fetch_batch_sync,
                     batch_list,
-                    collection_id=self.fallback_collection_id,
+                    collection_id=self.collection_id,
                     as_of_utc=now_utc,
+                ),
+                timeout=self.rpc_timeout_seconds,
+            )
+            if not batch_res and self.fallback_collection_id:
+                batch_res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self.fetch_batch_sync,
+                        batch_list,
+                        collection_id=self.fallback_collection_id,
+                        as_of_utc=now_utc,
+                    ),
+                    timeout=self.rpc_timeout_seconds,
                 )
         except Exception as exc:
             logger.warning("WeatherNext 3 GEE shadow fetch failed (%s); entering cooldown", exc)
@@ -449,6 +463,7 @@ class WeatherNextGeeShadowFeed:
         with self._cache_lock:
             if batch_res:
                 self._batch_cache[cache_key] = (now_utc, batch_res)
+                self._enriched_icaos = frozenset(batch_res.keys())
                 self._failure_until.pop(cache_key, None)
             else:
                 self._mark_failure(cache_key, now_utc)

@@ -504,3 +504,60 @@ async def test_http_world_feed_queries_sanctioned_endpoints() -> None:
     assert "METAR LFPB" in metars[0]
     assert any("gamma-api.polymarket.com" in u for u in seen_urls)
     assert any("aviationweather.gov/api/data/metar" in u for u in seen_urls)
+
+
+@pytest.mark.asyncio
+async def test_sync_once_prunes_stale_quarantined_events() -> None:
+    from weather_quant.api.service import StationRadarService
+
+    class _MutableFeed:
+        def __init__(self, events: list[dict[str, Any]]) -> None:
+            self.events = events
+
+        async def fetch_weather_events(self) -> list[dict[str, Any]]:
+            return list(self.events)
+
+        async def fetch_metar_reports(self, station_icaos: list[str]) -> list[str]:
+            return []
+
+    clock = VirtualClock(datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc))
+    db = Database(":memory:")
+    await db.initialize()
+    try:
+        old_hko = {
+            "id": "evt-hko-nov-25",
+            "slug": "highest-temp-hk-nov-25",
+            "title": "Highest temperature in Hong Kong on November 25?",
+            "description": "Resolves via Hong Kong Observatory.",
+            "markets": [],
+        }
+        cur_hko = {
+            "id": "evt-hko-dec-22",
+            "slug": "highest-temp-hk-dec-22",
+            "title": "Highest temperature in Hong Kong on December 22?",
+            "description": "Resolves via Hong Kong Observatory.",
+            "markets": [],
+        }
+        feed = _MutableFeed([old_hko, cur_hko])
+        svc = StationRadarService(db=db, world_feed=feed, clock=clock)
+
+        state1 = await svc.sync_once()
+        assert {q.event_id for q in state1.quarantined_events} == {
+            "evt-hko-nov-25",
+            "evt-hko-dec-22",
+        }
+
+        # Once evt-hko-nov-25 closes and drops off Gamma's active feed, sync_once prunes it.
+        clock.advance(timedelta(minutes=5))
+        feed.events = [cur_hko]
+        state2 = await svc.sync_once()
+        assert [q.event_id for q in state2.quarantined_events] == ["evt-hko-dec-22"]
+        assert state2.quarantined_count == 1
+
+        # An empty Gamma response (outage/transient error) must not wipe cached quarantine state.
+        clock.advance(timedelta(minutes=5))
+        feed.events = []
+        state3 = await svc.sync_once()
+        assert [q.event_id for q in state3.quarantined_events] == ["evt-hko-dec-22"]
+    finally:
+        await db.close()

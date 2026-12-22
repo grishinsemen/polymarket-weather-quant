@@ -38,6 +38,7 @@ if str(BACKEND_SRC) not in sys.path:
     sys.path.insert(0, str(BACKEND_SRC))
 
 from weather_quant.domain.models import ModelVersionRecord, StrategyVersionRecord
+from weather_quant.probability.manifests import builtin_opt_in_model_manifest
 from weather_quant.replay.bundle_runner import (
     load_bundle_probs,
     load_replay_bundle,
@@ -53,6 +54,7 @@ from weather_quant.strategy.engine import (
     v6_3_multi_kelly_strict_manifest,
     v6_5_0_multi_kelly_strict_manifest,
     v6_5_1_multi_kelly_strict_manifest,
+    v6_5_2_multi_kelly_strict_manifest,
 )
 
 PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -102,7 +104,7 @@ async def _load_model_and_strategy_readonly(
     db._conn = conn
     try:
         models = {m.model_version: m for m in await db.list_model_versions()}
-        model_rec = models.get(model_version)
+        model_rec = models.get(model_version) or builtin_opt_in_model_manifest(model_version, models)
         if model_rec is None:
             raise ValueError(f"Unknown model_version in DB: {model_version!r}")
         strategies = {s.strategy_version: s for s in await db.list_strategy_versions()}
@@ -117,6 +119,7 @@ async def _load_model_and_strategy_readonly(
                     v6_3_4b_multi_kelly_strict_manifest(),
                     v6_5_0_multi_kelly_strict_manifest(),
                     v6_5_1_multi_kelly_strict_manifest(),
+                    v6_5_2_multi_kelly_strict_manifest(),
                 )
             }
             strat_rec = builtins.get(strategy_version)

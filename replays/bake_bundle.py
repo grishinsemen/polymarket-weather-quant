@@ -32,6 +32,7 @@ if str(BACKEND_SRC) not in sys.path:
 
 from weather_quant.archive.parquet_store import ParquetArchiveStore
 from weather_quant.domain.models import ModelVersionRecord, WeatherEvent
+from weather_quant.probability.manifests import builtin_opt_in_model_manifest
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
 from weather_quant.replay.bundle_runner import bake_bundle_probs, bake_replay_bundle
 from weather_quant.replay.prob_cache import DEFAULT_PROB_CACHE_DIR
@@ -69,7 +70,7 @@ async def _load_db_metadata_readonly(
         all_models = {m.model_version: m for m in await db.list_model_versions()}
         resolved_models: dict[str, tuple[ModelVersionRecord, object | None]] = {}
         for mv in model_names:
-            rec = all_models.get(mv)
+            rec = all_models.get(mv) or builtin_opt_in_model_manifest(mv, all_models)
             if rec is None:
                 raise ValueError(f"Unknown model_version in DB: {mv!r}")
             provider = await load_mos_provider_for_version(db, mv)

@@ -24,6 +24,23 @@ type StationSortKey =
   | "learned_bias_c"
   | "mae_c";
 
+type LiveAuditStationSortKey =
+  | "tier"
+  | "station_icao"
+  | "wl"
+  | "realized_pnl_usd"
+  | "avg_mk_clv_30m"
+  | "eval_days"
+  | "model_mae_c"
+  | "market_mae_c"
+  | "dll_vs_market";
+
+const ALPHA_TIER_RANK: Record<AlphaTier, number> = {
+  ALPHA: 0,
+  WATCH: 1,
+  DRAG: 2,
+};
+
 type PredictabilityTier = "S" | "A" | "B" | "C" | "D" | "NEW";
 
 const MIN_TIER_SAMPLE_DAYS = 14;
@@ -299,6 +316,31 @@ export function ExperimentLabPanel({
   const auditUserTouchedRef = useRef(false);
   const [calModelVersion, setCalModelVersion] = useState<string>(defaultAuditMv);
   const calModelUserTouchedRef = useRef(false);
+  const [isCalFaqOpen, setIsCalFaqOpen] = useState<boolean>(false);
+  const calFaqContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isCalFaqOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setIsCalFaqOpen(false);
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        calFaqContainerRef.current &&
+        !calFaqContainerRef.current.contains(event.target as Node)
+      ) {
+        setIsCalFaqOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [isCalFaqOpen]);
 
   useEffect(() => {
     if (!auditUserTouchedRef.current) {
@@ -312,7 +354,76 @@ export function ExperimentLabPanel({
   const [showStationsCal, setShowStationsCal] = useState<boolean>(false);
   const [stationSortKey, setStationSortKey] = useState<StationSortKey>("tier");
   const [stationSortAsc, setStationSortAsc] = useState<boolean>(true);
+  const [liveStationSortKey, setLiveStationSortKey] = useState<LiveAuditStationSortKey | null>(null);
+  const [liveStationSortAsc, setLiveStationSortAsc] = useState<boolean>(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
+
+  const handleLiveStationSort = (key: LiveAuditStationSortKey) => {
+    const defaultAsc =
+      key === "tier" ||
+      key === "station_icao" ||
+      key === "model_mae_c" ||
+      key === "market_mae_c";
+    if (liveStationSortKey !== key) {
+      setLiveStationSortKey(key);
+      setLiveStationSortAsc(defaultAsc);
+    } else {
+      setLiveStationSortAsc((prev) => !prev);
+    }
+  };
+
+  const liveStationArrow = (key: LiveAuditStationSortKey) =>
+    liveStationSortKey === key ? (liveStationSortAsc ? " ↑" : " ↓") : "";
+
+  const sortedLiveAuditStations = useMemo(() => {
+    const rows = liveBuyNoAudit?.stations ?? [];
+    if (liveStationSortKey === null) return rows;
+    const compareNullable = (aVal: number | null, bVal: number | null): number => {
+      const aMissing = aVal === null || !Number.isFinite(aVal);
+      const bMissing = bVal === null || !Number.isFinite(bVal);
+      if (aMissing && bMissing) return 0;
+      if (aMissing) return 1;
+      if (bMissing) return -1;
+      return liveStationSortAsc ? aVal - bVal : bVal - aVal;
+    };
+    return [...rows].sort((a, b) => {
+      let cmp = 0;
+      if (liveStationSortKey === "tier") {
+        const diff = ALPHA_TIER_RANK[a.alpha_tier] - ALPHA_TIER_RANK[b.alpha_tier];
+        cmp = liveStationSortAsc ? diff : -diff;
+      } else if (liveStationSortKey === "station_icao") {
+        const diff = a.station_icao.localeCompare(b.station_icao);
+        cmp = liveStationSortAsc ? diff : -diff;
+      } else if (liveStationSortKey === "wl") {
+        const aWr = a.trades > 0 ? a.wins / a.trades : null;
+        const bWr = b.trades > 0 ? b.wins / b.trades : null;
+        cmp = compareNullable(aWr, bWr);
+        if (cmp === 0 && a.trades > 0 && b.trades > 0) {
+          cmp = liveStationSortAsc ? a.wins - b.wins : b.wins - a.wins;
+        }
+      } else if (liveStationSortKey === "realized_pnl_usd") {
+        cmp = compareNullable(
+          a.trades > 0 ? a.realized_pnl_usd : null,
+          b.trades > 0 ? b.realized_pnl_usd : null,
+        );
+      } else if (liveStationSortKey === "avg_mk_clv_30m") {
+        cmp = compareNullable(a.avg_mk_clv_30m, b.avg_mk_clv_30m);
+      } else if (liveStationSortKey === "eval_days") {
+        cmp = compareNullable(
+          a.eval_days > 0 ? a.eval_days : null,
+          b.eval_days > 0 ? b.eval_days : null,
+        );
+      } else if (liveStationSortKey === "model_mae_c") {
+        cmp = compareNullable(a.model_mae_c, b.model_mae_c);
+      } else if (liveStationSortKey === "market_mae_c") {
+        cmp = compareNullable(a.market_mae_c, b.market_mae_c);
+      } else if (liveStationSortKey === "dll_vs_market") {
+        cmp = compareNullable(a.dll_vs_market, b.dll_vs_market);
+      }
+      if (cmp === 0) return a.station_icao.localeCompare(b.station_icao);
+      return cmp;
+    });
+  }, [liveBuyNoAudit, liveStationSortKey, liveStationSortAsc]);
 
   const handleStationSort = (key: StationSortKey) => {
     const defaultAsc =
@@ -1788,32 +1899,146 @@ export function ExperimentLabPanel({
                         compute 21d Premarket Model MAE vs Market MAE &amp; ΔLL per station.
                       </p>
                     )}
-                    <div className="max-h-60 overflow-y-auto overflow-x-auto">
+                    <div className="max-h-[560px] overflow-y-auto overflow-x-auto">
                       <table className="w-full text-left border-collapse text-[11px] font-mono-tabular">
-                        <thead className="sticky top-0 bg-[#0a101b]">
+                        <thead className="sticky top-0 z-10 bg-[#0a101b]">
                           <tr className="border-b border-[#1c2638] text-[10px] uppercase text-slate-400">
-                            <th className="py-1 pr-2">Tier</th>
-                            <th className="py-1 px-1.5">Station</th>
-                            <th className="py-1 px-1.5 text-right">W/L</th>
-                            <th className="py-1 px-1.5 text-right">PnL</th>
-                            <th className="py-1 px-1.5 text-right">MkCLV</th>
-                            <th className="py-1 px-1.5 text-right" title="Premarket benchmark days">
-                              D
+                            <th className="py-1 pr-2 whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-tier"
+                                onClick={() => handleLiveStationSort("tier")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "tier" ? "text-sky-300 font-semibold" : ""
+                                }`}
+                              >
+                                Tier{liveStationArrow("tier")}
+                              </button>
                             </th>
-                            <th className="py-1 px-1.5 text-right">Mod°</th>
-                            <th className="py-1 px-1.5 text-right">Mkt°</th>
-                            <th className="py-1 pl-1.5 text-right">ΔLL</th>
+                            <th className="py-1 px-1.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-icao"
+                                onClick={() => handleLiveStationSort("station_icao")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "station_icao"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                Station{liveStationArrow("station_icao")}
+                              </button>
+                            </th>
+                            <th className="py-1 px-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-wl"
+                                onClick={() => handleLiveStationSort("wl")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "wl" ? "text-sky-300 font-semibold" : ""
+                                }`}
+                              >
+                                W/L{liveStationArrow("wl")}
+                              </button>
+                            </th>
+                            <th className="py-1 px-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-pnl"
+                                onClick={() => handleLiveStationSort("realized_pnl_usd")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "realized_pnl_usd"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                PnL{liveStationArrow("realized_pnl_usd")}
+                              </button>
+                            </th>
+                            <th className="py-1 px-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-mkclv"
+                                onClick={() => handleLiveStationSort("avg_mk_clv_30m")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "avg_mk_clv_30m"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                MkCLV{liveStationArrow("avg_mk_clv_30m")}
+                              </button>
+                            </th>
+                            <th
+                              className="py-1 px-1.5 text-right whitespace-nowrap"
+                              title="Premarket benchmark days"
+                            >
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-days"
+                                onClick={() => handleLiveStationSort("eval_days")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "eval_days"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                D{liveStationArrow("eval_days")}
+                              </button>
+                            </th>
+                            <th className="py-1 px-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-mod-mae"
+                                onClick={() => handleLiveStationSort("model_mae_c")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "model_mae_c"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                Mod°{liveStationArrow("model_mae_c")}
+                              </button>
+                            </th>
+                            <th className="py-1 px-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-mkt-mae"
+                                onClick={() => handleLiveStationSort("market_mae_c")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "market_mae_c"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                Mkt°{liveStationArrow("market_mae_c")}
+                              </button>
+                            </th>
+                            <th className="py-1 pl-1.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                data-testid="sort-live-station-dll"
+                                onClick={() => handleLiveStationSort("dll_vs_market")}
+                                className={`uppercase hover:text-sky-300 transition-colors ${
+                                  liveStationSortKey === "dll_vs_market"
+                                    ? "text-sky-300 font-semibold"
+                                    : ""
+                                }`}
+                              >
+                                ΔLL{liveStationArrow("dll_vs_market")}
+                              </button>
+                            </th>
                           </tr>
                         </thead>
                         <tbody>
-                          {liveBuyNoAudit.stations.length === 0 ? (
+                          {sortedLiveAuditStations.length === 0 ? (
                             <tr>
                               <td colSpan={9} className="py-3 text-center text-slate-500">
                                 No closed live trades or benchmark rows yet.
                               </td>
                             </tr>
                           ) : (
-                            liveBuyNoAudit.stations.map((st) => {
+                            sortedLiveAuditStations.map((st) => {
                               const tierClassMap: Record<AlphaTier, string> = {
                                 ALPHA:
                                   "bg-emerald-950/80 text-emerald-300 border-emerald-700/80",
@@ -1821,7 +2046,11 @@ export function ExperimentLabPanel({
                                 DRAG: "bg-rose-950/80 text-rose-300 border-rose-700/80",
                               };
                               return (
-                                <tr key={st.station_icao} className="border-b border-[#182132]">
+                                <tr
+                                  key={st.station_icao}
+                                  data-testid="live-audit-station-row"
+                                  className="border-b border-[#182132]"
+                                >
                                   <td className="py-1 pr-2">
                                     <span
                                       className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-semibold ${tierClassMap[st.alpha_tier]}`}
@@ -1918,8 +2147,8 @@ export function ExperimentLabPanel({
             data-testid="model-calibration-card"
             className="rounded border border-[#1c2638] bg-[#0a101b] p-3.5 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                     Model Calibration Audit (Raw vs EMOS)
@@ -1935,44 +2164,174 @@ export function ExperimentLabPanel({
                   On-demand walk-forward check of {calibrationReport?.model_version ?? calModelVersion} vs raw ensemble (strictly premarket &lt; local 00:00)
                 </p>
               </div>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <select
-                  aria-label="Calibration Audit Model Version"
-                  data-testid="calibration-model-select"
-                  value={calModelVersion}
-                  disabled={isRunningCalibration}
-                  onChange={(e) => {
-                    calModelUserTouchedRef.current = true;
-                    setCalModelVersion(e.target.value);
-                  }}
-                  className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] font-mono-tabular"
-                >
-                  {modelVersions
-                    .filter(
-                      (m) =>
-                        !Boolean(m.config_json?.ui_hidden) ||
-                        m.is_active ||
-                        m.model_version === calModelVersion,
-                    )
-                    .map((m) => (
-                      <option key={m.model_version} value={m.model_version}>
-                        {m.model_version}
-                        {m.is_active ? " ● LIVE" : ""}
-                      </option>
-                    ))}
-                  {!modelVersions.some((m) => m.model_version === calModelVersion) && (
-                    <option value={calModelVersion}>{calModelVersion}</option>
+              <div className="flex flex-col items-end gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Calibration Audit Model Version"
+                    data-testid="calibration-model-select"
+                    value={calModelVersion}
+                    disabled={isRunningCalibration}
+                    onChange={(e) => {
+                      calModelUserTouchedRef.current = true;
+                      setCalModelVersion(e.target.value);
+                    }}
+                    className="bg-[#0d1422] text-sky-300 border border-[#25324a] rounded px-2 py-1 text-[10px] font-mono-tabular"
+                  >
+                    {modelVersions
+                      .filter(
+                        (m) =>
+                          !Boolean(m.config_json?.ui_hidden) ||
+                          m.is_active ||
+                          m.model_version === calModelVersion,
+                      )
+                      .map((m) => (
+                        <option key={m.model_version} value={m.model_version}>
+                          {m.model_version}
+                          {m.is_active ? " ● LIVE" : ""}
+                        </option>
+                      ))}
+                    {!modelVersions.some((m) => m.model_version === calModelVersion) && (
+                      <option value={calModelVersion}>{calModelVersion}</option>
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="run-calibration-audit-btn"
+                    disabled={isRunningCalibration || !onRunCalibrationAudit}
+                    onClick={() => void onRunCalibrationAudit?.(calModelVersion)}
+                    className="px-2.5 py-1 rounded bg-violet-700 hover:bg-violet-600 disabled:opacity-50 text-white font-semibold text-[11px] whitespace-nowrap transition-colors"
+                  >
+                    {isRunningCalibration ? "Auditing..." : "Run Calibration Audit"}
+                  </button>
+                </div>
+
+                <div ref={calFaqContainerRef} className="relative">
+                  <button
+                    type="button"
+                    data-testid="calibration-audit-faq-btn"
+                    aria-expanded={isCalFaqOpen}
+                    aria-label="Как читать Model Calibration Audit"
+                    title="Шпаргалка: как читать метрики калибровки и тиры станций"
+                    onClick={() => setIsCalFaqOpen((prev) => !prev)}
+                    className={`w-6 h-6 inline-flex items-center justify-center rounded border font-mono-tabular text-[11px] font-bold transition-colors ${
+                      isCalFaqOpen
+                        ? "bg-sky-900/60 text-sky-200 border-sky-500/70"
+                        : "bg-[#111927] text-slate-300 border-[#26344d] hover:text-sky-300 hover:border-sky-700/70"
+                    }`}
+                  >
+                    ?
+                  </button>
+
+                  {isCalFaqOpen && (
+                    <div
+                      data-testid="calibration-audit-faq-popover"
+                      role="dialog"
+                      aria-label="Шпаргалка по Model Calibration Audit"
+                      className="absolute right-0 top-full mt-2 z-30 w-[min(640px,calc(100vw-3rem))] rounded-lg border border-sky-800/70 bg-[#0a101b]/95 backdrop-blur-sm p-3 text-[11px] leading-relaxed text-slate-300 shadow-2xl shadow-black/80 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-[#1c2638] pb-2">
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-sky-950 text-[10px] font-bold text-sky-300 border border-sky-800/70">
+                            ?
+                          </span>
+                          <span className="font-semibold text-slate-100">
+                            Как читать Model Calibration Audit (Raw vs EMOS)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="calibration-audit-faq-close"
+                          aria-label="Закрыть шпаргалку"
+                          onClick={() => setIsCalFaqOpen(false)}
+                          className="px-1.5 py-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-[#142033]"
+                        >
+                          ✕
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider font-semibold text-sky-300">
+                            Верхняя таблица · Здоровье мозга
+                          </div>
+                          <ul className="space-y-1 text-[10.5px]">
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">P10–P90</span>{" "}
+                              — главный тест честности. Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">75–85%</span>.{" "}
+                              <span className="text-rose-400">&lt;65%</span> — мозг самоуверен (риск стопов),{" "}
+                              <span className="text-amber-300">&gt;90%</span> — перестраховывается.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Bias</span>{" "}
+                              — средний перекос после EMOS. Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">от −0.20°C до +0.20°C</span>, тревога{" "}
+                              <span className="text-rose-400">за ±0.40°C</span>.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Log-Loss</span>{" "}
+                              — штраф за уверенные промахи (ниже = лучше). Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">&lt;1.50</span> и заметно ниже Raw.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">MAE</span>{" "}
+                              — средняя ошибка в градусах. Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">&lt;0.85°C</span>.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Tail &lt;10¢</span>{" "}
+                              — точность на дешёвых хвостах (под BUY NO). Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">&lt;0.020</span>.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Brier</span>{" "}
+                              — общая точность вероятностей. Цель:{" "}
+                              <span className="text-emerald-400 font-semibold">&lt;0.72</span>.
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider font-semibold text-violet-300">
+                            Таблица станций · Где риски
+                          </div>
+                          <ul className="space-y-1 text-[10.5px]">
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Tier (S–D)</span>{" "}
+                              — индекс предсказуемости <span className="font-mono-tabular text-slate-400">(0.6×LL + 0.4×MAE)</span>.{" "}
+                              <span className="text-slate-400 font-semibold">NEW</span> (&lt;14 дней) — мало данных, не паникуем.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">P10–P90</span>{" "}
+                              — <span className="text-emerald-400">75–85%</span> норма,{" "}
+                              <span className="text-rose-400 font-semibold">красный &lt;65%</span> на зрелой станции (≥14д) — главный флаг переуверенности.
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">Res.Bias</span>{" "}
+                              — реальная остаточная ошибка после EMOS (в пределах{" "}
+                              <span className="text-slate-100">от −0.5°C до +0.5°C</span> норма,{" "}
+                              <span className="text-amber-300">от ±0.5°C</span> внимание,{" "}
+                              <span className="text-rose-400">от ±1.0°C</span> перекос).
+                            </li>
+                            <li>
+                              <span className="font-mono-tabular text-slate-100 font-semibold">EMOS Adj</span>{" "}
+                              — сколько °C мозг <em>сам добавил/вычел</em> к сырому прогнозу. Большая цифра тут — работа модели, а не ошибка.
+                            </li>
+                          </ul>
+                        </div>
+                      </div>
+
+                      <div className="rounded border border-[#182132] bg-[#0d1422]/80 px-2.5 py-1.5 text-[10px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <strong className="text-emerald-400">Норма:</strong> EMOS сильно лучше Raw, P10–P90 в 75–85%, Bias ≈ 0°C, красное только на NEW или 1–2 сложных городах.
+                        </span>
+                        <span>
+                          <strong className="text-sky-300">Апгрейд модели:</strong> лучше та, где ниже Log-Loss/MAE и P10–P90 ближе к 80%.
+                        </span>
+                      </div>
+                    </div>
                   )}
-                </select>
-                <button
-                  type="button"
-                  data-testid="run-calibration-audit-btn"
-                  disabled={isRunningCalibration || !onRunCalibrationAudit}
-                  onClick={() => void onRunCalibrationAudit?.(calModelVersion)}
-                  className="px-2.5 py-1 rounded bg-violet-700 hover:bg-violet-600 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors"
-                >
-                  {isRunningCalibration ? "Auditing..." : "Run Calibration Audit"}
-                </button>
+                </div>
               </div>
             </div>
 
@@ -2054,7 +2413,7 @@ export function ExperimentLabPanel({
                 {showStationsCal && sortedCalibrationStations.length > 0 && (
                   <div
                     data-testid="calibration-stations-table"
-                    className="max-h-72 overflow-y-auto border-t border-[#1c2638] pt-2"
+                    className="max-h-[560px] overflow-y-auto border-t border-[#1c2638] pt-2"
                   >
                     <table className="w-full text-left border-collapse text-[10px] font-mono-tabular">
                       <thead className="sticky top-0 z-10 bg-[#0a101b]">
