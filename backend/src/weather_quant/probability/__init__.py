@@ -18,16 +18,22 @@ from weather_quant.probability.ensemble_fetcher import (
     OpenMeteoEnsembleFetcher,
 )
 from weather_quant.probability.manifests import (
+    V4_6_2B_WN3_OPT_IN_OVERRIDES,
     V4_6_3A_OPT_IN_OVERRIDES,
+    V4_6_3A_WN3_OPT_IN_OVERRIDES,
     builtin_opt_in_model_manifest,
+    v4_6_2b_wn3_model_manifest,
     v4_6_3a_model_manifest,
+    v4_6_3a_wn3_model_manifest,
 )
 
 __all__ = [
     "DEFAULT_ENSEMBLE_MODELS",
     "DEFAULT_MODEL_VERSION",
     "OPEN_METEO_ENSEMBLE_URL",
+    "V4_6_2B_WN3_OPT_IN_OVERRIDES",
     "V4_6_3A_OPT_IN_OVERRIDES",
+    "V4_6_3A_WN3_OPT_IN_OVERRIDES",
     "DailyBiasObservation",
     "EnsembleFetcherPort",
     "EnsembleProbabilityEngine",
@@ -37,5 +43,7 @@ __all__ = [
     "list_latest_event_probability_snapshots",
     "list_station_routine_metars",
     "save_event_probability_snapshot",
+    "v4_6_2b_wn3_model_manifest",
     "v4_6_3a_model_manifest",
+    "v4_6_3a_wn3_model_manifest",
 ]

@@ -394,3 +394,271 @@ def test_weathernext_feed_disables_0p1deg_fallback_by_default_and_engine_rejects
             )
             is None
         )
+
+
+def test_c1_intraday_midnight_continuity_preserves_wn3_delta_and_zero_diff_v462b(tmp_path: Path) -> None:
+    """23:55 -> 00:05 local transition with 1 neutral Routine METAR must neither erase nor double Δ_wn3; v4.6.2b & w=0 stay bitwise 0-diff."""
+    from weather_quant.domain.models import MetarObservation
+    from weather_quant.probability.manifests import V4_6_2B_CANONICAL_CONFIG
+
+    st = _station("EDDM", "DE", "UTC")
+    day = date(2026, 12, 18)
+    ev = _make_event(st, day, Polarity.HIGHEST)
+
+    # Strong +4.0C WN3 signal over base (~11.0C -> ~15.0C, so Δ_wn3 ≈ +2.0C at w=0.50)
+    wn3_payload = {
+        "source": "google_weathernext3_gee",
+        "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+        "ingestion_time_utc": datetime(2026, 12, 17, 22, 0, tzinfo=timezone.utc).isoformat(),
+        "daily_extremes_c": {
+            day.isoformat(): {
+                "tmax_mean_c": 15.0,
+                "tmin_mean_c": 7.0,
+                "ingestion_time_utc": datetime(2026, 12, 17, 22, 0, tzinfo=timezone.utc).isoformat(),
+            }
+        },
+    }
+    ens_base = _make_ensemble(ev, wn3_payload=None)
+    # Add icon_d2 and dwd_icon_d2_eps_ensemble_mean to verify D0 replacement in intraday_nowcast
+    base_meta = dict(ens_base.metadata or {})
+    sh_hr = dict((base_meta.get("shadow_models") or {}).get("highres") or {})
+    sh_hr["icon_d2"] = {"hourly_c": [7.0 + 4.0 * (1.0 - abs((h - 14) / 14.0)) for h in range(24)]}
+    sh_hr["dwd_icon_d2_eps_ensemble_mean"] = {
+        "hourly_c": [8.2 + 4.0 * (1.0 - abs((h - 14) / 14.0)) for h in range(24)]
+    }
+    sh_copy = dict(base_meta["shadow_models"])
+    sh_copy["highres"] = sh_hr
+    base_meta["shadow_models"] = sh_copy
+    ens_no_wn3 = ens_base.model_copy(update={"metadata": base_meta})
+    ens_with_wn3 = ens_no_wn3.model_copy(
+        update={"metadata": {**base_meta, "weathernext3_gee": wn3_payload}}
+    )
+
+    # 1 neutral Routine METAR at 00:05 UTC matching the early-morning curve (~9.0C)
+    metar_0005 = MetarObservation(
+        station_icao="EDDM",
+        observed_at_utc=datetime(2026, 12, 18, 0, 5, tzinfo=timezone.utc),
+        ingested_at_utc=datetime(2026, 12, 18, 0, 6, tzinfo=timezone.utc),
+        temp_c=9.0,
+        whole_temp_c=9,
+        raw_report="METAR EDDM 180005Z 00000KT CAVOK 09/05 Q1015",
+        is_routine=True,
+    )
+    clock_pre = VirtualClock(datetime(2026, 12, 17, 23, 55, tzinfo=timezone.utc))
+    clock_intra = VirtualClock(datetime(2026, 12, 18, 0, 10, tzinfo=timezone.utc))
+
+    def _expected_c(snap: Any) -> float:
+        centers = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0]
+        return sum(b.fair_probability * c for b, c in zip(snap.buckets, centers))
+
+    cfg_3a = {
+        **dict(v4_6_3a_model_manifest().config_json),
+        "warmstart_bias_path": None,
+        "enable_layer0_warmstart": False,
+    }
+    cfg_3a_wn3 = {
+        **cfg_3a,
+        "enable_wn3_gee_overlay": True,
+        "wn3_gee_weight": 0.50,
+        "wn3_gee_warmstart_path": str(tmp_path / "missing_ws.json"),
+    }
+    cfg_3a_w0 = {**cfg_3a_wn3, "wn3_gee_weight": 0.0}
+    cfg_2b = {**dict(V4_6_2B_CANONICAL_CONFIG), "warmstart_bias_path": None}
+
+    eng_3a = EnsembleProbabilityEngine.from_model_config(cfg_3a)
+    eng_3a_wn3 = EnsembleProbabilityEngine.from_model_config(cfg_3a_wn3)
+    eng_3a_w0 = EnsembleProbabilityEngine.from_model_config(cfg_3a_w0)
+    eng_2b = EnsembleProbabilityEngine.from_model_config(cfg_2b)
+
+    # 1) Continuity across 23:55 -> 00:05 local for v4.6.3a+wn3
+    p_pre_base = eng_3a.compute_probabilities(st, ev, ens_with_wn3, clock=clock_pre)
+    p_pre_wn3 = eng_3a_wn3.compute_probabilities(st, ev, ens_with_wn3, clock=clock_pre)
+    p_intra_base = eng_3a.compute_probabilities(
+        st, ev, ens_with_wn3, intraday_metars=[metar_0005], clock=clock_intra
+    )
+    p_intra_wn3 = eng_3a_wn3.compute_probabilities(
+        st, ev, ens_with_wn3, intraday_metars=[metar_0005], clock=clock_intra
+    )
+
+    pre_shift = _expected_c(p_pre_wn3) - _expected_c(p_pre_base)
+    intra_shift = _expected_c(p_intra_wn3) - _expected_c(p_intra_base)
+    assert pre_shift > 0.8
+    # Intraday shift must retain WN3 signal (no collapse to 0 and no doubling)
+    assert intra_shift > 0.5 * pre_shift
+    assert intra_shift < 1.35 * pre_shift
+    assert abs(_expected_c(p_intra_wn3) - _expected_c(p_pre_wn3)) < 0.75
+
+    # 2) Bitwise 0-diff for v4.6.3a at wn3_gee_weight=0.0 (both premarket and intraday)
+    p_pre_w0 = eng_3a_w0.compute_probabilities(st, ev, ens_with_wn3, clock=clock_pre)
+    p_intra_w0 = eng_3a_w0.compute_probabilities(
+        st, ev, ens_with_wn3, intraday_metars=[metar_0005], clock=clock_intra
+    )
+    assert [b.fair_probability for b in p_pre_w0.buckets] == [b.fair_probability for b in p_pre_base.buckets]
+    assert [b.fair_probability for b in p_intra_w0.buckets] == [b.fair_probability for b in p_intra_base.buckets]
+
+    # 3) Bitwise 0-diff for LIVE v4.6.2b (both premarket and intraday, with or without WN3 + dwd_icon_d2_eps)
+    ens_2b_clean = ens_base.model_copy(
+        update={
+            "metadata": {
+                **dict(ens_base.metadata or {}),
+                "shadow_models": {
+                    **dict((ens_base.metadata or {})["shadow_models"]),
+                    "highres": {
+                        k: v
+                        for k, v in sh_hr.items()
+                        if k != "dwd_icon_d2_eps_ensemble_mean"
+                    },
+                },
+            }
+        }
+    )
+    assert [b.fair_probability for b in eng_2b.compute_probabilities(st, ev, ens_2b_clean, clock=clock_pre).buckets] == [
+        b.fair_probability for b in eng_2b.compute_probabilities(st, ev, ens_with_wn3, clock=clock_pre).buckets
+    ]
+    assert [
+        b.fair_probability
+        for b in eng_2b.compute_probabilities(st, ev, ens_2b_clean, intraday_metars=[metar_0005], clock=clock_intra).buckets
+    ] == [
+        b.fair_probability
+        for b in eng_2b.compute_probabilities(st, ev, ens_with_wn3, intraday_metars=[metar_0005], clock=clock_intra).buckets
+    ]
+
+
+def test_c2_online_wn3_history_uses_local_midnight_not_fetched_at_and_guards_d2_tail() -> None:
+    from weather_quant.domain.models import MetarObservation
+    from weather_quant.probability.engine import build_daily_bias_observations_from_history
+
+    st = _station("NZWN", "NZ", "Pacific/Auckland")
+    hist_day = date(2026, 12, 17)
+    target_day = date(2026, 12, 18)
+    ev_hist = _make_event(st, hist_day, Polarity.HIGHEST)
+
+    # Local midnight for 2026-12-17 in Pacific/Auckland (UTC+13) is 2026-12-16 11:00Z.
+    # Open-Meteo fetched_at_utc = 08:00Z; WN3 was enriched later at 09:30Z (still strictly <= 11:00Z local midnight!).
+    base_utc = datetime(2026, 12, 16, 11, 0, tzinfo=timezone.utc)
+    hours_full = [base_utc + timedelta(hours=h) for h in range(24)]
+    hourly_wn3_full = {ts.isoformat(): {"mean": 18.0 + (h % 6) * 0.5} for h, ts in enumerate(hours_full)}
+
+    ens_hist = EnsembleSnapshot(
+        event_id=ev_hist.event_id,
+        station_icao="NZWN",
+        fetched_at_utc=datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc),
+        ingested_at_utc=datetime(2026, 12, 16, 9, 35, tzinfo=timezone.utc),
+        models=["ecmwf_ifs025", "gfs_seamless", "icon_seamless"],
+        member_count=3,
+        hourly_timestamps_utc=hours_full,
+        member_temps_c=[[19.0] * 24, [19.5] * 24, [18.5] * 24],
+        metadata={
+            "weathernext3_gee": {
+                "source": "google_weathernext3_gee",
+                "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+                "init_time_utc": datetime(2026, 12, 16, 6, 0, tzinfo=timezone.utc).isoformat(),
+                "ingestion_time_utc": datetime(2026, 12, 16, 9, 30, tzinfo=timezone.utc).isoformat(),
+                "hourly_temp_c": hourly_wn3_full,
+            }
+        },
+    )
+    metars = [
+        MetarObservation(
+            station_icao="NZWN",
+            observed_at_utc=base_utc + timedelta(hours=h * 2),
+            ingested_at_utc=base_utc + timedelta(hours=h * 2, minutes=1),
+            temp_c=19.0 + (h % 3),
+            whole_temp_c=19 + (h % 3),
+            raw_report="METAR NZWN ...",
+            is_routine=True,
+        )
+        for h in range(8)
+    ]
+
+    obs_list = build_daily_bias_observations_from_history(
+        station=st,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        ensembles=[ens_hist],
+        metars=metars,
+        before_local_date=target_day,
+        window_days=30,
+        decision_time_utc=datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc),
+        use_shadow_phys_ai=True,
+        select_freshest_premarket=True,
+        include_wn3_gee_slot=True,
+    )
+    assert len(obs_list) == 1
+    assert obs_list[0].shadow_extremes_c is not None
+    assert obs_list[0].shadow_extremes_c[GEE_WN3_SLOT_NAME] == pytest.approx(20.5)
+
+    # Post-midnight ingestion_time_utc (12:00Z > 11:00Z local midnight) must be rejected
+    ens_post_mid = ens_hist.model_copy(
+        update={
+            "metadata": {
+                "weathernext3_gee": {
+                    **ens_hist.metadata["weathernext3_gee"],
+                    "ingestion_time_utc": datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc).isoformat(),
+                }
+            }
+        }
+    )
+    obs_post = build_daily_bias_observations_from_history(
+        station=st,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        ensembles=[ens_post_mid],
+        metars=metars,
+        before_local_date=target_day,
+        window_days=30,
+        decision_time_utc=datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc),
+        use_shadow_phys_ai=True,
+        select_freshest_premarket=True,
+        include_wn3_gee_slot=True,
+    )
+    assert len(obs_post) == 1
+    assert GEE_WN3_SLOT_NAME not in (obs_post[0].shadow_extremes_c or {})
+
+    # D+2 tail guard: < 18 local hours OR missing peak/trough core (13..16 / 04..07) must return None
+    short_12h = {ts.isoformat(): {"mean": 15.0} for ts in hours_full[:12]}
+    ens_short = ens_hist.model_copy(
+        update={"metadata": {"weathernext3_gee": {**ens_hist.metadata["weathernext3_gee"], "hourly_temp_c": short_12h}}}
+    )
+    assert extract_wn3_gee_extreme_c(ens_short, hist_day, st.timezone, Polarity.HIGHEST) is None
+
+    no_peak_18h = {
+        hours_full[h].isoformat(): {"mean": 15.0}
+        for h in list(range(0, 13)) + list(range(17, 23))  # 19 hours, missing 13..16 peak core!
+    }
+    ens_no_peak = ens_hist.model_copy(
+        update={"metadata": {"weathernext3_gee": {**ens_hist.metadata["weathernext3_gee"], "hourly_temp_c": no_peak_18h}}}
+    )
+    assert extract_wn3_gee_extreme_c(ens_no_peak, hist_day, st.timezone, Polarity.HIGHEST) is None
+    assert extract_wn3_gee_extreme_c(ens_no_peak, hist_day, st.timezone, Polarity.LOWEST) == pytest.approx(15.0)
+
+    no_trough_18h = {
+        hours_full[h].isoformat(): {"mean": 15.0}
+        for h in list(range(0, 4)) + list(range(8, 23))  # 19 hours, missing 04..07 trough core!
+    }
+    ens_no_trough = ens_hist.model_copy(
+        update={"metadata": {"weathernext3_gee": {**ens_hist.metadata["weathernext3_gee"], "hourly_temp_c": no_trough_18h}}}
+    )
+    assert extract_wn3_gee_extreme_c(ens_no_trough, hist_day, st.timezone, Polarity.LOWEST) is None
+    assert extract_wn3_gee_extreme_c(ens_no_trough, hist_day, st.timezone, Polarity.HIGHEST) == pytest.approx(15.0)
+
+
+def test_h3_v462b_wn3_opt_in_manifest_invariants() -> None:
+    from weather_quant.probability.manifests import V4_6_2B_CANONICAL_CONFIG, v4_6_2b_wn3_model_manifest
+
+    m = builtin_opt_in_model_manifest("emos-phys-ai-v4.6.2b+wn3")
+    assert m is not None
+    assert m.model_version == "emos-phys-ai-v4.6.2b+wn3"
+    assert m.is_active is False
+    assert m.config_json["enable_wn3_gee_overlay"] is True
+    assert m.config_json["wn3_gee_weight"] == 0.50
+    assert m.config_json["wn3_gee_bias_half_life_days"] == 8.0
+    assert m.config_json["wn3_gee_bias_shrinkage_days"] == 4.5
+    # Strictly on top of canonical v4.6.2b (no v4.6.3a D0/Drop-1 flags enabled)
+    assert not m.config_json.get("enable_phase0_drop1_cleanup", False)
+    assert not m.config_json.get("enable_phase2_d0_allowlist", False)
+    assert not m.config_json.get("enable_layer0_warmstart", False)
+    for k, v in V4_6_2B_CANONICAL_CONFIG.items():
+        assert m.config_json[k] == v
+    assert v4_6_2b_wn3_model_manifest().config_json == m.config_json
+

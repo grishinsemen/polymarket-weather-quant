@@ -225,6 +225,7 @@ def build_intraday_prior_curve(
     use_v4_6_aligned_calibration: bool = False,
     exclude_models: Sequence[str] | frozenset[str] | set[str] | None = None,
     enable_v4_6_3_shadow_models: bool = False,
+    replace_icon_d2_with_d2_eps: bool = False,
     enable_ncep_aigefs025_slot: bool = False,
 ) -> IntradayPriorCurve:
     """Build hourly prior mean/std curves combining Old3 trajectories with fresh HighRes/AI/15m/LAMP."""
@@ -278,7 +279,9 @@ def build_intraday_prior_curve(
                     if use_clean_shadow_pools:
                         if per_model_biases_c is not None and m_key in per_model_biases_c:
                             m_bias = float(per_model_biases_c[m_key])
-                        elif m_key in AI_SHADOW_MODELS:
+                        elif m_key in AI_SHADOW_MODELS or (
+                            enable_v4_6_3_shadow_models and m_key in V4_6_3_AI_SHADOW_MODELS
+                        ):
                             m_bias = eff_ai_bias
                         elif m_key in MOS_SHADOW_MODELS:
                             m_bias = eff_mos_bias
@@ -314,10 +317,15 @@ def build_intraday_prior_curve(
                     series_vals=payload.get("hourly_mean_c"),
                 )
                 if aligned is not None:
+                    default_ens_bias = (
+                        eff_hr_bias
+                        if (enable_v4_6_3_shadow_models and target_name in V4_6_3_HIGHRES_SHADOW_MODELS)
+                        else eff_ai_bias
+                    )
                     ai_m_bias = (
                         float(per_model_biases_c[target_name])
                         if (use_clean_shadow_pools and per_model_biases_c is not None and target_name in per_model_biases_c)
-                        else eff_ai_bias
+                        else default_ens_bias
                     )
                     shifted_ens = [v + ai_m_bias for v in aligned]
                     if use_clean_shadow_pools and target_name in curves_by_model:
@@ -328,6 +336,13 @@ def build_intraday_prior_curve(
                     else:
                         curves_by_model[target_name] = shifted_ens
                         used_models.append(target_name)
+
+        if (
+            enable_v4_6_3_shadow_models
+            and replace_icon_d2_with_d2_eps
+            and "dwd_icon_d2_eps_ensemble_mean" in curves_by_model
+        ):
+            curves_by_model.pop("icon_d2", None)
 
         w_map = model_weights if model_weights is not None else DEFAULT_SHADOW_MODEL_WEIGHTS
         ai_pool = (*AI_SHADOW_MODELS, *V4_6_3_AI_SHADOW_MODELS) if enable_v4_6_3_shadow_models else AI_SHADOW_MODELS

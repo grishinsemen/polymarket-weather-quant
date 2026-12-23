@@ -229,13 +229,17 @@ V4_6_3A_OPT_IN_OVERRIDES: dict[str, Any] = {
     "enable_layer0_warmstart": True,
 }
 
-V4_6_3A_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
-    **V4_6_3A_OPT_IN_OVERRIDES,
+V4_6_2B_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
     "enable_wn3_gee_overlay": True,
     "wn3_gee_weight": 0.50,
     "wn3_gee_bias_half_life_days": 8.0,
     "wn3_gee_bias_shrinkage_days": 4.5,
     "wn3_gee_warmstart_path": "data/models/gee_wn3_0p05deg_warmstart_2026-12-22.json",
+}
+
+V4_6_3A_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
+    **V4_6_3A_OPT_IN_OVERRIDES,
+    **V4_6_2B_WN3_OPT_IN_OVERRIDES,
 }
 
 
@@ -303,11 +307,45 @@ def v4_6_3a_wn3_model_manifest(
     )
 
 
+def v4_6_2b_wn3_model_manifest(
+    base_model: ModelVersionRecord | None = None,
+    *,
+    created_at_utc: datetime | None = None,
+) -> ModelVersionRecord:
+    """Return the opt-in ``emos-phys-ai-v4.6.2b+wn3`` manifest (inactive by default; LIVE v4.6.2b untouched).
+
+    Strictly overlays isolated ``gee_wn3_0p05deg`` (flat 0.50 center weight, hl=8d, regional prior shrinkage,
+    tau=1.00, sigma untouched) directly onto canonical ``V4_6_2B_CANONICAL_CONFIG`` for clean A/B vs v4.6.3a+wn3.
+    """
+    base_cfg = (
+        deepcopy(base_model.config_json)
+        if (base_model is not None and base_model.config_json)
+        else deepcopy(V4_6_2B_CANONICAL_CONFIG)
+    )
+    cfg = {**base_cfg, **V4_6_2B_WN3_OPT_IN_OVERRIDES}
+    return ModelVersionRecord(
+        model_version="emos-phys-ai-v4.6.2b+wn3",
+        model_type=base_model.model_type if base_model is not None else "emos_student_t",
+        description=(
+            "V4.6.2b + GEE WeatherNext 3 0p05deg Overlay (opt-in): canonical LIVE v4.6.2b base + strictly isolated "
+            "gee_wn3_0p05deg EWMA debias (hl=8d, regional prior shrinkage) at flat 0.50 center weight, "
+            "tau=1.00, sigma untouched, bitwise 0-diff at weight=0"
+        ),
+        feature_schema_hash="emos-phys-ai-v4.6.2b+wn3-20261222",
+        config_json=cfg,
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 def builtin_opt_in_model_manifest(
     model_version: str,
     existing_models: Mapping[str, ModelVersionRecord] | None = None,
 ) -> ModelVersionRecord | None:
     """Resolve an opt-in code-defined ModelVersionRecord without mutating LIVE DB."""
+    if model_version == "emos-phys-ai-v4.6.2b+wn3":
+        base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
+        return v4_6_2b_wn3_model_manifest(base_model=base)
     if model_version == "emos-phys-ai-v4.6.3a":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_3a_model_manifest(base_model=base)

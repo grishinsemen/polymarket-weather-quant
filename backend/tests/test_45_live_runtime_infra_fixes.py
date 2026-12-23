@@ -701,3 +701,26 @@ async def test_runtime_skips_expired_events_without_open_positions_or_orders(tmp
         assert "ev-old-open" in rt._reactive_events_by_id
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_metar_fetcher_isolates_partial_batch_timeout() -> None:
+    import httpx
+    from weather_quant.metar.fetcher import HttpWorldFeed
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params.get("ids", "")
+        if "KLGA" in ids:
+            raise httpx.ReadTimeout("simulated aviationweather timeout", request=request)
+        return httpx.Response(200, text="METAR EGLC 230450Z 25008KT 9999 FEW030 08/05 Q1015\n")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        feed = HttpWorldFeed(client=client, backfill_batch_size=1)
+        lines = await feed.fetch_metar_reports(["EGLC", "KLGA"])
+        assert len(lines) == 1
+        assert "EGLC" in lines[0]
+        assert "EGLC" in feed._backfilled_icaos
+        assert "KLGA" not in feed._backfilled_icaos
+    finally:
+        await client.aclose()

@@ -1038,6 +1038,7 @@ def bake_bundle_probs(
                         enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                         enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                         include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                        include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                     )
                 bias_obs = rolling_bias_cache[cache_key]
                 o_days_key = tuple(tick_time.astimezone(o_tz).date() for o_tz in station_tzs_sorted)
@@ -1070,6 +1071,7 @@ def bake_bundle_probs(
                                 enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                                 enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                                 include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                                include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                             )
                         for b_item in rolling_bias_cache[ok]:
                             gk = (other_icao, b_item.local_date)

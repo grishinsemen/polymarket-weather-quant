@@ -1728,6 +1728,12 @@ class AutonomousRuntime:
                 await self.run_metar_poll_once()
             except asyncio.CancelledError:
                 raise
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                logger.warning(
+                    "AutonomousRuntime METAR/SPECI poll transient network error (%s: %s); will retry",
+                    type(exc).__name__,
+                    exc,
+                )
             except Exception:
                 logger.exception("AutonomousRuntime METAR/SPECI reactive poll failed")
 

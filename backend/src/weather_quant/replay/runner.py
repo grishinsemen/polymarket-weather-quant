@@ -824,6 +824,7 @@ async def _execute_brain_only_replay(
                     enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                     enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                     include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                    include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                 )
             bias_obs = rolling_bias_cache[ck]
             global_bias_obs = []
@@ -854,6 +855,7 @@ async def _execute_brain_only_replay(
                         enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                         enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                         include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                        include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                     )
                 for b_item in rolling_bias_cache[ok]:
                     gk = (other_icao, b_item.local_date)
@@ -1598,6 +1600,7 @@ async def _execute_replay_isolated(
                                     enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                                     enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                                     include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                                    include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                                 )
                             bias_obs = rolling_bias_cache[cache_key]
                             # Hierarchical cross-station pool strictly prior to tick_time
@@ -1629,6 +1632,7 @@ async def _execute_replay_isolated(
                                         enable_phase0_drop1_cleanup=base_prob_engine.enable_phase0_drop1_cleanup,
                                         enable_ncep_aigefs025_slot=base_prob_engine.enable_ncep_aigefs025_slot,
                                         include_taf_shadow_slot=base_prob_engine.enable_intl_taf_anchor,
+                                        include_wn3_gee_slot=base_prob_engine.enable_wn3_gee_overlay,
                                     )
                                 for b_item in rolling_bias_cache[ok]:
                                     gk = (other_icao, b_item.local_date)

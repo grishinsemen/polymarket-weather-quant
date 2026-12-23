@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 GAMMA_EVENTS_URL = "https://gamma-api.polymarket.com/events"
 AVIATION_WEATHER_METAR_URL = "https://aviationweather.gov/api/data/metar"
@@ -109,13 +112,42 @@ class HttpWorldFeed:
                         },
                     )
                     for batch, hours in queries
-                ]
+                ],
+                return_exceptions=True,
             )
             lines: list[str] = []
-            for resp in resps:
-                resp.raise_for_status()
+            succeeded_icaos: set[str] = set()
+            first_error: BaseException | None = None
+            for (batch, _hours), resp in zip(queries, resps):
+                if isinstance(resp, BaseException):
+                    if isinstance(resp, asyncio.CancelledError):
+                        raise resp
+                    if first_error is None:
+                        first_error = resp
+                    logger.warning(
+                        "METAR batch fetch failed for %s (%s: %s)",
+                        ",".join(batch[:4]) + ("..." if len(batch) > 4 else ""),
+                        type(resp).__name__,
+                        resp,
+                    )
+                    continue
+                try:
+                    resp.raise_for_status()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    logger.warning(
+                        "METAR batch HTTP error for %s (%s: %s)",
+                        ",".join(batch[:4]) + ("..." if len(batch) > 4 else ""),
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
                 lines.extend(line.strip() for line in resp.text.splitlines() if line.strip())
-            self._backfilled_icaos.update(unique_icaos)
+                succeeded_icaos.update(batch)
+            if not succeeded_icaos and first_error is not None:
+                raise first_error
+            self._backfilled_icaos.update(succeeded_icaos)
             return lines
         finally:
             if owns_client:

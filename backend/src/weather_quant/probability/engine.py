@@ -681,11 +681,16 @@ def extract_wn3_gee_extreme_c(
         tz = timezone.utc
     day_means: list[float] = []
     day_p50: list[float] = []
+    mean_hours: set[int] = set()
+    p50_hours: set[int] = set()
     for iso_ts, stats_map in hourly.items():
         if not isinstance(stats_map, Mapping):
             continue
         dt = _parse_utc_iso(iso_ts)
-        if dt is None or dt.astimezone(tz).date() != local_date:
+        if dt is None:
+            continue
+        local_dt = dt.astimezone(tz)
+        if local_dt.date() != local_date:
             continue
         m_v = stats_map.get("mean", stats_map.get("value"))
         if m_v is not None:
@@ -693,6 +698,7 @@ def extract_wn3_gee_extreme_c(
                 fm = float(m_v)
                 if math.isfinite(fm):
                     day_means.append(fm)
+                    mean_hours.add(local_dt.hour)
             except (TypeError, ValueError):
                 pass
         p50_v = stats_map.get("p50")
@@ -701,10 +707,20 @@ def extract_wn3_gee_extreme_c(
                 fp = float(p50_v)
                 if math.isfinite(fp):
                     day_p50.append(fp)
+                    p50_hours.add(local_dt.hour)
             except (TypeError, ValueError):
                 pass
-    primary = day_means or day_p50
-    if len(primary) < 4:
+    if day_means:
+        primary = day_means
+        covered_hours = mean_hours
+    else:
+        primary = day_p50
+        covered_hours = p50_hours
+    # Require >= 18 local hours and the diurnal peak/trough core so truncated D+2 72h tails never bias extremes
+    if len(covered_hours) < 18:
+        return None
+    required_core = {13, 14, 15, 16} if polarity == Polarity.HIGHEST else {4, 5, 6, 7}
+    if not required_core.issubset(covered_hours):
         return None
     return max(primary) if polarity == Polarity.HIGHEST else min(primary)
 
@@ -868,7 +884,6 @@ class EnsembleProbabilityEngine:
         enable_ncep_aigefs025_slot: bool = False,
         enable_layer0_warmstart: bool = False,
         layer0_warmstart_parquet_path: str | None = None,
-        layer0_warmstart_coldstart_min_days: int = 14,
         us_lowest_lamp_unc_c: float | None = None,
         enable_intl_taf_anchor: bool = False,
         enable_dtr_kalman_bias: bool = False,
@@ -940,7 +955,6 @@ class EnsembleProbabilityEngine:
             if layer0_warmstart_parquet_path
             else (DEFAULT_LAYER0_WARMSTART_PARQUET if enable_layer0_warmstart else None)
         )
-        self.layer0_warmstart_coldstart_min_days = max(0, int(layer0_warmstart_coldstart_min_days))
         self.us_lowest_lamp_unc_c: float | None = (
             float(us_lowest_lamp_unc_c) if us_lowest_lamp_unc_c is not None else None
         )
@@ -1216,7 +1230,6 @@ class EnsembleProbabilityEngine:
             enable_ncep_aigefs025_slot=bool(cfg.get("enable_ncep_aigefs025_slot", False)),
             enable_layer0_warmstart=bool(cfg.get("enable_layer0_warmstart", False)),
             layer0_warmstart_parquet_path=cfg.get("layer0_warmstart_parquet_path"),
-            layer0_warmstart_coldstart_min_days=int(cfg.get("layer0_warmstart_coldstart_min_days", 14)),
             us_lowest_lamp_unc_c=(
                 float(cfg["us_lowest_lamp_unc_c"]) if cfg.get("us_lowest_lamp_unc_c") is not None else None
             ),
@@ -2075,7 +2088,10 @@ class EnsembleProbabilityEngine:
                 exclude_models=self._excluded_shadow_models(
                     region_of_station(station), station=station, polarity=event.polarity
                 ),
-                enable_v4_6_3_shadow_models=self.enable_v4_6_3_shadow_models,
+                enable_v4_6_3_shadow_models=(
+                    self.enable_v4_6_3_shadow_models or self.enable_phase2_d0_allowlist
+                ),
+                replace_icon_d2_with_d2_eps=self.enable_phase2_d0_allowlist,
                 enable_ncep_aigefs025_slot=self.enable_ncep_aigefs025_slot,
             )
             nowcast_feats = extract_intraday_metar_features(
@@ -2727,6 +2743,7 @@ class EnsembleProbabilityEngine:
                 else 0.0
             )
             mu_c = base_mu_c + anchor_shift_c + ar1_shift_c + atmo_lgb_shift_c + dtr_kalman_shift_c
+            wn3_delta_c = 0.0
             if self.enable_wn3_gee_overlay:
                 wn3_w = self._wn3_gee_weight_for(station, event.polarity)
                 if wn3_w > 0.0:
@@ -2746,7 +2763,9 @@ class EnsembleProbabilityEngine:
                             recent_bias_obs=recent_bias_obs,
                             global_bias_obs=global_bias_obs,
                         )
+                        mu_before_wn3 = mu_c
                         mu_c = (1.0 - wn3_w) * mu_c + wn3_w * (wn3_val_c + wn3_bias_c)
+                        wn3_delta_c = mu_c - mu_before_wn3
             sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
 
             bounds_c = [
@@ -2810,7 +2829,12 @@ class EnsembleProbabilityEngine:
                 ai_bias_c=ai_bias_c,
                 mos_bias_c=mos_bias_c,
                 model_biases_c=model_biases_c,
-                post_blend_shift_c=premarket_m15_delta_c + anchor_shift_c + dtr_kalman_shift_c,
+                post_blend_shift_c=(
+                    premarket_m15_delta_c
+                    + anchor_shift_c
+                    + dtr_kalman_shift_c
+                    + (wn3_delta_c if self.enable_wn3_gee_overlay else 0.0)
+                ),
             )
 
         bias_c, scale = self._compute_station_bias(
@@ -3616,12 +3640,16 @@ def build_daily_bias_observations_from_history(
                 if taf_slot_h is not None:
                     sh_map[taf_slot_h[0]] = taf_slot_h[1]
             if include_wn3_gee_slot:
+                local_midnight_utc = datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+                wn3_cutoff_utc = (
+                    min(local_midnight_utc, decision_utc) if decision_utc is not None else local_midnight_utc
+                )
                 wn3_slot_v = extract_wn3_gee_extreme_c(
                     snap,
                     d,
                     station.timezone,
                     polarity,
-                    decision_time_utc=snap.fetched_at_utc,
+                    decision_time_utc=wn3_cutoff_utc,
                 )
                 if wn3_slot_v is not None:
                     sh_map[GEE_WN3_SLOT_NAME] = wn3_slot_v
