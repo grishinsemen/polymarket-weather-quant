@@ -183,8 +183,16 @@ def _extract_enrichment_dedupe_tag(raw_meta: Any) -> str:
 
     wn3 = parsed_m.get("weathernext3_gee")
     if isinstance(wn3, dict) and wn3:
+        wn3_daily = wn3.get("daily_extremes_c")
+        daily_tag = ""
+        if isinstance(wn3_daily, dict) and wn3_daily:
+            daily_tag = ",".join(
+                f"{dk}={dv.get('ingestion_time_utc', '')}"
+                for dk, dv in sorted(wn3_daily.items())
+                if isinstance(dv, dict)
+            )
         parts.append(
-            f"wn3={wn3.get('collection_id', '')}:{wn3.get('init_time_utc', '')}:{wn3.get('ingestion_time_utc', '')}"
+            f"wn3={wn3.get('collection_id', '')}:{wn3.get('init_time_utc', '')}:{wn3.get('ingestion_time_utc', '')}:{daily_tag}"
         )
 
     mos_s_tokens: list[str] = []

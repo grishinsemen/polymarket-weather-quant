@@ -24,8 +24,9 @@ import math
 import os
 import re
 import threading
-from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from weather_quant.discovery.stations import STATION_CATALOG
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
@@ -132,6 +133,193 @@ def _resolve_valid_time_utc(props: dict[str, Any], init_utc: datetime | None) ->
     return _parse_iso_or_ms_utc(props.get("system:time_start"))
 
 
+def _is_0p05deg_collection(raw_cid: Any) -> bool:
+    if not isinstance(raw_cid, str):
+        return False
+    cid = raw_cid.strip()
+    return (
+        cid == WN3_GEE_COLLECTION_0P05DEG
+        or cid.endswith("/weathernext_3_0_0_0p05deg")
+        or cid == "weathernext_3_0_0_0p05deg"
+    )
+
+
+def extract_valid_wn3_daily_extremes(
+    payload: Mapping[str, Any] | None,
+    station_timezone: str,
+) -> dict[str, dict[str, Any]]:
+    """Extract valid (>= 18 local hours + diurnal peak/trough core) daily extremes from a 0p05deg WN3 payload."""
+    if not isinstance(payload, Mapping):
+        return {}
+    cid = payload.get("collection_id")
+    if not _is_0p05deg_collection(cid):
+        return {}
+    hourly = payload.get("hourly_temp_c")
+    if not isinstance(hourly, Mapping) or not hourly:
+        return {}
+    try:
+        tz: ZoneInfo | timezone = ZoneInfo(station_timezone)
+    except Exception:
+        tz = timezone.utc
+
+    by_day_means: dict[str, list[float]] = {}
+    by_day_mean_hours: dict[str, set[int]] = {}
+    by_day_p50: dict[str, list[float]] = {}
+    by_day_p50_hours: dict[str, set[int]] = {}
+    for iso_ts, stats_map in hourly.items():
+        if not isinstance(stats_map, Mapping):
+            continue
+        dt = _parse_iso_or_ms_utc(iso_ts)
+        if dt is None:
+            continue
+        local_dt = dt.astimezone(tz)
+        d_iso = local_dt.date().isoformat()
+        m_v = stats_map.get("mean", stats_map.get("value"))
+        if m_v is not None:
+            try:
+                fm = float(m_v)
+                if math.isfinite(fm):
+                    by_day_means.setdefault(d_iso, []).append(fm)
+                    by_day_mean_hours.setdefault(d_iso, set()).add(local_dt.hour)
+            except (TypeError, ValueError):
+                pass
+        p50_v = stats_map.get("p50")
+        if p50_v is not None:
+            try:
+                fp = float(p50_v)
+                if math.isfinite(fp):
+                    by_day_p50.setdefault(d_iso, []).append(fp)
+                    by_day_p50_hours.setdefault(d_iso, set()).add(local_dt.hour)
+            except (TypeError, ValueError):
+                pass
+
+    out: dict[str, dict[str, Any]] = {}
+    for d_iso in sorted(set(by_day_means) | set(by_day_p50)):
+        if by_day_means.get(d_iso):
+            primary = by_day_means[d_iso]
+            covered = by_day_mean_hours[d_iso]
+        else:
+            primary = by_day_p50[d_iso]
+            covered = by_day_p50_hours[d_iso]
+        if len(covered) < 18:
+            continue
+        has_peak = {13, 14, 15, 16}.issubset(covered)
+        has_trough = {4, 5, 6, 7}.issubset(covered)
+        if not (has_peak or has_trough):
+            continue
+        entry: dict[str, Any] = {
+            "collection_id": str(cid),
+            "init_time_utc": payload.get("init_time_utc"),
+            "ingestion_time_utc": payload.get("ingestion_time_utc"),
+        }
+        if has_peak:
+            entry["tmax_mean_c"] = round(max(primary), 4)
+        if has_trough:
+            entry["tmin_mean_c"] = round(min(primary), 4)
+        out[d_iso] = entry
+    return out
+
+
+def _prune_daily_extremes_window(
+    daily_map: Mapping[str, Mapping[str, Any]],
+    *,
+    station_timezone: str,
+    now_utc: datetime,
+) -> dict[str, dict[str, Any]]:
+    """Keep strictly the sliding local-date window [D-1 .. D+2] to bound RAM and Parquet JSON."""
+    try:
+        tz: ZoneInfo | timezone = ZoneInfo(station_timezone)
+    except Exception:
+        tz = timezone.utc
+    today_local = ensure_utc(now_utc).astimezone(tz).date()
+    min_d = (today_local - timedelta(days=1)).isoformat()
+    max_d = (today_local + timedelta(days=2)).isoformat()
+    return {
+        str(d_iso): dict(entry)
+        for d_iso, entry in sorted(daily_map.items())
+        if isinstance(d_iso, str) and min_d <= d_iso <= max_d and isinstance(entry, Mapping)
+    }
+
+
+def _merge_daily_entry(
+    existing: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any],
+    *,
+    prefer_candidate: bool = True,
+) -> dict[str, Any]:
+    """Merge a valid 0p05deg daily_extremes_c entry, preserving polarities absent in candidate."""
+    if not existing:
+        return dict(candidate)
+    if not prefer_candidate:
+        # Fill-only mode (e.g., cold-start lookback for missing day D): never overwrite existing fields
+        merged = dict(existing)
+        for k in ("tmax_mean_c", "tmin_mean_c"):
+            if merged.get(k) is None and candidate.get(k) is not None:
+                merged[k] = candidate[k]
+        return merged
+    merged = dict(existing)
+    for k in ("tmax_mean_c", "tmin_mean_c", "collection_id", "init_time_utc", "ingestion_time_utc"):
+        if candidate.get(k) is not None:
+            merged[k] = candidate[k]
+    return merged
+
+
+def merge_wn3_shadow_payload(
+    prev_payload: Mapping[str, Any] | None,
+    new_payload: Mapping[str, Any] | None,
+    station_timezone: str,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """Merge a fresh WN3 GEE cycle onto the previous payload without losing premarket >=18h day-D extremes."""
+    if not isinstance(new_payload, Mapping) or not new_payload:
+        return dict(prev_payload) if isinstance(prev_payload, Mapping) else {}
+
+    daily: dict[str, dict[str, Any]] = {}
+    if isinstance(prev_payload, Mapping):
+        prev_cid = prev_payload.get("collection_id")
+        prev_daily = prev_payload.get("daily_extremes_c")
+        if isinstance(prev_daily, Mapping):
+            for d_iso, entry in prev_daily.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                eff_cid = entry.get("collection_id") or prev_cid
+                if not _is_0p05deg_collection(eff_cid):
+                    continue
+                e_copy = dict(entry)
+                e_copy.setdefault("collection_id", str(eff_cid))
+                if e_copy.get("init_time_utc") is None and prev_payload.get("init_time_utc") is not None:
+                    e_copy["init_time_utc"] = prev_payload.get("init_time_utc")
+                if e_copy.get("ingestion_time_utc") is None and prev_payload.get("ingestion_time_utc") is not None:
+                    e_copy["ingestion_time_utc"] = prev_payload.get("ingestion_time_utc")
+                daily[str(d_iso)] = e_copy
+        for d_iso, entry in extract_valid_wn3_daily_extremes(prev_payload, station_timezone).items():
+            daily[d_iso] = _merge_daily_entry(daily.get(d_iso), entry, prefer_candidate=True)
+
+    new_cid = new_payload.get("collection_id")
+    new_daily = new_payload.get("daily_extremes_c")
+    if isinstance(new_daily, Mapping):
+        for d_iso, entry in new_daily.items():
+            if not isinstance(entry, Mapping):
+                continue
+            eff_cid = entry.get("collection_id") or new_cid
+            if not _is_0p05deg_collection(eff_cid):
+                continue
+            e_copy = dict(entry)
+            e_copy.setdefault("collection_id", str(eff_cid))
+            daily[str(d_iso)] = _merge_daily_entry(daily.get(str(d_iso)), e_copy, prefer_candidate=True)
+
+    for d_iso, entry in extract_valid_wn3_daily_extremes(new_payload, station_timezone).items():
+        daily[d_iso] = _merge_daily_entry(daily.get(d_iso), entry, prefer_candidate=True)
+
+    pruned = _prune_daily_extremes_window(daily, station_timezone=station_timezone, now_utc=now_utc)
+    out = dict(new_payload)
+    if pruned:
+        out["daily_extremes_c"] = pruned
+    else:
+        out.pop("daily_extremes_c", None)
+    return out
+
+
 class WeatherNextGeeShadowFeed:
     """Isolated, cycle-cached Google Earth Engine client for WeatherNext 3 shadow collection."""
 
@@ -177,8 +365,54 @@ class WeatherNextGeeShadowFeed:
         self._init_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._batch_cache: dict[str, tuple[datetime, dict[str, dict[str, Any]]]] = {}
+        self._daily_extremes_by_icao: dict[str, dict[str, dict[str, Any]]] = {}
+        self._warmed_from_archive: bool = False
         self._enriched_icaos: frozenset[str] = frozenset()
         self._failure_until: dict[str, datetime] = {}
+
+    @property
+    def warmed_from_archive(self) -> bool:
+        return self._warmed_from_archive
+
+    def seed_daily_extremes_from_snapshots(
+        self,
+        snapshots: Sequence[Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Seed premarket >=18h daily_extremes_c[D-1..D+2] from archived EnsembleSnapshots on cold start."""
+        ref_utc = ensure_utc(now_utc or self.clock.now())
+        ordered = sorted(
+            snapshots,
+            key=lambda s: ensure_utc(getattr(s, "ingested_at_utc", ref_utc)),
+        )
+        seeded_stations: set[str] = set()
+        with self._cache_lock:
+            for snap in ordered:
+                icao = str(getattr(snap, "station_icao", "") or "").strip().upper()
+                if not icao:
+                    continue
+                st = STATION_CATALOG.get(icao)
+                if st is None:
+                    continue
+                meta = getattr(snap, "metadata", None)
+                if not isinstance(meta, Mapping):
+                    continue
+                wn3 = meta.get("weathernext3_gee")
+                if not isinstance(wn3, Mapping) or not wn3:
+                    continue
+                prev_stub = (
+                    {"collection_id": self.collection_id, "daily_extremes_c": self._daily_extremes_by_icao[icao]}
+                    if icao in self._daily_extremes_by_icao
+                    else None
+                )
+                merged = merge_wn3_shadow_payload(prev_stub, wn3, st.timezone, ref_utc)
+                daily = merged.get("daily_extremes_c")
+                if isinstance(daily, dict) and daily:
+                    self._daily_extremes_by_icao[icao] = daily
+                    seeded_stations.add(icao)
+            self._warmed_from_archive = True
+        return len(seeded_stations)
 
     @property
     def enriched_icaos(self) -> frozenset[str]:
@@ -460,9 +694,90 @@ class WeatherNextGeeShadowFeed:
                 self._mark_failure(cache_key, now_utc)
             return {}
 
+        if batch_res:
+            station_by_icao = {s.icao.upper(): s for s in batch_list}
+            # 1. Merge fresh cycle with existing RAM/archive daily_extremes_c so intraday <18h cycles keep premarket day D
+            with self._cache_lock:
+                prev_batch = (self._batch_cache.get(cache_key) or (now_utc, {}))[1]
+                prev_daily_snapshot = {k: dict(v) for k, v in self._daily_extremes_by_icao.items()}
+
+            merged_batch: dict[str, dict[str, Any]] = {}
+            missing_today_stations: list[Station] = []
+            sample_init_utc: datetime | None = None
+            for st_icao, payload in batch_res.items():
+                st_obj = station_by_icao.get(st_icao)
+                tz_name = st_obj.timezone if st_obj is not None else "UTC"
+                prev_p = prev_batch.get(st_icao)
+                if prev_p is None and st_icao in prev_daily_snapshot:
+                    prev_p = {
+                        "collection_id": self.collection_id,
+                        "daily_extremes_c": prev_daily_snapshot[st_icao],
+                    }
+                merged_p = merge_wn3_shadow_payload(prev_p, payload, tz_name, now_utc)
+                merged_batch[st_icao] = merged_p
+                if sample_init_utc is None:
+                    sample_init_utc = _parse_iso_or_ms_utc(payload.get("init_time_utc"))
+                if st_obj is not None:
+                    try:
+                        st_tz: ZoneInfo | timezone = ZoneInfo(st_obj.timezone)
+                    except Exception:
+                        st_tz = timezone.utc
+                    today_iso = now_utc.astimezone(st_tz).date().isoformat()
+                    day_e = (merged_p.get("daily_extremes_c") or {}).get(today_iso)
+                    if not (
+                        isinstance(day_e, Mapping)
+                        and day_e.get("tmax_mean_c") is not None
+                        and day_e.get("tmin_mean_c") is not None
+                    ):
+                        missing_today_stations.append(st_obj)
+
+            # 2. Cold-start protection: if any station lacks >=18h day-D coverage (e.g. restart after 06Z/12Z),
+            # perform at most ONE single-shot lookback to the immediately preceding 6h GEE cycle.
+            if missing_today_stations and sample_init_utc is not None:
+                try:
+                    prev_cycle_res = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self.fetch_batch_sync,
+                            missing_today_stations,
+                            collection_id=self.collection_id,
+                            as_of_utc=sample_init_utc - timedelta(hours=1),
+                        ),
+                        timeout=self.rpc_timeout_seconds,
+                    )
+                except Exception as exc:
+                    logger.debug("WeatherNext 3 cold-start previous-cycle lookback skipped (%s)", exc)
+                    prev_cycle_res = {}
+                for st_obj in missing_today_stations:
+                    st_icao = st_obj.icao.upper()
+                    back_p = prev_cycle_res.get(st_icao)
+                    if not isinstance(back_p, Mapping):
+                        continue
+                    back_daily = extract_valid_wn3_daily_extremes(back_p, st_obj.timezone)
+                    if not back_daily:
+                        continue
+                    cur_p = merged_batch.get(st_icao)
+                    if not isinstance(cur_p, dict):
+                        continue
+                    cur_daily = dict(cur_p.get("daily_extremes_c") or {})
+                    for d_iso, entry in back_daily.items():
+                        cur_daily[d_iso] = _merge_daily_entry(
+                            cur_daily.get(d_iso), entry, prefer_candidate=False
+                        )
+                    pruned = _prune_daily_extremes_window(
+                        cur_daily, station_timezone=st_obj.timezone, now_utc=now_utc
+                    )
+                    if pruned:
+                        cur_p["daily_extremes_c"] = pruned
+
+            batch_res = merged_batch
+
         with self._cache_lock:
             if batch_res:
                 self._batch_cache[cache_key] = (now_utc, batch_res)
+                for st_icao, payload in batch_res.items():
+                    daily = payload.get("daily_extremes_c")
+                    if isinstance(daily, dict) and daily:
+                        self._daily_extremes_by_icao[st_icao] = dict(daily)
                 self._enriched_icaos = frozenset(batch_res.keys())
                 self._failure_until.pop(cache_key, None)
             else:

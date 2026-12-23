@@ -650,11 +650,93 @@ def extract_wn3_gee_extreme_c(
 
     dec_utc = _parse_utc_iso(decision_time_utc) if decision_time_utc is not None else None
 
-    # 1. Fast path: pre-extracted daily extremes keyed by YYYY-MM-DD (used in replays / warm caches)
+    # 1a. Strictly causal multi-cycle replay path: pick freshest cycle with ingestion_time_utc <= dec_utc
+    daily_cycles = payload.get("daily_cycles_c")
+    if isinstance(daily_cycles, Mapping):
+        cycle_list = daily_cycles.get(local_date.isoformat())
+        if isinstance(cycle_list, Sequence) and not isinstance(cycle_list, (str, bytes)):
+            key = "tmax_mean_c" if polarity == Polarity.HIGHEST else "tmin_mean_c"
+            best_ing: datetime | None = None
+            best_val: float | None = None
+            for entry in cycle_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                ing_dt = _parse_utc_iso(entry.get("ingestion_time_utc"))
+                if dec_utc is not None and (ing_dt is None or ing_dt > dec_utc):
+                    continue
+                raw_v = entry.get(key)
+                if raw_v is None:
+                    continue
+                try:
+                    fv = float(raw_v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    continue
+                if best_ing is None or (ing_dt is not None and ing_dt >= best_ing):
+                    best_ing = ing_dt
+                    best_val = fv
+            if best_val is not None:
+                return best_val
+
+    # 1b. Live path FIRST: hourly_temp_c map from WeatherNextGeeShadowFeed (requires >= 18h + diurnal core)
+    hourly = payload.get("hourly_temp_c")
+    if isinstance(hourly, Mapping) and hourly:
+        ing_dt = _parse_utc_iso(payload.get("ingestion_time_utc"))
+        if dec_utc is None or ing_dt is None or ing_dt <= dec_utc:
+            try:
+                tz = ZoneInfo(station_timezone)
+            except Exception:
+                tz = timezone.utc
+            day_means: list[float] = []
+            day_p50: list[float] = []
+            mean_hours: set[int] = set()
+            p50_hours: set[int] = set()
+            for iso_ts, stats_map in hourly.items():
+                if not isinstance(stats_map, Mapping):
+                    continue
+                dt = _parse_utc_iso(iso_ts)
+                if dt is None:
+                    continue
+                local_dt = dt.astimezone(tz)
+                if local_dt.date() != local_date:
+                    continue
+                m_v = stats_map.get("mean", stats_map.get("value"))
+                if m_v is not None:
+                    try:
+                        fm = float(m_v)
+                        if math.isfinite(fm):
+                            day_means.append(fm)
+                            mean_hours.add(local_dt.hour)
+                    except (TypeError, ValueError):
+                        pass
+                p50_v = stats_map.get("p50")
+                if p50_v is not None:
+                    try:
+                        fp = float(p50_v)
+                        if math.isfinite(fp):
+                            day_p50.append(fp)
+                            p50_hours.add(local_dt.hour)
+                    except (TypeError, ValueError):
+                        pass
+            if day_means:
+                primary = day_means
+                covered_hours = mean_hours
+            else:
+                primary = day_p50
+                covered_hours = p50_hours
+            required_core = {13, 14, 15, 16} if polarity == Polarity.HIGHEST else {4, 5, 6, 7}
+            if len(covered_hours) >= 18 and required_core.issubset(covered_hours):
+                return max(primary) if polarity == Polarity.HIGHEST else min(primary)
+
+    # 2. Fallback path: pre-extracted causal daily_extremes_c keyed by YYYY-MM-DD (preserves day D after 06Z/12Z intraday refresh)
     daily_map = payload.get("daily_extremes_c")
     if isinstance(daily_map, Mapping):
         day_entry = daily_map.get(local_date.isoformat())
         if isinstance(day_entry, Mapping):
+            entry_cid = day_entry.get("collection_id") or payload.get("collection_id")
+            if not _is_wn3_0p05deg_collection(entry_cid):
+                return None
             ing_dt = _parse_utc_iso(day_entry.get("ingestion_time_utc") or payload.get("ingestion_time_utc"))
             if dec_utc is not None and ing_dt is not None and ing_dt > dec_utc:
                 return None
@@ -667,62 +749,7 @@ def extract_wn3_gee_extreme_c(
                         return fv
                 except (TypeError, ValueError):
                     pass
-
-    # 2. Live path: hourly_temp_c map from WeatherNextGeeShadowFeed
-    hourly = payload.get("hourly_temp_c")
-    if not isinstance(hourly, Mapping) or not hourly:
-        return None
-    ing_dt = _parse_utc_iso(payload.get("ingestion_time_utc"))
-    if dec_utc is not None and ing_dt is not None and ing_dt > dec_utc:
-        return None
-    try:
-        tz = ZoneInfo(station_timezone)
-    except Exception:
-        tz = timezone.utc
-    day_means: list[float] = []
-    day_p50: list[float] = []
-    mean_hours: set[int] = set()
-    p50_hours: set[int] = set()
-    for iso_ts, stats_map in hourly.items():
-        if not isinstance(stats_map, Mapping):
-            continue
-        dt = _parse_utc_iso(iso_ts)
-        if dt is None:
-            continue
-        local_dt = dt.astimezone(tz)
-        if local_dt.date() != local_date:
-            continue
-        m_v = stats_map.get("mean", stats_map.get("value"))
-        if m_v is not None:
-            try:
-                fm = float(m_v)
-                if math.isfinite(fm):
-                    day_means.append(fm)
-                    mean_hours.add(local_dt.hour)
-            except (TypeError, ValueError):
-                pass
-        p50_v = stats_map.get("p50")
-        if p50_v is not None:
-            try:
-                fp = float(p50_v)
-                if math.isfinite(fp):
-                    day_p50.append(fp)
-                    p50_hours.add(local_dt.hour)
-            except (TypeError, ValueError):
-                pass
-    if day_means:
-        primary = day_means
-        covered_hours = mean_hours
-    else:
-        primary = day_p50
-        covered_hours = p50_hours
-    # Require >= 18 local hours and the diurnal peak/trough core so truncated D+2 72h tails never bias extremes
-    if len(covered_hours) < 18:
-        return None
-    required_core = {13, 14, 15, 16} if polarity == Polarity.HIGHEST else {4, 5, 6, 7}
-    if not required_core.issubset(covered_hours):
-        return None
-    return max(primary) if polarity == Polarity.HIGHEST else min(primary)
+    return None
 
 
 @lru_cache(maxsize=4)

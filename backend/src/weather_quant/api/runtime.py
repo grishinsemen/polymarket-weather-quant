@@ -24,7 +24,7 @@ from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, Orde
 from weather_quant.feeds.direct_nwp import DirectNwpShadowFeed, should_refresh_station_ensemble
 from weather_quant.feeds.hub import ExternalMosFeedHub, apply_date_mos_anchors
 from weather_quant.feeds.shadow_models import ShadowModelFeedHub
-from weather_quant.feeds.weathernext import WeatherNextGeeShadowFeed
+from weather_quant.feeds.weathernext import WeatherNextGeeShadowFeed, merge_wn3_shadow_payload
 from weather_quant.ml.quantile_mos import load_mos_provider_for_version
 from weather_quant.probability.engine import (
     DailyBiasObservation,
@@ -130,15 +130,27 @@ def _compute_enrichment_core_sig(meta: Mapping[str, Any] | None) -> tuple[Any, .
     sh_ts = str(sh.get("fetched_at_utc")) if isinstance(sh, Mapping) and sh.get("fetched_at_utc") else None
 
     wn3 = meta.get("weathernext3_gee")
-    wn3_sig = (
-        (
+    if isinstance(wn3, Mapping) and wn3:
+        wn3_daily = wn3.get("daily_extremes_c")
+        wn3_daily_sig = (
+            tuple(
+                sorted(
+                    (str(d_k), str(d_v.get("ingestion_time_utc") or ""), str(d_v.get("init_time_utc") or ""))
+                    for d_k, d_v in wn3_daily.items()
+                    if isinstance(d_v, Mapping)
+                )
+            )
+            if isinstance(wn3_daily, Mapping)
+            else ()
+        )
+        wn3_sig: Any = (
             str(wn3.get("collection_id") or ""),
             str(wn3.get("init_time_utc") or ""),
             str(wn3.get("ingestion_time_utc") or ""),
+            wn3_daily_sig,
         )
-        if isinstance(wn3, Mapping) and wn3
-        else None
-    )
+    else:
+        wn3_sig = None
 
     mos_s_items: list[tuple[str, tuple[tuple[str, float], ...]]] = []
     by_date = meta.get("mos_anchors_by_date")
@@ -735,7 +747,12 @@ class AutonomousRuntime:
                 wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
                 if wn3_payload:
                     merged_meta = dict(event_snap.metadata or {})
-                    merged_meta["weathernext3_gee"] = wn3_payload
+                    merged_meta["weathernext3_gee"] = merge_wn3_shadow_payload(
+                        merged_meta.get("weathernext3_gee"),
+                        wn3_payload,
+                        event.station.timezone,
+                        now_u,
+                    )
                     event_snap = event_snap.model_copy(update={"metadata": merged_meta})
                     self._ensemble_cache[icao] = event_snap
 
@@ -878,7 +895,13 @@ class AutonomousRuntime:
                     wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
                     if wn3_payload:
                         merged_meta = dict(snap.metadata or {})
-                        merged_meta["weathernext3_gee"] = wn3_payload
+                        prev_wn3 = (cached.metadata or {}).get("weathernext3_gee") if cached is not None else None
+                        merged_meta["weathernext3_gee"] = merge_wn3_shadow_payload(
+                            prev_wn3,
+                            wn3_payload,
+                            event.station.timezone,
+                            ensure_utc(now_utc),
+                        )
                         snap = snap.model_copy(update={"metadata": merged_meta})
             self._ensemble_cache[icao] = snap
             arch_key = (icao, ensure_utc(snap.fetched_at_utc).isoformat())
@@ -1052,6 +1075,8 @@ class AutonomousRuntime:
             wn3_gee_feed = self._get_weathernext_gee_feed(
                 enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
             )
+            if wn3_gee_feed is not None and wn3_gee_feed.enabled and not wn3_gee_feed.warmed_from_archive:
+                wn3_gee_feed.seed_daily_extremes_from_snapshots(hist_ensembles, now_utc=now_utc)
 
             # Build per-event station bias and cross-station hierarchical global bias pool by polarity
             hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
@@ -1557,6 +1582,8 @@ class AutonomousRuntime:
             wn3_gee_feed = self._get_weathernext_gee_feed(
                 enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
             )
+            if wn3_gee_feed is not None and wn3_gee_feed.enabled and not wn3_gee_feed.warmed_from_archive:
+                wn3_gee_feed.seed_daily_extremes_from_snapshots(hist_ensembles, now_utc=now_utc)
             fetcher = self._get_ensemble_fetcher()
             hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
 

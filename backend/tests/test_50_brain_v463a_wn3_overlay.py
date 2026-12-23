@@ -662,3 +662,228 @@ def test_h3_v462b_wn3_opt_in_manifest_invariants() -> None:
         assert m.config_json[k] == v
     assert v4_6_2b_wn3_model_manifest().config_json == m.config_json
 
+
+def test_c3_extract_wn3_daily_cycles_selects_freshest_causal_tick_cycle() -> None:
+    st = _station("KLGA", "US", "UTC")
+    day = date(2026, 12, 18)
+    ev = _make_event(st, day, Polarity.HIGHEST)
+    ens = _make_ensemble(
+        ev,
+        wn3_payload={
+            "source": "google_weathernext3_gee",
+            "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+            "daily_cycles_c": {
+                day.isoformat(): [
+                    {"ingestion_time_utc": "2026-12-17T06:30:00+00:00", "tmax_mean_c": 11.0, "tmin_mean_c": 3.0},
+                    {"ingestion_time_utc": "2026-12-17T12:30:00+00:00", "tmax_mean_c": 12.5, "tmin_mean_c": 4.0},
+                    {"ingestion_time_utc": "2026-12-17T18:30:00+00:00", "tmax_mean_c": 14.0, "tmin_mean_c": 5.0},
+                ]
+            },
+        },
+    )
+    assert (
+        extract_wn3_gee_extreme_c(
+            ens, day, "UTC", Polarity.HIGHEST, decision_time_utc=datetime(2026, 12, 17, 6, 0, tzinfo=timezone.utc)
+        )
+        is None
+    )
+    assert (
+        extract_wn3_gee_extreme_c(
+            ens, day, "UTC", Polarity.HIGHEST, decision_time_utc=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        )
+        == 11.0
+    )
+    assert (
+        extract_wn3_gee_extreme_c(
+            ens, day, "UTC", Polarity.HIGHEST, decision_time_utc=datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)
+        )
+        == 12.5
+    )
+    assert (
+        extract_wn3_gee_extreme_c(
+            ens, day, "UTC", Polarity.HIGHEST, decision_time_utc=datetime(2026, 12, 17, 23, 0, tzinfo=timezone.utc)
+        )
+        == 14.0
+    )
+
+
+def test_live_intraday_06z_refresh_preserves_day_d_updates_d1_d2_and_survives_parquet_dedupe(tmp_path: Path) -> None:
+    """When 06Z arrives (<18h left on day D), day D keeps premarket >=18h extreme while D+1/D+2 get fresh 06Z, pruned to D-1..D+2."""
+    from weather_quant.archive.parquet_store import ParquetArchiveStore
+    from weather_quant.feeds.weathernext import merge_wn3_shadow_payload
+
+    st = _station("LFPB", "FR", "Europe/Paris")  # UTC+1 in Dec
+    day_d = date(2026, 12, 23)
+    day_d1 = date(2026, 12, 24)
+    ev_d = _make_event(st, day_d, Polarity.HIGHEST)
+
+    # Premarket cycle: init 2026-12-22 18:00Z, ing 2026-12-22 22:30Z (full 24h on Dec 23 and Dec 24)
+    def _build_hourly(start_utc: datetime, n_hours: int, peak_c: float, trough_c: float) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for h in range(n_hours):
+            ts = start_utc + timedelta(hours=h)
+            loc_h = (ts.hour + 1) % 24
+            val = peak_c if loc_h == 14 else (trough_c if loc_h == 5 else 0.5 * (peak_c + trough_c))
+            out[ts.isoformat()] = {"mean": val}
+        return out
+
+    premarket_payload = {
+        "source": "google_weathernext3_gee",
+        "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+        "init_time_utc": "2026-12-22T18:00:00+00:00",
+        "ingestion_time_utc": "2026-12-22T22:30:00+00:00",
+        "hourly_temp_c": _build_hourly(datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc), 54, peak_c=10.5, trough_c=2.5),
+        "daily_extremes_c": {
+            # Old D-3 entry must be pruned by sliding window [D-1..D+2]
+            "2026-12-20": {
+                "tmax_mean_c": 7.0,
+                "tmin_mean_c": 1.0,
+                "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+                "init_time_utc": "2026-12-19T18:00:00+00:00",
+                "ingestion_time_utc": "2026-12-19T22:30:00+00:00",
+            }
+        },
+    }
+    # Daytime 06Z cycle on Dec 23 (ing 12:30Z): starts at 06:00Z = 07:00 CET -> only 17h (<18h) left on Dec 23, full 24h on Dec 24!
+    daytime_06z = {
+        "source": "google_weathernext3_gee",
+        "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+        "init_time_utc": "2026-12-23T06:00:00+00:00",
+        "ingestion_time_utc": "2026-12-23T12:30:00+00:00",
+        "hourly_temp_c": _build_hourly(datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc), 48, peak_c=13.0, trough_c=4.0),
+    }
+
+    now_u = datetime(2026, 12, 23, 12, 35, tzinfo=timezone.utc)
+    merged = merge_wn3_shadow_payload(premarket_payload, daytime_06z, st.timezone, now_u)
+    assert "2026-12-20" not in (merged.get("daily_extremes_c") or {})
+    assert merged["daily_extremes_c"]["2026-12-23"]["tmax_mean_c"] == pytest.approx(10.5)
+    assert merged["daily_extremes_c"]["2026-12-23"]["tmin_mean_c"] == pytest.approx(2.5)
+    assert merged["daily_extremes_c"]["2026-12-23"]["ingestion_time_utc"] == "2026-12-22T22:30:00+00:00"
+    assert merged["daily_extremes_c"]["2026-12-24"]["tmax_mean_c"] == pytest.approx(13.0)
+    assert merged["daily_extremes_c"]["2026-12-24"]["ingestion_time_utc"] == "2026-12-23T12:30:00+00:00"
+
+    ens_pre = _make_ensemble(ev_d, wn3_payload=premarket_payload)
+    ens_06z = ens_pre.model_copy(
+        update={
+            "ingested_at_utc": now_u,
+            "metadata": {**(ens_pre.metadata or {}), "weathernext3_gee": merged},
+        }
+    )
+    # Day D keeps premarket >=18h extreme (10.5 / 2.5); Day D+1 immediately uses fresh 06Z (13.0 / 4.0)
+    assert extract_wn3_gee_extreme_c(ens_06z, day_d, st.timezone, Polarity.HIGHEST, decision_time_utc=now_u) == pytest.approx(10.5)
+    assert extract_wn3_gee_extreme_c(ens_06z, day_d, st.timezone, Polarity.LOWEST, decision_time_utc=now_u) == pytest.approx(2.5)
+    assert extract_wn3_gee_extreme_c(ens_06z, day_d1, st.timezone, Polarity.HIGHEST, decision_time_utc=now_u) == pytest.approx(13.0)
+    assert extract_wn3_gee_extreme_c(ens_06z, day_d1, st.timezone, Polarity.LOWEST, decision_time_utc=now_u) == pytest.approx(4.0)
+
+    # Round-trip Parquet dedupe_by_station_fetch=True preserves both initial premarket and merged 06Z snapshots
+    store = ParquetArchiveStore(tmp_path / "archive")
+    store.write_ensemble_snapshots([ens_pre])
+    store.write_ensemble_snapshots([ens_06z])
+    read_back = store.read_ensemble_snapshots(dedupe_by_station_fetch=True)
+    assert len(read_back) == 2
+    assert extract_wn3_gee_extreme_c(read_back[-1], day_d, st.timezone, Polarity.HIGHEST, decision_time_utc=now_u) == pytest.approx(10.5)
+
+
+def test_live_cold_start_after_06z_recovers_day_d_and_d1_ewma_reads_premarket_cache() -> None:
+    """Cold start after 06Z recovers day-D daily_extremes_c via 1-shot lookback, and D+1 EWMA reads it causally."""
+    from weather_quant.domain.models import MetarObservation
+    from weather_quant.probability.engine import build_daily_bias_observations_from_history
+
+    st = _station("RJTT", "JP", "Asia/Tokyo")  # UTC+9
+    day_d = date(2026, 12, 23)
+    day_d1 = date(2026, 12, 24)
+    now_u = datetime(2026, 12, 23, 8, 30, tzinfo=timezone.utc)  # 17:30 JST on Dec 23
+    clock = VirtualClock(now_u)
+    feed = WeatherNextGeeShadowFeed(clock=clock, enabled=True)
+
+    # Current 02Z cycle only has 12h left on Dec 23 JST (<18h); previous 18Z cycle has full 24h on Dec 23 JST!
+    hourly_02z = {
+        (datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc) + timedelta(hours=h)).isoformat(): {"mean": 14.0}
+        for h in range(36)
+    }
+    hourly_prev_18z = {
+        (datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc) + timedelta(hours=h)).isoformat(): {
+            "mean": 15.5 if h == 17 else (6.5 if h == 8 else 11.0)
+        }
+        for h in range(42)
+    }
+    calls: list[datetime] = []
+
+    def _fake_batch(stations, *, collection_id=None, as_of_utc=None, **_kwargs):
+        calls.append(as_of_utc)
+        if as_of_utc >= datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc):
+            return {
+                "RJTT": {
+                    "source": "google_weathernext3_gee",
+                    "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+                    "init_time_utc": "2026-12-23T02:00:00+00:00",
+                    "ingestion_time_utc": "2026-12-23T08:20:00+00:00",
+                    "fetched_at_utc": now_u.isoformat(),
+                    "hourly_temp_c": hourly_02z,
+                }
+            }
+        # Previous premarket cycle (ing 2026-12-22 14:30Z <= 2026-12-22 15:00Z = Dec 23 00:00 JST!)
+        return {
+            "RJTT": {
+                "source": "google_weathernext3_gee",
+                "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+                "init_time_utc": "2026-12-22T12:00:00+00:00",
+                "ingestion_time_utc": "2026-12-22T14:30:00+00:00",
+                "fetched_at_utc": now_u.isoformat(),
+                "hourly_temp_c": hourly_prev_18z,
+            }
+        }
+
+    feed.fetch_batch_sync = _fake_batch  # type: ignore[method-assign]
+    recovered = asyncio.run(feed.get_shadow_payload(st, stations_batch=[st]))
+    assert len(calls) == 2  # initial 02Z + single cold-start lookback
+    assert recovered["daily_extremes_c"]["2026-12-23"]["tmax_mean_c"] == pytest.approx(15.5)
+    assert recovered["daily_extremes_c"]["2026-12-23"]["tmin_mean_c"] == pytest.approx(6.5)
+    assert recovered["daily_extremes_c"]["2026-12-23"]["ingestion_time_utc"] == "2026-12-22T14:30:00+00:00"
+
+    # On day D+1 (Dec 24), build_daily_bias_observations_from_history must extract Dec 23's premarket WN3 extreme
+    # from daily_extremes_c[2026-12-23] (even though top-level hourly_temp_c is 02Z with ingestion > local midnight!).
+    dec23_jst_mid_utc = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    hours_day = [dec23_jst_mid_utc + timedelta(hours=h) for h in range(24)]
+    snap_hist = EnsembleSnapshot(
+        event_id="ev-rjtt-2026-12-23",
+        station_icao="RJTT",
+        fetched_at_utc=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+        ingested_at_utc=datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc),  # 01:00 JST <= 02:00 JST cutoff
+        models=["ecmwf_ifs025", "gfs_seamless", "icon_seamless"],
+        member_count=3,
+        hourly_timestamps_utc=hours_day,
+        member_temps_c=[[15.0] * 24, [15.5] * 24, [14.5] * 24],
+        metadata={"weathernext3_gee": recovered},
+    )
+    metars = [
+        MetarObservation(
+            station_icao="RJTT",
+            observed_at_utc=dec23_jst_mid_utc + timedelta(hours=h * 2),
+            ingested_at_utc=dec23_jst_mid_utc + timedelta(hours=h * 2, minutes=2),
+            temp_c=14.0 + (h % 3),
+            whole_temp_c=14 + (h % 3),
+            raw_report="METAR RJTT ...",
+            is_routine=True,
+        )
+        for h in range(8)
+    ]
+    obs_list = build_daily_bias_observations_from_history(
+        station=st,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        ensembles=[snap_hist],
+        metars=metars,
+        before_local_date=day_d1,
+        window_days=30,
+        decision_time_utc=datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc),
+        use_shadow_phys_ai=True,
+        select_freshest_premarket=True,
+        include_wn3_gee_slot=True,
+    )
+    assert len(obs_list) == 1
+    assert obs_list[0].shadow_extremes_c is not None
+    assert obs_list[0].shadow_extremes_c[GEE_WN3_SLOT_NAME] == pytest.approx(15.5)
+
+
+
