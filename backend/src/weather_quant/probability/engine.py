@@ -3667,9 +3667,12 @@ def build_daily_bias_observations_from_history(
                 if taf_slot_h is not None:
                     sh_map[taf_slot_h[0]] = taf_slot_h[1]
             if include_wn3_gee_slot:
-                local_midnight_utc = datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+                local_02_utc = (
+                    datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+                    + timedelta(hours=2)
+                )
                 wn3_cutoff_utc = (
-                    min(local_midnight_utc, decision_utc) if decision_utc is not None else local_midnight_utc
+                    min(local_02_utc, decision_utc) if decision_utc is not None else local_02_utc
                 )
                 wn3_slot_v = extract_wn3_gee_extreme_c(
                     snap,

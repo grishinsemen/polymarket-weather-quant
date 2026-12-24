@@ -588,8 +588,8 @@ def test_c2_online_wn3_history_uses_local_midnight_not_fetched_at_and_guards_d2_
     assert obs_list[0].shadow_extremes_c is not None
     assert obs_list[0].shadow_extremes_c[GEE_WN3_SLOT_NAME] == pytest.approx(20.5)
 
-    # Post-midnight ingestion_time_utc (12:00Z > 11:00Z local midnight) must be rejected
-    ens_post_mid = ens_hist.model_copy(
+    # 01:00 local (12:00Z <= 13:00Z = 02:00 local day_cutoffs[d]) must be accepted
+    ens_01_local = ens_hist.model_copy(
         update={
             "metadata": {
                 "weathernext3_gee": {
@@ -599,11 +599,39 @@ def test_c2_online_wn3_history_uses_local_midnight_not_fetched_at_and_guards_d2_
             }
         }
     )
+    obs_01 = build_daily_bias_observations_from_history(
+        station=st,
+        polarity=Polarity.HIGHEST,
+        remark_tenths_enabled=False,
+        ensembles=[ens_01_local],
+        metars=metars,
+        before_local_date=target_day,
+        window_days=30,
+        decision_time_utc=datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc),
+        use_shadow_phys_ai=True,
+        select_freshest_premarket=True,
+        include_wn3_gee_slot=True,
+    )
+    assert len(obs_01) == 1
+    assert obs_01[0].shadow_extremes_c is not None
+    assert obs_01[0].shadow_extremes_c[GEE_WN3_SLOT_NAME] == pytest.approx(20.5)
+
+    # Post-02:00 local ingestion_time_utc (13:30Z > 13:00Z = 02:00 local) must be rejected
+    ens_post_02 = ens_hist.model_copy(
+        update={
+            "metadata": {
+                "weathernext3_gee": {
+                    **ens_hist.metadata["weathernext3_gee"],
+                    "ingestion_time_utc": datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc).isoformat(),
+                }
+            }
+        }
+    )
     obs_post = build_daily_bias_observations_from_history(
         station=st,
         polarity=Polarity.HIGHEST,
         remark_tenths_enabled=False,
-        ensembles=[ens_post_mid],
+        ensembles=[ens_post_02],
         metars=metars,
         before_local_date=target_day,
         window_days=30,

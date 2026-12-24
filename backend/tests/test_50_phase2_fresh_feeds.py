@@ -997,4 +997,86 @@ def test_c6_wn3_env_flag_respects_pytest_isolation_and_h5_cache_eviction(
     assert ("ev-active", "b1") in strat._last_skip
 
 
+@pytest.mark.asyncio
+async def test_direct_nwp_archive_throttle_prevents_10m_spam_while_preserving_immediate_wn3(
+    tmp_path: Path,
+) -> None:
+    """Frequent direct_nwp cycle changes are throttled to 60m in Parquet while WN3 updates still archive immediately."""
+    from fastapi import FastAPI
+    from weather_quant.api.runtime import AutonomousRuntime
+    from weather_quant.archive.parquet_store import ParquetArchiveStore
+
+    app = FastAPI()
+    rt = AutonomousRuntime(app, direct_nwp_archive_min_interval_seconds=3600.0)
+    archive = ParquetArchiveStore(tmp_path / "archive")
+    ev, base_ens = _make_synthetic_event_and_ensemble("KATL", date(2026, 12, 24))
+    t0 = datetime(2026, 12, 24, 0, 15, tzinfo=timezone.utc)
+    base_ens = base_ens.model_copy(update={"fetched_at_utc": t0, "ingested_at_utc": t0})
+    await archive.awrite_ensemble_snapshots([base_ens])
+    rt._ensemble_cache["KATL"] = base_ens
+    rt._archived_ensemble_keys.add(("KATL", t0.isoformat()))
+
+    state: dict[str, Any] = {"cycle": "2026-12-24T00:00:00+00:00", "wn3_init": None}
+
+    class _UnusedFetcher:
+        async def fetch_ensemble(self, *a, **kw):
+            raise AssertionError("network fetch must not run")
+
+    class _FakeDirectNwp:
+        async def get_shadow_payload(self, station, active_events=()):
+            return {"hrrr_s3_cycle": state["cycle"], "nws_gridpoints_hourly": {"cycle_init_utc": state["cycle"]}}
+
+    class _FakeWn3:
+        enabled = True
+
+        async def get_shadow_payload(self, station):
+            if state["wn3_init"] is None:
+                return None
+            return {
+                "collection_id": "projects/gcp-public-data-weathernext/assets/weathernext_3_0_0_0p05deg",
+                "init_time_utc": state["wn3_init"],
+                "ingestion_time_utc": "2026-12-24T06:30:00+00:00",
+                "hourly_temp_c": {"2026-12-24T18:00:00+00:00": {"mean": 17.2}},
+            }
+
+    # 1) First direct_nwp arrival at +10m -> archives immediately (2nd Parquet row)
+    t1 = t0 + timedelta(minutes=10)
+    await rt._ensure_event_ensemble(
+        ev, _UnusedFetcher(), archive, t1, direct_nwp_feed=_FakeDirectNwp(), wn3_gee_feed=_FakeWn3(), allow_network_fetch=False  # type: ignore[arg-type]
+    )
+    assert len(archive.read_ensemble_snapshots(dedupe_by_station_fetch=False)) == 2
+
+    # 2) New direct_nwp cycle only +15m later -> updates in-memory cache, throttled in Parquet (still 2 rows)
+    state["cycle"] = "2026-12-24T00:15:00+00:00"
+    t2 = t1 + timedelta(minutes=15)
+    await rt._ensure_event_ensemble(
+        ev, _UnusedFetcher(), archive, t2, direct_nwp_feed=_FakeDirectNwp(), wn3_gee_feed=_FakeWn3(), allow_network_fetch=False  # type: ignore[arg-type]
+    )
+    assert rt._ensemble_cache["KATL"].metadata["direct_nwp"]["hrrr_s3_cycle"] == "2026-12-24T00:15:00+00:00"
+    assert len(archive.read_ensemble_snapshots(dedupe_by_station_fetch=False)) == 2
+
+    # 3) New WN3 cycle +5m later -> archives IMMEDIATELY (3rd row, never blocked by direct_nwp throttle)
+    state["wn3_init"] = "2026-12-24T00:00:00+00:00"
+    t3 = t2 + timedelta(minutes=5)
+    await rt._ensure_event_ensemble(
+        ev, _UnusedFetcher(), archive, t3, direct_nwp_feed=_FakeDirectNwp(), wn3_gee_feed=_FakeWn3(), allow_network_fetch=False  # type: ignore[arg-type]
+    )
+    assert len(archive.read_ensemble_snapshots(dedupe_by_station_fetch=False)) == 3
+
+    # 4) New direct_nwp cycle +65m after last archive -> due again, archives 4th row
+    state["cycle"] = "2026-12-24T01:30:00+00:00"
+    t4 = t3 + timedelta(minutes=65)
+    await rt._ensure_event_ensemble(
+        ev, _UnusedFetcher(), archive, t4, direct_nwp_feed=_FakeDirectNwp(), wn3_gee_feed=_FakeWn3(), allow_network_fetch=False  # type: ignore[arg-type]
+    )
+    assert len(archive.read_ensemble_snapshots(dedupe_by_station_fetch=False)) == 4
+
+    # 5) Stale _last_direct_nwp_archived entries are evicted by prune_ephemeral_caches
+    rt._last_direct_nwp_archived["OLD1"] = t4 - timedelta(days=5)
+    rt.prune_ephemeral_caches(now_utc=t4, active_or_open_event_ids={ev.event_id}, active_token_ids=set())
+    assert "OLD1" not in rt._last_direct_nwp_archived
+    assert "KATL" in rt._last_direct_nwp_archived
+
+
+
 

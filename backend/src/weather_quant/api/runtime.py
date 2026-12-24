@@ -215,6 +215,7 @@ class AutonomousRuntime:
         prediction_save_min_delta: float = 0.005,
         prediction_save_heartbeat_minutes: int = 60,
         intraday_lead_archive_min_interval_seconds: float = 900.0,
+        direct_nwp_archive_min_interval_seconds: float = 3600.0,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -231,6 +232,9 @@ class AutonomousRuntime:
         self.prediction_save_heartbeat_minutes = max(1, int(prediction_save_heartbeat_minutes))
         self.intraday_lead_archive_min_interval_seconds = max(
             0.0, float(intraday_lead_archive_min_interval_seconds)
+        )
+        self.direct_nwp_archive_min_interval_seconds = max(
+            0.0, float(direct_nwp_archive_min_interval_seconds)
         )
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
@@ -252,6 +256,7 @@ class AutonomousRuntime:
         self._archived_ensemble_keys: set[tuple[str, str]] = set()
         self._archived_enrichment_sigs: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._last_intraday_lead_archived: dict[str, tuple[float, datetime]] = {}
+        self._last_direct_nwp_archived: dict[str, datetime] = {}
         self._last_metar_by_station: dict[str, MetarObservation] = {}
         self._archived_metar_keys: set[tuple[str, str]] = set()
         self._metar_keys_warmed_from_archive: bool = False
@@ -296,6 +301,12 @@ class AutonomousRuntime:
                 dedupe_by="station_day",
                 keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
             )
+            # Strip live-only cloud cover arrays never read by historical bias/AR(1) builders to bound RAM
+            for snap in loaded:
+                md = snap.metadata
+                if isinstance(md, dict):
+                    md.pop("cloud_cover", None)
+                    md.pop("cloud_cover_timestamps_utc", None)
             self._hist_ensembles_cache = loaded
             self._hist_ensembles_loaded_at = now_utc
             self._hist_ensembles_cache_key = cache_key
@@ -304,6 +315,7 @@ class AutonomousRuntime:
             self._hist_ensembles_loaded_at = None
             self._hist_ensembles_cache_key = None
         finally:
+            gc.collect()
             if callable(release_fn):
                 release_fn()
         return self._hist_ensembles_cache
@@ -557,7 +569,10 @@ class AutonomousRuntime:
                     ensure_utc(prev.ingested_at_utc),
                 ):
                     self._ensemble_cache[icao] = snap
-                    self._archived_enrichment_sigs[arch_key] = _compute_enrichment_core_sig(snap.metadata)
+                    warm_sig = _compute_enrichment_core_sig(snap.metadata)
+                    self._archived_enrichment_sigs[arch_key] = warm_sig
+                    if warm_sig[3]:
+                        self._last_direct_nwp_archived[icao] = ensure_utc(snap.ingested_at_utc)
                     lead_t = _extract_intraday_lead_temp_c(snap.metadata)
                     if lead_t is not None:
                         self._last_intraday_lead_archived[icao] = (
@@ -763,7 +778,15 @@ class AutonomousRuntime:
             self._ensemble_cache[icao] = event_snap
 
         new_core_sig = _compute_enrichment_core_sig(event_snap.metadata)
-        core_sig_changed = new_core_sig != baseline_core_sig
+        primary_sig_changed = new_core_sig[:3] != baseline_core_sig[:3]
+        dnwp_sig_changed = new_core_sig[3] != baseline_core_sig[3]
+        dnwp_updated_and_due = False
+        if dnwp_sig_changed:
+            prev_dnwp_utc = self._last_direct_nwp_archived.get(icao)
+            dnwp_updated_and_due = bool(
+                prev_dnwp_utc is None
+                or (now_u - prev_dnwp_utc).total_seconds() >= self.direct_nwp_archive_min_interval_seconds
+            )
 
         lead_temp_c = _extract_intraday_lead_temp_c(event_snap.metadata)
         lead_updated_and_due = False
@@ -779,11 +802,15 @@ class AutonomousRuntime:
                     temp_changed and elapsed_sec >= self.intraday_lead_archive_min_interval_seconds
                 )
 
-        enrichment_changed = shadow_models_updated or core_sig_changed or lead_updated_and_due
+        enrichment_changed = (
+            shadow_models_updated or primary_sig_changed or dnwp_updated_and_due or lead_updated_and_due
+        )
         not_yet_archived = archive_if_unseen and arch_key not in self._archived_ensemble_keys
         if not_yet_archived or enrichment_changed:
             self._archived_ensemble_keys.add(arch_key)
             self._archived_enrichment_sigs[arch_key] = new_core_sig
+            if new_core_sig[3]:
+                self._last_direct_nwp_archived[icao] = now_u
             if lead_temp_c is not None:
                 self._last_intraday_lead_archived[icao] = (lead_temp_c, now_u)
             archive_snap = (
@@ -906,7 +933,10 @@ class AutonomousRuntime:
             self._ensemble_cache[icao] = snap
             arch_key = (icao, ensure_utc(snap.fetched_at_utc).isoformat())
             self._archived_ensemble_keys.add(arch_key)
-            self._archived_enrichment_sigs[arch_key] = _compute_enrichment_core_sig(snap.metadata)
+            fresh_sig = _compute_enrichment_core_sig(snap.metadata)
+            self._archived_enrichment_sigs[arch_key] = fresh_sig
+            if fresh_sig[3]:
+                self._last_direct_nwp_archived[icao] = ensure_utc(now_utc)
             lead_t = _extract_intraday_lead_temp_c(snap.metadata)
             if lead_t is not None:
                 self._last_intraday_lead_archived[icao] = (lead_t, ensure_utc(now_utc))
@@ -1241,9 +1271,10 @@ class AutonomousRuntime:
             signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
             await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
 
-            # 5. Once-per-UTC-day in-memory cache eviction, lossless compaction of completed prior Parquet days & SQLite noise hygiene
+            # 5. Once-per-UTC-day (after 01:02Z so prior-day Parquet files are >= 60m old)
+            #    in-memory cache eviction, lossless compaction of completed prior Parquet days & SQLite noise hygiene
             today_str = now_utc.date().isoformat()
-            if self._last_maintenance_date_utc != today_str:
+            if self._last_maintenance_date_utc != today_str and (now_utc.hour, now_utc.minute) >= (1, 2):
                 self._last_maintenance_date_utc = today_str
                 keep_event_ids = active_event_ids | remaining_open_ids
                 keep_token_ids = {b.token_id for ev in strategy_events for b in ev.buckets}
@@ -1357,6 +1388,14 @@ class AutonomousRuntime:
         ]
         for icao in stale_leads:
             self._last_intraday_lead_archived.pop(icao, None)
+
+        stale_dnwp = [
+            icao
+            for icao, ts in self._last_direct_nwp_archived.items()
+            if ensure_utc(ts) < prob_cutoff
+        ]
+        for icao in stale_dnwp:
+            self._last_direct_nwp_archived.pop(icao, None)
 
         prune_mos_fn = getattr(mos_hub, "prune_stale_entries", None)
         mos_pruned = prune_mos_fn(ref_u) if callable(prune_mos_fn) else 0
