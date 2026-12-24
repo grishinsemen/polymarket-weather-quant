@@ -691,6 +691,31 @@ def test_h3_v462b_wn3_opt_in_manifest_invariants() -> None:
     assert v4_6_2b_wn3_model_manifest().config_json == m.config_json
 
 
+def test_v462b_aicon_wn3_opt_in_manifest_invariants() -> None:
+    from weather_quant.probability.manifests import v4_6_2b_aicon_wn3_model_manifest
+
+    m = builtin_opt_in_model_manifest("emos-phys-ai-v4.6.2b+aicon+wn3")
+    assert m is not None
+    assert m.model_version == "emos-phys-ai-v4.6.2b+aicon+wn3"
+    assert m.is_active is False
+    assert v4_6_2b_aicon_wn3_model_manifest().config_json == m.config_json
+    assert m.config_json["enable_wn3_gee_overlay"] is True
+    assert m.config_json["enable_asia_aicon_only"] is True
+    assert m.config_json["enable_layer0_warmstart"] is True
+    assert m.config_json["enable_phase0_drop1_cleanup"] is False
+    assert m.config_json["enable_phase2_d0_allowlist"] is False
+    assert m.config_json["enable_v4_6_3_shadow_models"] is False
+
+    eng = EnsembleProbabilityEngine.from_model_config(m.config_json)
+    forbidden = {"google_weathernext2_ensemble_mean", "dwd_icon_d2_eps_ensemble_mean", "ecmwf_aifs025_ensemble_mean"}
+    for reg in ("US", "EU", "ASIA_OTHER"):
+        ex = eng._excluded_shadow_models(reg) or frozenset()
+        assert forbidden.issubset(ex)
+    assert "dwd_aicon_global_native" not in (eng._excluded_shadow_models("ASIA_OTHER") or frozenset())
+    assert "dwd_aicon_global_native" in (eng._excluded_shadow_models("US") or frozenset())
+    assert "dwd_aicon_global_native" in (eng._excluded_shadow_models("EU") or frozenset())
+
+
 def test_c3_extract_wn3_daily_cycles_selects_freshest_causal_tick_cycle() -> None:
     st = _station("KLGA", "US", "UTC")
     day = date(2026, 12, 18)

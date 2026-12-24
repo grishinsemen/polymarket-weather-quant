@@ -237,6 +237,15 @@ V4_6_2B_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
     "wn3_gee_warmstart_path": "data/models/gee_wn3_0p05deg_warmstart_2026-12-22.json",
 }
 
+V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
+    **V4_6_2B_WN3_OPT_IN_OVERRIDES,
+    "enable_asia_aicon_only": True,
+    "enable_layer0_warmstart": True,
+    "enable_phase2_d0_allowlist": False,
+    "enable_v4_6_3_shadow_models": False,
+    "enable_phase0_drop1_cleanup": False,
+}
+
 V4_6_3A_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
     **V4_6_3A_OPT_IN_OVERRIDES,
     **V4_6_2B_WN3_OPT_IN_OVERRIDES,
@@ -338,6 +347,41 @@ def v4_6_2b_wn3_model_manifest(
     )
 
 
+def v4_6_2b_aicon_wn3_model_manifest(
+    base_model: ModelVersionRecord | None = None,
+    *,
+    created_at_utc: datetime | None = None,
+) -> ModelVersionRecord:
+    """Return the opt-in ``emos-phys-ai-v4.6.2b+aicon+wn3`` manifest (inactive by default; LIVE untouched).
+
+    Verified Candidate #1 (90d Pre-Dec + Dec 17-21 v6.5.4 + Dec 20-23 live archive):
+    - Base: canonical ``v4.6.2b+wn3`` (flat 0.50 isolated ``gee_wn3_0p05deg``, hl=8d, tau=1.00, sigma untouched).
+    - Adds strictly ``dwd_aicon_global_native`` in ``ASIA_OTHER`` (``enable_asia_aicon_only=True``)
+      with ``enable_layer0_warmstart=True`` (0-diff on legacy v4.6.2b slots and 0-diff on US/EU).
+    - Explicitly disables ``Drop-1`` (``enable_phase0_drop1_cleanup=False``) and extra D0 slots
+      (``WN2``/``D2_EPS``/``AIFS_ens``).
+    """
+    base_cfg = (
+        deepcopy(base_model.config_json)
+        if (base_model is not None and base_model.config_json)
+        else deepcopy(V4_6_2B_CANONICAL_CONFIG)
+    )
+    cfg = {**base_cfg, **V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES}
+    return ModelVersionRecord(
+        model_version="emos-phys-ai-v4.6.2b+aicon+wn3",
+        model_type=base_model.model_type if base_model is not None else "emos_student_t",
+        description=(
+            "V4.6.2b + AICON + GEE WeatherNext 3 0p05deg (opt-in Candidate #1): canonical v4.6.2b+wn3 + "
+            "strictly ASIA_OTHER dwd_aicon_global_native with Layer-0 warmstart, NO Drop-1, "
+            "bitwise 0-diff on US/EU and legacy v4.6.2b slots"
+        ),
+        feature_schema_hash="emos-phys-ai-v4.6.2b+aicon+wn3-20261224",
+        config_json=cfg,
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 def builtin_opt_in_model_manifest(
     model_version: str,
     existing_models: Mapping[str, ModelVersionRecord] | None = None,
@@ -346,6 +390,9 @@ def builtin_opt_in_model_manifest(
     if model_version == "emos-phys-ai-v4.6.2b+wn3":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_2b_wn3_model_manifest(base_model=base)
+    if model_version == "emos-phys-ai-v4.6.2b+aicon+wn3":
+        base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
+        return v4_6_2b_aicon_wn3_model_manifest(base_model=base)
     if model_version == "emos-phys-ai-v4.6.3a":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_3a_model_manifest(base_model=base)
