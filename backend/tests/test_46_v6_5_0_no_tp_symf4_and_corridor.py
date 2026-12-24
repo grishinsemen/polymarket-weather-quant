@@ -36,6 +36,8 @@ from weather_quant.strategy.engine import (
     v6_5_0_multi_kelly_strict_manifest,
     v6_5_1_multi_kelly_strict_manifest,
     v6_5_2_multi_kelly_strict_manifest,
+    v6_5_3_multi_kelly_strict_manifest,
+    v6_5_4_multi_kelly_strict_manifest,
 )
 from weather_quant.strategy.paper_executor import PaperExecutor
 
@@ -732,3 +734,68 @@ def test_v6_5_2_manifest_invariants_and_full_hold_to_settlement() -> None:
     assert p652.premarket_flb_max_buy_no_price == pytest.approx(0.84)
     assert p652.min_buy_no_dist_from_market_mode_by_segment == p650.min_buy_no_dist_from_market_mode_by_segment
     assert p650.disable_early_exit is False
+
+
+def test_v6_5_3_manifest_invariants_single_param_upgrade_from_v6_5_1() -> None:
+    now = datetime(2026, 12, 23, 10, 30, tzinfo=timezone.utc)
+    m651 = v6_5_1_multi_kelly_strict_manifest(now)
+    m653 = v6_5_3_multi_kelly_strict_manifest(now)
+    p651 = StrategyParams.from_manifest(m651)
+    p653 = StrategyParams.from_manifest(m653)
+
+    assert m653.strategy_version == "kelly-multi-strict-v6.5.3"
+    assert m653.is_active is False
+    assert m653.stale_feed_seconds == 30
+    assert m653.intraday_cash_reserve_ratio == pytest.approx(0.4)
+
+    expected_gap = {
+        "US_HIGHEST": 0.8,
+        "EU_HIGHEST": 0.8,
+        "OTHER_INTL_HIGHEST": 0.8,
+        "OTHER_INTL_LOWEST": 0.8,
+        "LOWEST": 0.8,
+    }
+    assert p653.max_buy_no_center_disagreement_c_by_segment == expected_gap
+
+    # Single-parameter diff: every other config key matches v6.5.1 identically.
+    cfg_651 = dict(m651.config_json or {})
+    cfg_653 = dict(m653.config_json or {})
+    assert set(cfg_653.keys()) == set(cfg_651.keys())
+    for k, v in cfg_651.items():
+        if k == "max_buy_no_center_disagreement_c_by_segment":
+            continue
+        assert cfg_653[k] == v, f"Unexpected diff on {k}: {cfg_653[k]!r} != {v!r}"
+
+    # v6.5.1 manifest remains untouched.
+    assert p651.max_buy_no_center_disagreement_c_by_segment == {
+        "US_HIGHEST": 0.8,
+        "EU_HIGHEST": 0.8,
+    }
+
+
+def test_v6_5_4_manifest_invariants_single_param_upgrade_from_v6_5_3() -> None:
+    now = datetime(2026, 12, 23, 13, 35, tzinfo=timezone.utc)
+    m653 = v6_5_3_multi_kelly_strict_manifest(now)
+    m654 = v6_5_4_multi_kelly_strict_manifest(now)
+    p653 = StrategyParams.from_manifest(m653)
+    p654 = StrategyParams.from_manifest(m654)
+
+    assert m654.strategy_version == "kelly-multi-strict-v6.5.4"
+    assert m654.is_active is False
+    assert m654.stale_feed_seconds == 30
+    assert m654.intraday_cash_reserve_ratio == pytest.approx(0.4)
+    assert p654.high_mae_highest_stations == ()
+    assert p654.min_entry_shares == pytest.approx(6.0)
+    assert p654.enable_synoptic_cluster_cap is False
+
+    # Single-parameter diff: every other config key matches v6.5.3 identically.
+    cfg_653 = dict(m653.config_json or {})
+    cfg_654 = dict(m654.config_json or {})
+    assert set(cfg_654.keys()) == set(cfg_653.keys())
+    for k, v in cfg_653.items():
+        if k == "high_mae_highest_stations":
+            continue
+        assert cfg_654[k] == v, f"Unexpected diff on {k}: {cfg_654[k]!r} != {v!r}"
+
+    # v6.5.3 manifest remains untouched.
+    assert len(p653.high_mae_highest_stations) > 0

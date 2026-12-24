@@ -1381,6 +1381,50 @@ def v6_5_2_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
     )
 
 
+def v6_5_3_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.3 ``kelly-multi-strict-v6.5.3``: V6.5.1 + uniform 0.8°C center-disagreement gate across all segments."""
+    base = v6_5_1_multi_kelly_strict_manifest(created_at_utc)
+    return base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.3",
+            "description": (
+                "V6.5.3 Uniform Center-Gap Guard (0.8°C): V6.5.1 (No-TP + SymF4 + 70-84c + No-EE-HIGHEST Maker) + "
+                "max_buy_no_center_disagreement_c_by_segment=0.8 across all segments (US/EU/OTHER_INTL/LOWEST)"
+            ),
+            "config_json": {
+                **dict(base.config_json),
+                "max_buy_no_center_disagreement_c_by_segment": {
+                    "US_HIGHEST": 0.8,
+                    "EU_HIGHEST": 0.8,
+                    "OTHER_INTL_HIGHEST": 0.8,
+                    "OTHER_INTL_LOWEST": 0.8,
+                    "LOWEST": 0.8,
+                },
+            },
+            "is_active": False,
+        }
+    )
+
+
+def v6_5_4_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.4 ``kelly-multi-strict-v6.5.4``: V6.5.3 + empty ``high_mae_highest_stations`` for WN3 brains."""
+    base = v6_5_3_multi_kelly_strict_manifest(created_at_utc)
+    return base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.4",
+            "description": (
+                "V6.5.4 WN3 Clear High-MAE List (0.8°C): V6.5.3 (No-TP + SymF4 + 70-84c + No-EE-HIGHEST + "
+                "uniform 0.8°C center-gap) + high_mae_highest_stations=[] (WN3 eliminated legacy US MAE penalty)"
+            ),
+            "config_json": {
+                **dict(base.config_json),
+                "high_mae_highest_stations": [],
+            },
+            "is_active": False,
+        }
+    )
+
+
 # --------------------------------------------------------------------------------------------
 # Persistence
 # --------------------------------------------------------------------------------------------
