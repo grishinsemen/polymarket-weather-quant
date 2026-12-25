@@ -1223,6 +1223,13 @@ class EnsembleProbabilityEngine:
         wn3_lowest_dtr_spread_lambda_prior: float = 200.0,
         wn3_lowest_dtr_spread_min_global_obs: int = 30,
         wn3_lowest_dtr_spread_clip_c: float = 1.5,
+        wn3_c2_dtr_warmstart_path: str | None = None,
+        # v5-beta1 strictly opt-in physical safeguards (default False -> bitwise 0-diff)
+        enable_wn3_tail_guard: bool = False,
+        wn3_tail_guard_tau: float = 0.75,
+        wn3_tail_guard_polarities: Sequence[str] | None = None,
+        enable_us_midnight_cold_front_anchor_guard: bool = False,
+        us_midnight_cold_front_min_excess_c: float = 2.0,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -1311,7 +1318,7 @@ class EnsembleProbabilityEngine:
         self.post_wn3_ar1_phi_by_polarity: dict[str, float] = (
             {str(k).strip().upper(): max(0.0, min(0.5, float(v))) for k, v in post_wn3_ar1_phi_by_polarity.items()}
             if post_wn3_ar1_phi_by_polarity
-            else {"HIGHEST": 0.04, "LOWEST": 0.18}
+            else {"HIGHEST": 0.0, "LOWEST": 0.18}
         )
         self.post_wn3_ar1_clip_c = max(0.1, min(3.0, float(post_wn3_ar1_clip_c)))
         self.enable_wn3_lowest_dtr_spread_corrector = bool(enable_wn3_lowest_dtr_spread_corrector)
@@ -1319,6 +1326,18 @@ class EnsembleProbabilityEngine:
         self.wn3_lowest_dtr_spread_lambda_prior = max(1.0, float(wn3_lowest_dtr_spread_lambda_prior))
         self.wn3_lowest_dtr_spread_min_global_obs = max(5, int(wn3_lowest_dtr_spread_min_global_obs))
         self.wn3_lowest_dtr_spread_clip_c = max(0.1, min(3.0, float(wn3_lowest_dtr_spread_clip_c)))
+        self.wn3_c2_dtr_warmstart_path: str | None = (
+            str(wn3_c2_dtr_warmstart_path) if wn3_c2_dtr_warmstart_path else None
+        )
+        self.enable_wn3_tail_guard = bool(enable_wn3_tail_guard)
+        self.wn3_tail_guard_tau = max(0.25, min(2.0, float(wn3_tail_guard_tau)))
+        self.wn3_tail_guard_polarities: frozenset[str] = (
+            frozenset(str(p).strip().upper() for p in wn3_tail_guard_polarities if str(p).strip())
+            if wn3_tail_guard_polarities is not None
+            else frozenset({"HIGHEST"})
+        )
+        self.enable_us_midnight_cold_front_anchor_guard = bool(enable_us_midnight_cold_front_anchor_guard)
+        self.us_midnight_cold_front_min_excess_c = max(0.5, float(us_midnight_cold_front_min_excess_c))
         self.use_direct_nwp_override = bool(use_direct_nwp_override)
         self.use_premarket_d1_boundary = bool(use_premarket_d1_boundary)
         self.ai_spread_aifs51_only = bool(ai_spread_aifs51_only)
@@ -1472,6 +1491,15 @@ class EnsembleProbabilityEngine:
                     w_mtime = -1
                 if w_mtime >= 0:
                     _load_wn3_warmstart_cache(str(wp), w_mtime)
+        if self.wn3_c2_dtr_warmstart_path:
+            cp = self._resolve_wn3_c2_dtr_warmstart_path()
+            if cp is not None:
+                try:
+                    c_mtime = cp.stat().st_mtime_ns
+                except OSError:
+                    c_mtime = -1
+                if c_mtime >= 0:
+                    _load_wn3_warmstart_c2_cache(str(cp), c_mtime)
         self._warmstart_prewarmed = True
 
     @classmethod
@@ -1601,6 +1629,16 @@ class EnsembleProbabilityEngine:
                 cfg.get("wn3_lowest_dtr_spread_min_global_obs", 30)
             ),
             wn3_lowest_dtr_spread_clip_c=float(cfg.get("wn3_lowest_dtr_spread_clip_c", 1.5)),
+            wn3_c2_dtr_warmstart_path=cfg.get("wn3_c2_dtr_warmstart_path"),
+            enable_wn3_tail_guard=bool(cfg.get("enable_wn3_tail_guard", False)),
+            wn3_tail_guard_tau=float(cfg.get("wn3_tail_guard_tau", 0.75)),
+            wn3_tail_guard_polarities=cfg.get("wn3_tail_guard_polarities"),
+            enable_us_midnight_cold_front_anchor_guard=bool(
+                cfg.get("enable_us_midnight_cold_front_anchor_guard", False)
+            ),
+            us_midnight_cold_front_min_excess_c=float(
+                cfg.get("us_midnight_cold_front_min_excess_c", 2.0)
+            ),
         )
 
     def _wn3_gee_weight_for(self, station: Station, polarity: Polarity) -> float:
@@ -1629,6 +1667,17 @@ class EnsembleProbabilityEngine:
                 wp = cand
         return wp if wp.exists() else None
 
+    def _resolve_wn3_c2_dtr_warmstart_path(self) -> Path | None:
+        raw_path = self.wn3_c2_dtr_warmstart_path or self.wn3_gee_warmstart_path
+        if not raw_path:
+            return None
+        wp = Path(raw_path)
+        if not wp.is_absolute() and not wp.exists():
+            cand = Path(__file__).resolve().parents[4] / wp
+            if cand.exists():
+                wp = cand
+        return wp if wp.exists() else None
+
     def _compute_post_wn3_ar1_shift_c(
         self,
         *,
@@ -1643,7 +1692,7 @@ class EnsembleProbabilityEngine:
         strict_temporal: bool = False,
     ) -> float:
         """Strictly causal d-1 AR(1) residual shift applied AFTER the WN3 center blend."""
-        if not self.enable_post_wn3_ar1:
+        if not self.enable_post_wn3_ar1 or wn3_weight <= 0.0:
             return 0.0
         pol = polarity.value.upper()
         phi = self.post_wn3_ar1_phi_by_polarity.get(pol, 0.0)
@@ -1730,7 +1779,7 @@ class EnsembleProbabilityEngine:
 
         Clean 0-diff fallback (returns 0.0) whenever DTR or spread is missing/NaN or causal history < min_global_obs.
         """
-        if not self.enable_wn3_lowest_dtr_spread_corrector or polarity != Polarity.LOWEST:
+        if not self.enable_wn3_lowest_dtr_spread_corrector or polarity != Polarity.LOWEST or wn3_weight <= 0.0:
             return 0.0
 
         cur_dtr, cur_sp = extract_wn3_gee_dtr_and_spread_c(
@@ -1759,7 +1808,7 @@ class EnsembleProbabilityEngine:
             id(global_bias_obs),
             len(global_bias_obs),
             round(wn3_weight, 4),
-            self.wn3_gee_warmstart_path,
+            self.wn3_c2_dtr_warmstart_path or self.wn3_gee_warmstart_path,
         )
         with self._cache_lock:
             cached_fit = self._wn3_c2_dtr_cache.get(cache_key)
@@ -1772,7 +1821,7 @@ class EnsembleProbabilityEngine:
                 id(global_bias_obs),
                 len(global_bias_obs),
                 round(wn3_weight, 4),
-                self.wn3_gee_warmstart_path,
+                self.wn3_c2_dtr_warmstart_path or self.wn3_gee_warmstart_path,
             )
             with self._cache_lock:
                 has_prior = prior_key in self._wn3_c2_prior_cache
@@ -1782,7 +1831,7 @@ class EnsembleProbabilityEngine:
                 # Build global causal pool ONCE per (event_local_date, dec_hour, global_bias_obs) -> 48x faster!
                 obs_map: dict[tuple[str, date], tuple[float, float, float]] = {}
 
-                wp = self._resolve_wn3_warmstart_path()
+                wp = self._resolve_wn3_c2_dtr_warmstart_path()
                 if wp is not None:
                     try:
                         mtime_ns = wp.stat().st_mtime_ns
@@ -2968,6 +3017,7 @@ class EnsembleProbabilityEngine:
             extra_hr: tuple[str, ...] = (
                 ("icon_eu",) if (self.include_icon_eu_in_eu_highres and station_region == "EU") else ()
             )
+            mean_curve: list[float] = []
             hours_to_peak: float | None = None
             hours_to_close: float | None = None
             peak_utc: datetime | None = None
@@ -3327,6 +3377,30 @@ class EnsembleProbabilityEngine:
                         use_robust_t_location=self.use_robust_t_bias,
                         location_nu=self.student_t_df,
                     )
+            skip_us_daytime_anchors = False
+            if (
+                self.enable_us_midnight_cold_front_anchor_guard
+                and station_region == "US"
+                and event.polarity == Polarity.HIGHEST
+                and peak_utc is not None
+                and mean_curve
+                and day_indices
+            ):
+                try:
+                    cf_tz: timezone | ZoneInfo = ZoneInfo(station.timezone)
+                except Exception:
+                    cf_tz = timezone.utc
+                if peak_utc.astimezone(cf_tz).hour < 6:
+                    daytime_vals: list[float] = []
+                    for pos, idx_h in enumerate(day_indices):
+                        raw_h_ts = ensemble.hourly_timestamps_utc[idx_h]
+                        h_u = (
+                            raw_h_ts if raw_h_ts.tzinfo else raw_h_ts.replace(tzinfo=timezone.utc)
+                        ).astimezone(timezone.utc)
+                        if 9 <= h_u.astimezone(cf_tz).hour <= 18:
+                            daytime_vals.append(mean_curve[pos])
+                    if daytime_vals and (max(mean_curve) - max(daytime_vals)) >= self.us_midnight_cold_front_min_excess_c:
+                        skip_us_daytime_anchors = True
             anchor_shift_c, sigma_scale = compute_external_mos_posterior(
                 ensemble=ensemble,
                 polarity=event.polarity,
@@ -3347,6 +3421,7 @@ class EnsembleProbabilityEngine:
                 enable_intl_taf_anchor=self.enable_intl_taf_anchor,
                 taf_bias_c=taf_bias_c,
                 us_lowest_lamp_unc_c=self.us_lowest_lamp_unc_c,
+                skip_us_daytime_anchors=skip_us_daytime_anchors,
             )
             dtr_kalman_shift_c = 0.0
             if self.enable_dtr_kalman_bias:
@@ -3361,8 +3436,28 @@ class EnsembleProbabilityEngine:
                     max_abs_beta=self.dtr_kalman_max_abs_beta,
                     strict_temporal=strict_temporal,
                 )
+            wn3_w = (
+                self._wn3_gee_weight_for(station, event.polarity)
+                if self.enable_wn3_gee_overlay
+                else 0.0
+            )
+            wn3_val_c: float | None = None
+            if self.enable_wn3_gee_overlay and wn3_w > 0.0:
+                wn3_val_c = extract_wn3_gee_extreme_c(
+                    ensemble,
+                    event.local_date,
+                    station.timezone,
+                    event.polarity,
+                    decision_time_utc=decision_time,
+                )
+            post_wn3_ar1_active = (
+                self.enable_post_wn3_ar1
+                and wn3_val_c is not None
+                and wn3_w > 0.0
+                and self.post_wn3_ar1_phi_by_polarity.get(event.polarity.value.upper(), 0.0) > 0.0
+            )
             ar1_shift_c = 0.0
-            if self.use_tsemos_ar1 and not self.enable_post_wn3_ar1:
+            if self.use_tsemos_ar1 and not post_wn3_ar1_active:
                 ar1_seg_key = (
                     "LOWEST"
                     if event.polarity == Polarity.LOWEST
@@ -3415,40 +3510,34 @@ class EnsembleProbabilityEngine:
             wn3_delta_c = 0.0
             wn3_w_applied = 0.0
             wn3_bias_applied_c = 0.0
-            if self.enable_wn3_gee_overlay:
-                wn3_w = self._wn3_gee_weight_for(station, event.polarity)
-                if wn3_w > 0.0:
-                    wn3_val_c = extract_wn3_gee_extreme_c(
-                        ensemble,
-                        event.local_date,
-                        station.timezone,
-                        event.polarity,
-                        decision_time_utc=decision_time,
-                    )
-                    if wn3_val_c is not None:
-                        wn3_bias_c = self._compute_wn3_gee_bias_c(
-                            station=station,
-                            polarity=event.polarity,
-                            event_local_date=event.local_date,
-                            decision_time=decision_time,
-                            recent_bias_obs=recent_bias_obs,
-                            global_bias_obs=global_bias_obs,
-                        )
-                        mu_before_wn3 = mu_c
-                        mu_c = (1.0 - wn3_w) * mu_c + wn3_w * (wn3_val_c + wn3_bias_c)
-                        wn3_delta_c = mu_c - mu_before_wn3
-                        wn3_w_applied = wn3_w
-                        wn3_bias_applied_c = wn3_bias_c
-            post_wn3_ar1_shift_c = self._compute_post_wn3_ar1_shift_c(
-                station=station,
-                polarity=event.polarity,
-                event_local_date=event.local_date,
-                decision_time=decision_time,
-                recent_bias_obs=eff_recent_bias,
-                base_bias_c=bias_c,
-                wn3_bias_c=wn3_bias_applied_c,
-                wn3_weight=wn3_w_applied,
-                strict_temporal=strict_temporal,
+            if wn3_val_c is not None and wn3_w > 0.0:
+                wn3_bias_c = self._compute_wn3_gee_bias_c(
+                    station=station,
+                    polarity=event.polarity,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    recent_bias_obs=recent_bias_obs,
+                    global_bias_obs=global_bias_obs,
+                )
+                mu_before_wn3 = mu_c
+                mu_c = (1.0 - wn3_w) * mu_c + wn3_w * (wn3_val_c + wn3_bias_c)
+                wn3_delta_c = mu_c - mu_before_wn3
+                wn3_w_applied = wn3_w
+                wn3_bias_applied_c = wn3_bias_c
+            post_wn3_ar1_shift_c = (
+                self._compute_post_wn3_ar1_shift_c(
+                    station=station,
+                    polarity=event.polarity,
+                    event_local_date=event.local_date,
+                    decision_time=decision_time,
+                    recent_bias_obs=eff_recent_bias,
+                    base_bias_c=bias_c,
+                    wn3_bias_c=wn3_bias_applied_c,
+                    wn3_weight=wn3_w_applied,
+                    strict_temporal=strict_temporal,
+                )
+                if post_wn3_ar1_active
+                else 0.0
             )
             wn3_dtr_spread_shift_c = self._compute_wn3_lowest_dtr_spread_shift_c(
                 station=station,
@@ -3462,6 +3551,26 @@ class EnsembleProbabilityEngine:
             )
             mu_c = mu_c + post_wn3_ar1_shift_c + wn3_dtr_spread_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
+            if (
+                self.enable_wn3_tail_guard
+                and wn3_w_applied > 0.0
+                and event.polarity.value.upper() in self.wn3_tail_guard_polarities
+            ):
+                _, wn3_guard_spread_c = extract_wn3_gee_dtr_and_spread_c(
+                    ensemble,
+                    event.local_date,
+                    station.timezone,
+                    event.polarity,
+                    decision_time_utc=decision_time,
+                )
+                if (
+                    wn3_guard_spread_c is not None
+                    and math.isfinite(wn3_guard_spread_c)
+                    and wn3_guard_spread_c > 0.0
+                ):
+                    wn3_guard_sigma_c = self.wn3_tail_guard_tau * (wn3_guard_spread_c / 2.5631031310892007)
+                    if wn3_guard_sigma_c > sigma_c:
+                        sigma_c = wn3_guard_sigma_c
 
             bounds_c = [
                 bucket_effective_bounds_c(b, remark_tenths_enabled=event.remark_tenths_enabled)

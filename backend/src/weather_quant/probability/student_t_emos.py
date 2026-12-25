@@ -2116,6 +2116,7 @@ def compute_external_mos_posterior(
     enable_intl_taf_anchor: bool = False,
     taf_bias_c: float = 0.0,
     us_lowest_lamp_unc_c: float | None = None,
+    skip_us_daytime_anchors: bool = False,
 ) -> tuple[float, float]:
     """Blend external $0 MOS/TAF/LAMP anchors and contract sigma_c smoothly on agreement.
 
@@ -2151,10 +2152,12 @@ def compute_external_mos_posterior(
         reg_u = (region or "").strip().upper()
         prefix_list_v46: list[tuple[str, ...]] = []
         if reg_u == "US":
-            prefix_list_v46.append(nbm_candidates)
+            if not (skip_us_daytime_anchors and polarity == Polarity.HIGHEST):
+                prefix_list_v46.append(nbm_candidates)
             if hours_to_close is None or float(hours_to_close) <= 30.0:
                 prefix_list_v46.append(("lamp",))
-            prefix_list_v46.append(("nws_point",))
+            if not (skip_us_daytime_anchors and polarity == Polarity.HIGHEST):
+                prefix_list_v46.append(("nws_point",))
             if not enable_intl_taf_anchor or polarity == Polarity.HIGHEST:
                 prefix_list_v46.append(("taf",))
             elif polarity == Polarity.LOWEST and has_dated_day_meta:

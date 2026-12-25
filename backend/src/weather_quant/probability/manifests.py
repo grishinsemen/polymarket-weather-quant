@@ -250,13 +250,36 @@ V4_6_2B_AICON_WN3_C2_OPT_IN_OVERRIDES: dict[str, Any] = {
     **V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES,
     "wn3_gee_weight": 0.62,
     "enable_post_wn3_ar1": True,
-    "post_wn3_ar1_phi_by_polarity": {"HIGHEST": 0.04, "LOWEST": 0.18},
+    "post_wn3_ar1_phi_by_polarity": {"HIGHEST": 0.0, "LOWEST": 0.18},
     "post_wn3_ar1_clip_c": 1.5,
     "enable_wn3_lowest_dtr_spread_corrector": True,
     "wn3_lowest_dtr_spread_lambda_station": 30.0,
     "wn3_lowest_dtr_spread_lambda_prior": 200.0,
     "wn3_lowest_dtr_spread_min_global_obs": 30,
     "wn3_lowest_dtr_spread_clip_c": 1.5,
+}
+
+V5_BETA1_OPT_IN_OVERRIDES: dict[str, Any] = {
+    **V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES,
+    # 1. C2_LOWEST: keep HIGHEST at exact LIVE 0.50 (Markowitz w*=0.494); upgrade LOWEST to 0.62 + AR(1) + EB DTR+spread
+    "wn3_gee_weight": 0.50,
+    "wn3_gee_weights": {"HIGHEST": 0.50, "LOWEST": 0.62},
+    "enable_post_wn3_ar1": True,
+    "post_wn3_ar1_phi_by_polarity": {"HIGHEST": 0.0, "LOWEST": 0.18},
+    "post_wn3_ar1_clip_c": 1.5,
+    "enable_wn3_lowest_dtr_spread_corrector": True,
+    "wn3_lowest_dtr_spread_lambda_station": 30.0,
+    "wn3_lowest_dtr_spread_lambda_prior": 200.0,
+    "wn3_lowest_dtr_spread_min_global_obs": 30,
+    "wn3_lowest_dtr_spread_clip_c": 1.5,
+    "wn3_c2_dtr_warmstart_path": "data/models/gee_wn3_0p05deg_dtr_c2_warmstart_2026-12-22.json",
+    # 2. One-sided WN3 Tail-Guard on HIGHEST ONLY (strictly sigma >= sigma_M0, zero compression, 0-diff on missing p10/p90)
+    "enable_wn3_tail_guard": True,
+    "wn3_tail_guard_tau": 0.75,
+    "wn3_tail_guard_polarities": ["HIGHEST"],
+    # 3. US Midnight Cold-Front Anchor Guard (pk < 6h local & daytime drop >= 2.0C -> skip daytime-only NBP/NBM/NWS, keep LAMP)
+    "enable_us_midnight_cold_front_anchor_guard": True,
+    "us_midnight_cold_front_min_excess_c": 2.0,
 }
 
 V4_6_3A_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
@@ -404,7 +427,9 @@ def v4_6_2b_aicon_wn3_c2_model_manifest(
 
     Zero-RPC center-mu upgrade on top of ``emos-phys-ai-v4.6.2b+aicon+wn3`` (sigma M0 untouched, tau=1.00):
     1. Flat ``wn3_gee_weight=0.62`` (captures >100% of 4-segment causal gain with 1 parameter).
-    2. Strictly causal post-WN3 ``AR(1)`` (``HIGHEST=0.04``, ``LOWEST=0.18``, replaces pre-WN3 AR1).
+    2. Strictly causal post-WN3 ``AR(1)`` on ``LOWEST`` ONLY when WN3 applies (``HIGHEST=0.0``, ``LOWEST=0.18``);
+       preserves legacy ``use_tsemos_ar1`` (``EU_HIGHEST=0.12``) on ``HIGHEST`` and on ``NO_WN3`` fallback ticks
+       for strict 0-diff when WN3 is unavailable.
     3. Strictly causal Hierarchical Empirical-Bayes Ridge on WN3 ``(DTR, spread)`` for ``LOWEST ONLY``
        (``lambda_station=30``, ``lambda_prior=200``, clean 0-diff fallback when DTR/spread absent).
     All 3 center shifts propagate through ``post_blend_shift_c`` into Intraday Layer 3 (Lesson C-1).
@@ -420,10 +445,46 @@ def v4_6_2b_aicon_wn3_c2_model_manifest(
         model_type=base_model.model_type if base_model is not None else "emos_student_t",
         description=(
             "V4.6.2b + AICON + WN3 + C2 Zero-RPC Center-Mu (opt-in): flat 0.62 WN3 weight + "
-            "post-WN3 AR(1) (HI 0.04 / LO 0.18) + Hierarchical EB DTR+spread corrector on LOWEST ONLY, "
-            "sigma untouched (tau=1.00), Lesson C-1 intraday continuity preserved"
+            "post-WN3 AR(1) on LOWEST when WN3 applies (legacy EU_HIGHEST AR1 & NO_WN3 0-diff preserved) + "
+            "Hierarchical EB DTR+spread corrector on LOWEST ONLY, sigma untouched (tau=1.00), Lesson C-1 preserved"
         ),
         feature_schema_hash="emos-phys-ai-v4.6.2b+aicon+wn3+c2-20261225",
+        config_json=cfg,
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
+def v5_beta1_model_manifest(
+    base_model: ModelVersionRecord | None = None,
+    *,
+    created_at_utc: datetime | None = None,
+) -> ModelVersionRecord:
+    """Return the opt-in ``emos-phys-ai-v5-beta1`` experimental prototype manifest (inactive by default; LIVE untouched).
+
+    Combines 3 independently verified zero-new-RPC upgrades on top of LIVE ``emos-phys-ai-v4.6.2b+aicon+wn3``
+    (sharing the untouched LIVE ``gee_wn3_0p05deg_warmstart_2026-12-22.json``):
+    1. ``C2_LOWEST``: keeps ``HIGHEST`` WN3 weight at exact LIVE ``0.50``; upgrades ``LOWEST`` to ``0.62`` +
+       post-WN3 ``AR(1)=0.18`` + Hierarchical EB Ridge on ``(DTR, spread)`` via isolated sidecar warmstart.
+    2. One-sided ``WN3 Tail-Guard`` on ``HIGHEST ONLY``: ``sigma = max(sigma_M0, 0.75 * wn3_std)``
+       (zero compression below M0, clean 0-diff fallback when ``p10/p90`` absent/NaN).
+    3. ``US Midnight Cold-Front Anchor Guard``: on ``US HIGHEST`` when ensemble peaks ``< 06:00`` local with
+       daytime (``09..18``) drop ``>= 2.0 C``, drops daytime-only ``NBP/NBM/NWS`` anchors while keeping 24h ``LAMP``.
+    """
+    base_cfg = (
+        deepcopy(base_model.config_json)
+        if (base_model is not None and base_model.config_json)
+        else deepcopy(V4_6_2B_CANONICAL_CONFIG)
+    )
+    cfg = {**base_cfg, **V5_BETA1_OPT_IN_OVERRIDES}
+    return ModelVersionRecord(
+        model_version="emos-phys-ai-v5-beta1",
+        model_type=base_model.model_type if base_model is not None else "emos_student_t",
+        description=(
+            "V5-Beta1 Prototype (opt-in): LIVE aicon+wn3 (HI 0.50) + C2_LOWEST (0.62/AR1/EB DTR+spread via isolated sidecar) "
+            "+ One-Sided WN3 Tail-Guard on HIGHEST (tau=0.75, sigma>=M0) + US Midnight Cold-Front Anchor Guard"
+        ),
+        feature_schema_hash="emos-phys-ai-v5-beta1-20261226",
         config_json=cfg,
         is_active=False,
         created_at_utc=created_at_utc or datetime.now(timezone.utc),
@@ -444,6 +505,9 @@ def builtin_opt_in_model_manifest(
     if model_version == "emos-phys-ai-v4.6.2b+aicon+wn3+c2":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_2b_aicon_wn3_c2_model_manifest(base_model=base)
+    if model_version == "emos-phys-ai-v5-beta1":
+        base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
+        return v5_beta1_model_manifest(base_model=base)
     if model_version == "emos-phys-ai-v4.6.3a":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_3a_model_manifest(base_model=base)

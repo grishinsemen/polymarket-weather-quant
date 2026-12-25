@@ -23,12 +23,14 @@ from weather_quant.probability.manifests import (
     V4_6_2B_WN3_OPT_IN_OVERRIDES,
     V4_6_3A_OPT_IN_OVERRIDES,
     V4_6_3A_WN3_OPT_IN_OVERRIDES,
+    V5_BETA1_OPT_IN_OVERRIDES,
     builtin_opt_in_model_manifest,
     v4_6_2b_aicon_wn3_c2_model_manifest,
     v4_6_2b_aicon_wn3_model_manifest,
     v4_6_2b_wn3_model_manifest,
     v4_6_3a_model_manifest,
     v4_6_3a_wn3_model_manifest,
+    v5_beta1_model_manifest,
 )
 
 __all__ = [
@@ -40,6 +42,7 @@ __all__ = [
     "V4_6_2B_WN3_OPT_IN_OVERRIDES",
     "V4_6_3A_OPT_IN_OVERRIDES",
     "V4_6_3A_WN3_OPT_IN_OVERRIDES",
+    "V5_BETA1_OPT_IN_OVERRIDES",
     "DailyBiasObservation",
     "EnsembleFetcherPort",
     "EnsembleProbabilityEngine",
@@ -54,4 +57,5 @@ __all__ = [
     "v4_6_2b_wn3_model_manifest",
     "v4_6_3a_model_manifest",
     "v4_6_3a_wn3_model_manifest",
+    "v5_beta1_model_manifest",
 ]

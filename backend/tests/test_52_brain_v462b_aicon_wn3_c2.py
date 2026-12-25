@@ -244,7 +244,7 @@ def test_c2_manifest_defaults_and_opt_in_resolution() -> None:
     # C2 enables the 3 Zero-RPC center-mu modules and leaves sigma untouched
     assert m_c2.config_json["wn3_gee_weight"] == pytest.approx(0.62)
     assert m_c2.config_json["enable_post_wn3_ar1"] is True
-    assert m_c2.config_json["post_wn3_ar1_phi_by_polarity"] == {"HIGHEST": 0.04, "LOWEST": 0.18}
+    assert m_c2.config_json["post_wn3_ar1_phi_by_polarity"] == {"HIGHEST": 0.0, "LOWEST": 0.18}
     assert m_c2.config_json["enable_wn3_lowest_dtr_spread_corrector"] is True
     assert m_c2.config_json["student_t_df"] == pytest.approx(m_aicon.config_json["student_t_df"])
     assert m_c2.config_json["regional_family_het_var"] == m_aicon.config_json["regional_family_het_var"]
@@ -493,3 +493,81 @@ def test_c2_strict_causality_and_bayesian_shrinkage_on_cold_station() -> None:
         wn3_weight=0.62,
     )
     assert shift_with_future == pytest.approx(shift_cold, abs=1e-12)
+
+
+def test_c2_no_wn3_fallback_is_bitwise_zero_diff_and_preserves_eu_highest_ar1() -> None:
+    """When WN3 is absent, +c2 must be bitwise 0-diff vs aicon+wn3 on both EU_HIGHEST and LOWEST.
+
+    On EU_HIGHEST with WN3 present, legacy EU_HIGHEST AR(1) (0.12) must remain active (not replaced by 0.04).
+    """
+    day_d = date(2026, 12, 23)
+    now_u = datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
+    clk = VirtualClock(now_u)
+    recent_lo, global_lo = _build_synthetic_lowest_history(day_d, prev_day_err_c=-3.0)
+
+    cfg_base = {
+        **v4_6_2b_aicon_wn3_model_manifest().config_json,
+        "warmstart_bias_path": None,
+        "enable_layer0_warmstart": False,
+        "wn3_gee_warmstart_path": None,
+    }
+    cfg_c2 = {
+        **v4_6_2b_aicon_wn3_c2_model_manifest().config_json,
+        "warmstart_bias_path": None,
+        "enable_layer0_warmstart": False,
+        "wn3_gee_warmstart_path": None,
+    }
+    eng_base = EnsembleProbabilityEngine.from_model_config(cfg_base)
+    eng_c2 = EnsembleProbabilityEngine.from_model_config(cfg_c2)
+
+    # 1. LOWEST without WN3 -> bitwise 0-diff (legacy LOWEST AR1=0.18 preserved)
+    st_lo = _station("RJTT", "JP", "Asia/Tokyo")
+    ev_lo = _make_event(st_lo, day_d, Polarity.LOWEST)
+    ens_lo_no_wn3 = _make_ensemble(ev_lo, wn3_payload=None)
+    p_base_lo = eng_base.compute_probabilities(
+        st_lo, ev_lo, ens_lo_no_wn3, recent_bias_obs=recent_lo, global_bias_obs=global_lo, clock=clk
+    )
+    p_c2_lo = eng_c2.compute_probabilities(
+        st_lo, ev_lo, ens_lo_no_wn3, recent_bias_obs=recent_lo, global_bias_obs=global_lo, clock=clk
+    )
+    assert [b.fair_probability for b in p_c2_lo.buckets] == [b.fair_probability for b in p_base_lo.buckets]
+
+    # 2. EU_HIGHEST without WN3 -> bitwise 0-diff (legacy EU_HIGHEST AR1=0.12 preserved)
+    st_eu = Station(
+        icao="EDDM",
+        name="Munich",
+        city="Munich",
+        country="DE",
+        lat=48.3538,
+        lon=11.7861,
+        elevation_m=453.0,
+        timezone="Europe/Berlin",
+    )
+    ev_eu = _make_event(st_eu, day_d, Polarity.HIGHEST)
+    recent_eu = [o.model_copy(update={"station_icao": "EDDM"}) for o in recent_lo]
+    global_eu = [o.model_copy(update={"station_icao": "EDDM"}) if o.station_icao == "RJTT" else o for o in global_lo]
+    ens_eu_no_wn3 = _make_ensemble(ev_eu, wn3_payload=None, trough_c=2.0, peak_c=8.0)
+    p_base_eu = eng_base.compute_probabilities(
+        st_eu, ev_eu, ens_eu_no_wn3, recent_bias_obs=recent_eu, global_bias_obs=global_eu, clock=clk
+    )
+    p_c2_eu = eng_c2.compute_probabilities(
+        st_eu, ev_eu, ens_eu_no_wn3, recent_bias_obs=recent_eu, global_bias_obs=global_eu, clock=clk
+    )
+    assert [b.fair_probability for b in p_c2_eu.buckets] == [b.fair_probability for b in p_base_eu.buckets]
+
+    # 3. EU_HIGHEST with WN3 present: with wn3_gee_weight aligned to 0.50, +c2 is bitwise 0-diff vs aicon+wn3
+    #    (proving legacy EU_HIGHEST AR1=0.12 is preserved and HIGHEST post-WN3 AR1 is inactive).
+    ens_eu_wn3 = _make_ensemble(
+        ev_eu,
+        wn3_payload=_wn3_daily_payload(day_d, tmax_mean=9.0, tmin_mean=1.0, tmin_p10=0.0, tmin_p90=2.0),
+        trough_c=2.0,
+        peak_c=8.0,
+    )
+    eng_c2_w50 = EnsembleProbabilityEngine.from_model_config({**cfg_c2, "wn3_gee_weight": 0.50})
+    p_base_eu_w = eng_base.compute_probabilities(
+        st_eu, ev_eu, ens_eu_wn3, recent_bias_obs=recent_eu, global_bias_obs=global_eu, clock=clk
+    )
+    p_c2_eu_w50 = eng_c2_w50.compute_probabilities(
+        st_eu, ev_eu, ens_eu_wn3, recent_bias_obs=recent_eu, global_bias_obs=global_eu, clock=clk
+    )
+    assert [b.fair_probability for b in p_c2_eu_w50.buckets] == [b.fair_probability for b in p_base_eu_w.buckets]
