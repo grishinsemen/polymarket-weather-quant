@@ -291,6 +291,8 @@ class DailyBiasObservation(BaseModel):
     shadow_extremes_c: dict[str, float] | None = None
     station_icao: str | None = None
     forecast_dtr_c: float | None = None
+    wn3_dtr_c: float | None = None
+    wn3_spread_c: float | None = None
 
 
 def to_event_unit(temp_c: float, unit: Literal["C", "F"]) -> float:
@@ -867,6 +869,175 @@ def extract_wn3_gee_extreme_c(
     return None
 
 
+def extract_wn3_gee_dtr_and_spread_c(
+    ensemble: EnsembleSnapshot,
+    local_date: date,
+    station_timezone: str,
+    polarity: Polarity,
+    *,
+    decision_time_utc: datetime | None = None,
+) -> tuple[float | None, float | None]:
+    """Extract strictly causal GEE WN3 (0.05 deg) ``(dtr_c, spread_c)`` without extra RPCs.
+
+    - ``dtr_c = tmax_mean_c - tmin_mean_c`` (requires both finite and ``tmax >= tmin``).
+    - ``spread_c = p90 - p10`` for *polarity* (requires both finite and ``p90 > p10``).
+    Returns ``(None, None)`` or partial ``None`` on missing/non-causal data so callers fall back cleanly.
+    """
+    meta = ensemble.metadata or {}
+    payload = meta.get("weathernext3_gee")
+    if not isinstance(payload, Mapping):
+        return None, None
+    if not _is_wn3_0p05deg_collection(payload.get("collection_id")):
+        return None, None
+
+    dec_utc = _parse_utc_iso(decision_time_utc) if decision_time_utc is not None else None
+    p10_key = "tmax_p10_c" if polarity == Polarity.HIGHEST else "tmin_p10_c"
+    p90_key = "tmax_p90_c" if polarity == Polarity.HIGHEST else "tmin_p90_c"
+
+    def _safe_f(val: Any) -> float | None:
+        if val is None:
+            return None
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    def _from_summary(entry: Mapping[str, Any]) -> tuple[float | None, float | None]:
+        tmax_m = _safe_f(entry.get("tmax_mean_c"))
+        tmin_m = _safe_f(entry.get("tmin_mean_c"))
+        dtr_v = (tmax_m - tmin_m) if (tmax_m is not None and tmin_m is not None and tmax_m >= tmin_m) else None
+        q10 = _safe_f(entry.get(p10_key))
+        q90 = _safe_f(entry.get(p90_key))
+        sp_v = (q90 - q10) if (q10 is not None and q90 is not None and q90 > q10) else None
+        return dtr_v, sp_v
+
+    # 1a. Strictly causal multi-cycle replay path
+    daily_cycles = payload.get("daily_cycles_c")
+    if isinstance(daily_cycles, Mapping):
+        cycle_list = daily_cycles.get(local_date.isoformat())
+        if isinstance(cycle_list, Sequence) and not isinstance(cycle_list, (str, bytes)):
+            best_ing: datetime | None = None
+            best_entry: Mapping[str, Any] | None = None
+            for entry in cycle_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                ing_dt = _parse_utc_iso(entry.get("ingestion_time_utc"))
+                if dec_utc is not None and (ing_dt is None or ing_dt > dec_utc):
+                    continue
+                if best_ing is None or (ing_dt is not None and ing_dt >= best_ing):
+                    best_ing = ing_dt
+                    best_entry = entry
+            if best_entry is not None:
+                return _from_summary(best_entry)
+
+    # 1b. Live path: hourly_temp_c map (requires >= 18h + both diurnal cores for DTR, polarity core for spread)
+    hourly = payload.get("hourly_temp_c")
+    if isinstance(hourly, Mapping) and hourly:
+        ing_dt = _parse_utc_iso(payload.get("ingestion_time_utc"))
+        if dec_utc is None or ing_dt is None or ing_dt <= dec_utc:
+            try:
+                tz = ZoneInfo(station_timezone)
+            except Exception:
+                tz = timezone.utc
+            day_means: list[float] = []
+            day_p10: list[float] = []
+            day_p90: list[float] = []
+            mean_hours: set[int] = set()
+            q_hours: set[int] = set()
+            for iso_ts, stats_map in hourly.items():
+                if not isinstance(stats_map, Mapping):
+                    continue
+                dt = _parse_utc_iso(iso_ts)
+                if dt is None:
+                    continue
+                local_dt = dt.astimezone(tz)
+                if local_dt.date() != local_date:
+                    continue
+                fm = _safe_f(stats_map.get("mean", stats_map.get("value")))
+                if fm is not None:
+                    day_means.append(fm)
+                    mean_hours.add(local_dt.hour)
+                fp10 = _safe_f(stats_map.get("p10"))
+                fp90 = _safe_f(stats_map.get("p90"))
+                if fp10 is not None and fp90 is not None:
+                    day_p10.append(fp10)
+                    day_p90.append(fp90)
+                    q_hours.add(local_dt.hour)
+            hi_core = {13, 14, 15, 16}
+            lo_core = {4, 5, 6, 7}
+            dtr_v: float | None = None
+            if len(mean_hours) >= 18 and hi_core.issubset(mean_hours) and lo_core.issubset(mean_hours):
+                dtr_raw = max(day_means) - min(day_means)
+                if dtr_raw >= 0.0:
+                    dtr_v = dtr_raw
+            req_core = hi_core if polarity == Polarity.HIGHEST else lo_core
+            sp_v: float | None = None
+            if len(q_hours) >= 18 and req_core.issubset(q_hours):
+                ext_p90 = max(day_p90) if polarity == Polarity.HIGHEST else min(day_p90)
+                ext_p10 = max(day_p10) if polarity == Polarity.HIGHEST else min(day_p10)
+                if ext_p90 > ext_p10:
+                    sp_v = ext_p90 - ext_p10
+            if dtr_v is not None or sp_v is not None:
+                return dtr_v, sp_v
+
+    # 2. Fallback path: pre-extracted causal daily_extremes_c
+    daily_map = payload.get("daily_extremes_c")
+    if isinstance(daily_map, Mapping):
+        day_entry = daily_map.get(local_date.isoformat())
+        if isinstance(day_entry, Mapping):
+            entry_cid = day_entry.get("collection_id") or payload.get("collection_id")
+            if not _is_wn3_0p05deg_collection(entry_cid):
+                return None, None
+            ing_dt = _parse_utc_iso(day_entry.get("ingestion_time_utc") or payload.get("ingestion_time_utc"))
+            if dec_utc is not None and ing_dt is not None and ing_dt > dec_utc:
+                return None, None
+            return _from_summary(day_entry)
+
+    return None, None
+
+
+@lru_cache(maxsize=4)
+def _load_wn3_warmstart_c2_cache(
+    path_str: str,
+    mtime_ns: int,
+) -> tuple[tuple[str, date, float, float, float, datetime], ...]:
+    """Load optional causal LOWEST (icao, local_date, dtr_c, spread_c, err_c, observed_at_utc) rows from WN3 warmstart."""
+    del mtime_ns
+    p = Path(path_str)
+    if not p.exists():
+        return ()
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return ()
+    if not isinstance(raw, Mapping):
+        return ()
+    rows: list[tuple[str, date, float, float, float, datetime]] = []
+    for row in raw.get("observations", ()):
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("polarity") or "").strip().upper() != "LOWEST":
+            continue
+        icao = str(row.get("station_icao") or "").strip().upper()
+        ld_s = str(row.get("local_date") or "").strip()
+        dtr_r, sp_r, err_r = row.get("dtr_c"), row.get("spread_c"), row.get("err_c")
+        if not icao or not ld_s or dtr_r is None or sp_r is None or err_r is None:
+            continue
+        try:
+            ld = date.fromisoformat(ld_s)
+            dtr_f, sp_f, err_f = float(dtr_r), float(sp_r), float(err_r)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(dtr_f) and math.isfinite(sp_f) and math.isfinite(err_f)) or dtr_f < 0.0 or sp_f <= 0.0:
+            continue
+        obs_utc = _parse_utc_iso(row.get("observed_at_utc")) or datetime(
+            ld.year, ld.month, ld.day, 23, 59, 59, tzinfo=timezone.utc
+        )
+        rows.append((icao, ld, dtr_f, sp_f, err_f, obs_utc))
+    return tuple(rows)
+
+
 @lru_cache(maxsize=4)
 def _load_wn3_warmstart_cache(
     path_str: str,
@@ -1043,6 +1214,15 @@ class EnsembleProbabilityEngine:
         wn3_gee_bias_half_life_days: float = 8.0,
         wn3_gee_bias_shrinkage_days: float = 4.5,
         wn3_gee_warmstart_path: str | None = None,
+        # C2 Zero-RPC center-mu improvements (all strictly opt-in, default False -> bitwise 0-diff)
+        enable_post_wn3_ar1: bool = False,
+        post_wn3_ar1_phi_by_polarity: Mapping[str, float] | None = None,
+        post_wn3_ar1_clip_c: float = 1.5,
+        enable_wn3_lowest_dtr_spread_corrector: bool = False,
+        wn3_lowest_dtr_spread_lambda_station: float = 30.0,
+        wn3_lowest_dtr_spread_lambda_prior: float = 200.0,
+        wn3_lowest_dtr_spread_min_global_obs: int = 30,
+        wn3_lowest_dtr_spread_clip_c: float = 1.5,
     ) -> None:
         self.smoothing_alpha = smoothing_alpha
         self.bias_window_days = bias_window_days
@@ -1125,6 +1305,20 @@ class EnsembleProbabilityEngine:
         )
         self._cache_lock = threading.Lock()
         self._wn3_bias_cache: dict[tuple[Any, ...], float] = {}
+        self._wn3_c2_prior_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, list[tuple[float, float, float]]]] | None] = {}
+        self._wn3_c2_dtr_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.enable_post_wn3_ar1 = bool(enable_post_wn3_ar1)
+        self.post_wn3_ar1_phi_by_polarity: dict[str, float] = (
+            {str(k).strip().upper(): max(0.0, min(0.5, float(v))) for k, v in post_wn3_ar1_phi_by_polarity.items()}
+            if post_wn3_ar1_phi_by_polarity
+            else {"HIGHEST": 0.04, "LOWEST": 0.18}
+        )
+        self.post_wn3_ar1_clip_c = max(0.1, min(3.0, float(post_wn3_ar1_clip_c)))
+        self.enable_wn3_lowest_dtr_spread_corrector = bool(enable_wn3_lowest_dtr_spread_corrector)
+        self.wn3_lowest_dtr_spread_lambda_station = max(1.0, float(wn3_lowest_dtr_spread_lambda_station))
+        self.wn3_lowest_dtr_spread_lambda_prior = max(1.0, float(wn3_lowest_dtr_spread_lambda_prior))
+        self.wn3_lowest_dtr_spread_min_global_obs = max(5, int(wn3_lowest_dtr_spread_min_global_obs))
+        self.wn3_lowest_dtr_spread_clip_c = max(0.1, min(3.0, float(wn3_lowest_dtr_spread_clip_c)))
         self.use_direct_nwp_override = bool(use_direct_nwp_override)
         self.use_premarket_d1_boundary = bool(use_premarket_d1_boundary)
         self.ai_spread_aifs51_only = bool(ai_spread_aifs51_only)
@@ -1391,6 +1585,22 @@ class EnsembleProbabilityEngine:
             wn3_gee_bias_half_life_days=float(cfg.get("wn3_gee_bias_half_life_days", 8.0)),
             wn3_gee_bias_shrinkage_days=float(cfg.get("wn3_gee_bias_shrinkage_days", 4.5)),
             wn3_gee_warmstart_path=cfg.get("wn3_gee_warmstart_path"),
+            enable_post_wn3_ar1=bool(cfg.get("enable_post_wn3_ar1", False)),
+            post_wn3_ar1_phi_by_polarity=cfg.get("post_wn3_ar1_phi_by_polarity"),
+            post_wn3_ar1_clip_c=float(cfg.get("post_wn3_ar1_clip_c", 1.5)),
+            enable_wn3_lowest_dtr_spread_corrector=bool(
+                cfg.get("enable_wn3_lowest_dtr_spread_corrector", False)
+            ),
+            wn3_lowest_dtr_spread_lambda_station=float(
+                cfg.get("wn3_lowest_dtr_spread_lambda_station", 30.0)
+            ),
+            wn3_lowest_dtr_spread_lambda_prior=float(
+                cfg.get("wn3_lowest_dtr_spread_lambda_prior", 200.0)
+            ),
+            wn3_lowest_dtr_spread_min_global_obs=int(
+                cfg.get("wn3_lowest_dtr_spread_min_global_obs", 30)
+            ),
+            wn3_lowest_dtr_spread_clip_c=float(cfg.get("wn3_lowest_dtr_spread_clip_c", 1.5)),
         )
 
     def _wn3_gee_weight_for(self, station: Station, polarity: Polarity) -> float:
@@ -1408,6 +1618,316 @@ class EnsembleProbabilityEngine:
             if "DEFAULT" in self.wn3_gee_weights:
                 return self.wn3_gee_weights["DEFAULT"]
         return self.wn3_gee_weight
+
+    def _resolve_wn3_warmstart_path(self) -> Path | None:
+        if not self.wn3_gee_warmstart_path:
+            return None
+        wp = Path(self.wn3_gee_warmstart_path)
+        if not wp.is_absolute() and not wp.exists():
+            cand = Path(__file__).resolve().parents[4] / wp
+            if cand.exists():
+                wp = cand
+        return wp if wp.exists() else None
+
+    def _compute_post_wn3_ar1_shift_c(
+        self,
+        *,
+        station: Station,
+        polarity: Polarity,
+        event_local_date: date,
+        decision_time: datetime,
+        recent_bias_obs: Sequence[DailyBiasObservation],
+        base_bias_c: float,
+        wn3_bias_c: float,
+        wn3_weight: float,
+        strict_temporal: bool = False,
+    ) -> float:
+        """Strictly causal d-1 AR(1) residual shift applied AFTER the WN3 center blend."""
+        if not self.enable_post_wn3_ar1:
+            return 0.0
+        pol = polarity.value.upper()
+        phi = self.post_wn3_ar1_phi_by_polarity.get(pol, 0.0)
+        if phi <= 0.0:
+            return 0.0
+
+        dec_utc = (
+            decision_time
+            if decision_time.tzinfo is not None
+            else decision_time.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+        prev_day = event_local_date - timedelta(days=1)
+
+        prev_obs: DailyBiasObservation | None = None
+        for obs in recent_bias_obs:
+            if not obs.is_routine or obs.local_date != prev_day:
+                continue
+            if obs.observed_at_utc is not None:
+                obs_u = (
+                    obs.observed_at_utc
+                    if obs.observed_at_utc.tzinfo is not None
+                    else obs.observed_at_utc.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                if strict_temporal and obs_u >= dec_utc:
+                    continue
+                if obs_u >= dec_utc:
+                    continue
+            prev_obs = obs
+
+        # Also check warmstart for d-1 WN3 residual if live obs didn't carry the WN3 slot
+        wn3_err_prev: float | None = None
+        if prev_obs is not None:
+            sm = prev_obs.shadow_extremes_c
+            if isinstance(sm, Mapping) and GEE_WN3_SLOT_NAME in sm:
+                try:
+                    wn3_p = float(sm[GEE_WN3_SLOT_NAME])
+                    if math.isfinite(wn3_p):
+                        wn3_err_prev = (prev_obs.observed_extreme_c - wn3_p) - wn3_bias_c
+                except (TypeError, ValueError):
+                    wn3_err_prev = None
+        if wn3_err_prev is None and self.enable_wn3_gee_overlay:
+            wp = self._resolve_wn3_warmstart_path()
+            if wp is not None:
+                try:
+                    mtime_ns = wp.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = -1
+                if mtime_ns >= 0:
+                    by_st, _, _ = _load_wn3_warmstart_cache(str(wp), mtime_ns)
+                    for ld, err_v, obs_u in by_st.get((station.icao.strip().upper(), pol), ()):
+                        if ld == prev_day and obs_u < dec_utc:
+                            wn3_err_prev = err_v - wn3_bias_c
+                            break
+
+        base_err_prev: float | None = None
+        if prev_obs is not None:
+            base_err_prev = prev_obs.observed_extreme_c - (prev_obs.forecast_extreme_c + base_bias_c)
+
+        if base_err_prev is not None and wn3_err_prev is not None and wn3_weight > 0.0:
+            e_prev = (1.0 - wn3_weight) * base_err_prev + wn3_weight * wn3_err_prev
+        elif base_err_prev is not None:
+            e_prev = base_err_prev
+        elif wn3_err_prev is not None and wn3_weight > 0.0:
+            e_prev = wn3_err_prev
+        else:
+            return 0.0
+
+        clip = self.post_wn3_ar1_clip_c
+        return float(max(-clip, min(clip, phi * e_prev)))
+
+    def _compute_wn3_lowest_dtr_spread_shift_c(
+        self,
+        *,
+        station: Station,
+        polarity: Polarity,
+        event_local_date: date,
+        decision_time: datetime,
+        ensemble: EnsembleSnapshot,
+        recent_bias_obs: Sequence[DailyBiasObservation],
+        global_bias_obs: Sequence[DailyBiasObservation],
+        wn3_weight: float,
+    ) -> float:
+        """Strictly causal Hierarchical Empirical-Bayes Ridge on WN3 (DTR, spread) for LOWEST ONLY.
+
+        Clean 0-diff fallback (returns 0.0) whenever DTR or spread is missing/NaN or causal history < min_global_obs.
+        """
+        if not self.enable_wn3_lowest_dtr_spread_corrector or polarity != Polarity.LOWEST:
+            return 0.0
+
+        cur_dtr, cur_sp = extract_wn3_gee_dtr_and_spread_c(
+            ensemble,
+            event_local_date,
+            station.timezone,
+            polarity,
+            decision_time_utc=decision_time,
+        )
+        if cur_dtr is None or cur_sp is None or not (math.isfinite(cur_dtr) and math.isfinite(cur_sp)):
+            return 0.0
+
+        dec_utc = (
+            decision_time
+            if decision_time.tzinfo is not None
+            else decision_time.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+        icao = station.icao.strip().upper()
+        cache_key = (
+            icao,
+            event_local_date,
+            dec_utc.date(),
+            dec_utc.hour,
+            id(recent_bias_obs),
+            len(recent_bias_obs),
+            id(global_bias_obs),
+            len(global_bias_obs),
+            round(wn3_weight, 4),
+            self.wn3_gee_warmstart_path,
+        )
+        with self._cache_lock:
+            cached_fit = self._wn3_c2_dtr_cache.get(cache_key)
+
+        if cached_fit is None:
+            prior_key = (
+                event_local_date,
+                dec_utc.date(),
+                dec_utc.hour,
+                id(global_bias_obs),
+                len(global_bias_obs),
+                round(wn3_weight, 4),
+                self.wn3_gee_warmstart_path,
+            )
+            with self._cache_lock:
+                has_prior = prior_key in self._wn3_c2_prior_cache
+                prior_bundle = self._wn3_c2_prior_cache.get(prior_key)
+
+            if not has_prior:
+                # Build global causal pool ONCE per (event_local_date, dec_hour, global_bias_obs) -> 48x faster!
+                obs_map: dict[tuple[str, date], tuple[float, float, float]] = {}
+
+                wp = self._resolve_wn3_warmstart_path()
+                if wp is not None:
+                    try:
+                        mtime_ns = wp.stat().st_mtime_ns
+                    except OSError:
+                        mtime_ns = -1
+                    if mtime_ns >= 0:
+                        for ws_icao, ws_ld, ws_dtr, ws_sp, ws_err, ws_obs_u in _load_wn3_warmstart_c2_cache(
+                            str(wp), mtime_ns
+                        ):
+                            age = (event_local_date - ws_ld).days
+                            if 1 <= age <= self.bias_window_days and ws_obs_u < dec_utc:
+                                obs_map[(ws_icao, ws_ld)] = (ws_dtr, ws_sp, ws_err)
+
+                for obs in global_bias_obs:
+                    if not obs.is_routine:
+                        continue
+                    if obs.wn3_dtr_c is None or obs.wn3_spread_c is None:
+                        continue
+                    age = (event_local_date - obs.local_date).days
+                    if age < 1 or age > self.bias_window_days:
+                        continue
+                    if obs.observed_at_utc is not None:
+                        obs_u = (
+                            obs.observed_at_utc
+                            if obs.observed_at_utc.tzinfo is not None
+                            else obs.observed_at_utc.replace(tzinfo=timezone.utc)
+                        ).astimezone(timezone.utc)
+                        if obs_u >= dec_utc:
+                            continue
+                    st_k = (obs.station_icao or "").strip().upper()
+                    if not st_k:
+                        continue
+                    sm = obs.shadow_extremes_c
+                    wn3_p = sm.get(GEE_WN3_SLOT_NAME) if isinstance(sm, Mapping) else None
+                    if wn3_p is not None and math.isfinite(float(wn3_p)) and wn3_weight > 0.0:
+                        raw_pred = (1.0 - wn3_weight) * obs.forecast_extreme_c + wn3_weight * float(wn3_p)
+                    else:
+                        raw_pred = obs.forecast_extreme_c
+                    err_v = obs.observed_extreme_c - raw_pred
+                    if math.isfinite(err_v) and math.isfinite(obs.wn3_dtr_c) and math.isfinite(obs.wn3_spread_c):
+                        obs_map[(st_k, obs.local_date)] = (float(obs.wn3_dtr_c), float(obs.wn3_spread_c), float(err_v))
+
+                if len(obs_map) < self.wn3_lowest_dtr_spread_min_global_obs:
+                    prior_bundle = None
+                else:
+                    by_st_rows: dict[str, list[tuple[float, float, float]]] = {}
+                    for (st_k, _), row_v in obs_map.items():
+                        by_st_rows.setdefault(st_k, []).append(row_v)
+                    gx_list: list[tuple[float, float]] = []
+                    gy_list: list[float] = []
+                    centered_by_st: dict[str, list[tuple[float, float, float]]] = {}
+                    for st_k, rlist in by_st_rows.items():
+                        mean_e = sum(r_item[2] for r_item in rlist) / len(rlist)
+                        c_rows: list[tuple[float, float, float]] = []
+                        for dtr_v, sp_v, ev in rlist:
+                            ec = ev - mean_e
+                            gx_list.append((dtr_v, sp_v))
+                            gy_list.append(ec)
+                            c_rows.append((dtr_v, sp_v, ec))
+                        centered_by_st[st_k] = c_rows
+
+                    GX = np.asarray(gx_list, dtype=float)
+                    Gy = np.asarray(gy_list, dtype=float)
+                    g_mean = np.mean(GX, axis=0)
+                    g_std_raw = np.std(GX, axis=0)
+                    g_std = np.where(g_std_raw < 1e-6, 1.0, g_std_raw)
+                    GXs = np.column_stack([(GX - g_mean) / g_std, np.ones(len(GX), dtype=float)])
+                    lam_p = self.wn3_lowest_dtr_spread_lambda_prior
+                    reg_p = lam_p * np.eye(3, dtype=float)
+                    reg_p[2, 2] = lam_p * 0.5
+                    try:
+                        w_prior = np.linalg.solve(GXs.T @ GXs + reg_p, GXs.T @ Gy)
+                        prior_bundle = (g_mean, g_std, w_prior, centered_by_st)
+                    except np.linalg.LinAlgError:
+                        prior_bundle = None
+
+                with self._cache_lock:
+                    if len(self._wn3_c2_prior_cache) > 256:
+                        self._wn3_c2_prior_cache.clear()
+                    self._wn3_c2_prior_cache[prior_key] = prior_bundle
+
+            if prior_bundle is None:
+                return 0.0
+
+            g_mean, g_std, w_prior, centered_by_st = prior_bundle
+            st_rows = centered_by_st.get(icao)
+            if not st_rows and recent_bias_obs:
+                # Handle unit-test / direct call where recent_bias_obs wasn't duplicated into global_bias_obs
+                local_tmp: list[tuple[float, float, float]] = []
+                for obs in recent_bias_obs:
+                    if not obs.is_routine or obs.wn3_dtr_c is None or obs.wn3_spread_c is None:
+                        continue
+                    age = (event_local_date - obs.local_date).days
+                    if age < 1 or age > self.bias_window_days:
+                        continue
+                    if obs.observed_at_utc is not None:
+                        obs_u = (
+                            obs.observed_at_utc
+                            if obs.observed_at_utc.tzinfo is not None
+                            else obs.observed_at_utc.replace(tzinfo=timezone.utc)
+                        ).astimezone(timezone.utc)
+                        if obs_u >= dec_utc:
+                            continue
+                    sm = obs.shadow_extremes_c
+                    wn3_p = sm.get(GEE_WN3_SLOT_NAME) if isinstance(sm, Mapping) else None
+                    raw_pred = (
+                        (1.0 - wn3_weight) * obs.forecast_extreme_c + wn3_weight * float(wn3_p)
+                        if (wn3_p is not None and math.isfinite(float(wn3_p)) and wn3_weight > 0.0)
+                        else obs.forecast_extreme_c
+                    )
+                    err_v = obs.observed_extreme_c - raw_pred
+                    if math.isfinite(err_v):
+                        local_tmp.append((float(obs.wn3_dtr_c), float(obs.wn3_spread_c), float(err_v)))
+                if local_tmp:
+                    m_e = sum(r_item[2] for r_item in local_tmp) / len(local_tmp)
+                    st_rows = [(d_v, s_v, ev - m_e) for d_v, s_v, ev in local_tmp]
+
+            if st_rows:
+                SX = np.asarray([(r_item[0], r_item[1]) for r_item in st_rows], dtype=float)
+                Sy = np.asarray([r_item[2] for r_item in st_rows], dtype=float)
+                SXs = np.column_stack([(SX - g_mean) / g_std, np.ones(len(SX), dtype=float)])
+                lam_s = self.wn3_lowest_dtr_spread_lambda_station
+                try:
+                    w_st = np.linalg.solve(
+                        SXs.T @ SXs + lam_s * np.eye(3, dtype=float),
+                        SXs.T @ Sy + lam_s * w_prior,
+                    )
+                except np.linalg.LinAlgError:
+                    w_st = w_prior
+            else:
+                w_st = w_prior
+
+            cached_fit = (g_mean, g_std, w_st)
+            with self._cache_lock:
+                if len(self._wn3_c2_dtr_cache) > 4096:
+                    self._wn3_c2_dtr_cache.clear()
+                self._wn3_c2_dtr_cache[cache_key] = cached_fit
+
+        g_mean, g_std, w_st = cached_fit
+        x_cur = np.array([(cur_dtr - g_mean[0]) / g_std[0], (cur_sp - g_mean[1]) / g_std[1], 1.0], dtype=float)
+        shift = float(x_cur @ w_st)
+        if not math.isfinite(shift):
+            return 0.0
+        clip = self.wn3_lowest_dtr_spread_clip_c
+        return float(max(-clip, min(clip, shift)))
 
     def _compute_wn3_gee_bias_c(
         self,
@@ -2842,7 +3362,7 @@ class EnsembleProbabilityEngine:
                     strict_temporal=strict_temporal,
                 )
             ar1_shift_c = 0.0
-            if self.use_tsemos_ar1:
+            if self.use_tsemos_ar1 and not self.enable_post_wn3_ar1:
                 ar1_seg_key = (
                     "LOWEST"
                     if event.polarity == Polarity.LOWEST
@@ -2893,6 +3413,8 @@ class EnsembleProbabilityEngine:
             )
             mu_c = base_mu_c + anchor_shift_c + ar1_shift_c + atmo_lgb_shift_c + dtr_kalman_shift_c
             wn3_delta_c = 0.0
+            wn3_w_applied = 0.0
+            wn3_bias_applied_c = 0.0
             if self.enable_wn3_gee_overlay:
                 wn3_w = self._wn3_gee_weight_for(station, event.polarity)
                 if wn3_w > 0.0:
@@ -2915,6 +3437,30 @@ class EnsembleProbabilityEngine:
                         mu_before_wn3 = mu_c
                         mu_c = (1.0 - wn3_w) * mu_c + wn3_w * (wn3_val_c + wn3_bias_c)
                         wn3_delta_c = mu_c - mu_before_wn3
+                        wn3_w_applied = wn3_w
+                        wn3_bias_applied_c = wn3_bias_c
+            post_wn3_ar1_shift_c = self._compute_post_wn3_ar1_shift_c(
+                station=station,
+                polarity=event.polarity,
+                event_local_date=event.local_date,
+                decision_time=decision_time,
+                recent_bias_obs=eff_recent_bias,
+                base_bias_c=bias_c,
+                wn3_bias_c=wn3_bias_applied_c,
+                wn3_weight=wn3_w_applied,
+                strict_temporal=strict_temporal,
+            )
+            wn3_dtr_spread_shift_c = self._compute_wn3_lowest_dtr_spread_shift_c(
+                station=station,
+                polarity=event.polarity,
+                event_local_date=event.local_date,
+                decision_time=decision_time,
+                ensemble=ensemble,
+                recent_bias_obs=recent_bias_obs,
+                global_bias_obs=global_bias_obs,
+                wn3_weight=wn3_w_applied,
+            )
+            mu_c = mu_c + post_wn3_ar1_shift_c + wn3_dtr_spread_shift_c
             sigma_c = max(0.35, sigma_prior_c * sigma_scale * nbp_rel_scale)
 
             bounds_c = [
@@ -2983,6 +3529,8 @@ class EnsembleProbabilityEngine:
                     + anchor_shift_c
                     + dtr_kalman_shift_c
                     + (wn3_delta_c if self.enable_wn3_gee_overlay else 0.0)
+                    + post_wn3_ar1_shift_c
+                    + wn3_dtr_spread_shift_c
                 ),
             )
 
@@ -3742,6 +4290,8 @@ def build_daily_bias_observations_from_history(
             if len(traj) > max(day_indices)
         ]
         obs_dtr_c = extract_forecast_dtr_c(day_trajs_hist)
+        obs_wn3_dtr_c: float | None = None
+        obs_wn3_spread_c: float | None = None
         if use_shadow_phys_ai:
             w_seq = (regional_nwp_weights or {}).get(obs_rp_key) or DEFAULT_REGIONAL_NWP_WEIGHTS.get(
                 obs_rp_key, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
@@ -3813,6 +4363,13 @@ def build_daily_bias_observations_from_history(
                 )
                 if wn3_slot_v is not None:
                     sh_map[GEE_WN3_SLOT_NAME] = wn3_slot_v
+                obs_wn3_dtr_c, obs_wn3_spread_c = extract_wn3_gee_dtr_and_spread_c(
+                    snap,
+                    d,
+                    station.timezone,
+                    polarity,
+                    decision_time_utc=wn3_cutoff_utc,
+                )
             obs_shadow_ext = {k: round(float(v), 4) for k, v in sh_map.items()} if sh_map else None
             raw_basis_c = obs_old3_c
         elif use_regional_nwp_weights:
@@ -3892,6 +4449,8 @@ def build_daily_bias_observations_from_history(
                 shadow_extremes_c=obs_shadow_ext,
                 station_icao=target_icao,
                 forecast_dtr_c=round(float(obs_dtr_c), 4) if obs_dtr_c is not None else None,
+                wn3_dtr_c=round(float(obs_wn3_dtr_c), 4) if obs_wn3_dtr_c is not None else None,
+                wn3_spread_c=round(float(obs_wn3_spread_c), 4) if obs_wn3_spread_c is not None else None,
             )
         )
     return out

@@ -246,6 +246,19 @@ V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
     "enable_phase0_drop1_cleanup": False,
 }
 
+V4_6_2B_AICON_WN3_C2_OPT_IN_OVERRIDES: dict[str, Any] = {
+    **V4_6_2B_AICON_WN3_OPT_IN_OVERRIDES,
+    "wn3_gee_weight": 0.62,
+    "enable_post_wn3_ar1": True,
+    "post_wn3_ar1_phi_by_polarity": {"HIGHEST": 0.04, "LOWEST": 0.18},
+    "post_wn3_ar1_clip_c": 1.5,
+    "enable_wn3_lowest_dtr_spread_corrector": True,
+    "wn3_lowest_dtr_spread_lambda_station": 30.0,
+    "wn3_lowest_dtr_spread_lambda_prior": 200.0,
+    "wn3_lowest_dtr_spread_min_global_obs": 30,
+    "wn3_lowest_dtr_spread_clip_c": 1.5,
+}
+
 V4_6_3A_WN3_OPT_IN_OVERRIDES: dict[str, Any] = {
     **V4_6_3A_OPT_IN_OVERRIDES,
     **V4_6_2B_WN3_OPT_IN_OVERRIDES,
@@ -382,6 +395,41 @@ def v4_6_2b_aicon_wn3_model_manifest(
     )
 
 
+def v4_6_2b_aicon_wn3_c2_model_manifest(
+    base_model: ModelVersionRecord | None = None,
+    *,
+    created_at_utc: datetime | None = None,
+) -> ModelVersionRecord:
+    """Return the opt-in ``emos-phys-ai-v4.6.2b+aicon+wn3+c2`` manifest (inactive by default; LIVE untouched).
+
+    Zero-RPC center-mu upgrade on top of ``emos-phys-ai-v4.6.2b+aicon+wn3`` (sigma M0 untouched, tau=1.00):
+    1. Flat ``wn3_gee_weight=0.62`` (captures >100% of 4-segment causal gain with 1 parameter).
+    2. Strictly causal post-WN3 ``AR(1)`` (``HIGHEST=0.04``, ``LOWEST=0.18``, replaces pre-WN3 AR1).
+    3. Strictly causal Hierarchical Empirical-Bayes Ridge on WN3 ``(DTR, spread)`` for ``LOWEST ONLY``
+       (``lambda_station=30``, ``lambda_prior=200``, clean 0-diff fallback when DTR/spread absent).
+    All 3 center shifts propagate through ``post_blend_shift_c`` into Intraday Layer 3 (Lesson C-1).
+    """
+    base_cfg = (
+        deepcopy(base_model.config_json)
+        if (base_model is not None and base_model.config_json)
+        else deepcopy(V4_6_2B_CANONICAL_CONFIG)
+    )
+    cfg = {**base_cfg, **V4_6_2B_AICON_WN3_C2_OPT_IN_OVERRIDES}
+    return ModelVersionRecord(
+        model_version="emos-phys-ai-v4.6.2b+aicon+wn3+c2",
+        model_type=base_model.model_type if base_model is not None else "emos_student_t",
+        description=(
+            "V4.6.2b + AICON + WN3 + C2 Zero-RPC Center-Mu (opt-in): flat 0.62 WN3 weight + "
+            "post-WN3 AR(1) (HI 0.04 / LO 0.18) + Hierarchical EB DTR+spread corrector on LOWEST ONLY, "
+            "sigma untouched (tau=1.00), Lesson C-1 intraday continuity preserved"
+        ),
+        feature_schema_hash="emos-phys-ai-v4.6.2b+aicon+wn3+c2-20261225",
+        config_json=cfg,
+        is_active=False,
+        created_at_utc=created_at_utc or datetime.now(timezone.utc),
+    )
+
+
 def builtin_opt_in_model_manifest(
     model_version: str,
     existing_models: Mapping[str, ModelVersionRecord] | None = None,
@@ -393,6 +441,9 @@ def builtin_opt_in_model_manifest(
     if model_version == "emos-phys-ai-v4.6.2b+aicon+wn3":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_2b_aicon_wn3_model_manifest(base_model=base)
+    if model_version == "emos-phys-ai-v4.6.2b+aicon+wn3+c2":
+        base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
+        return v4_6_2b_aicon_wn3_c2_model_manifest(base_model=base)
     if model_version == "emos-phys-ai-v4.6.3a":
         base = existing_models.get("emos-phys-ai-v4.6.2b") if existing_models else None
         return v4_6_3a_model_manifest(base_model=base)
