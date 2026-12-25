@@ -2607,17 +2607,20 @@ describe("WeatherQuantTerminal", () => {
       />,
     );
 
-    // Market MODE badge on 30°C (mid=0.50) and distance tags d=1 / d=2 on neighbors
-    expect(screen.getByTestId("bucket-mode-badge-wmkk-b2")).toHaveTextContent("MODE");
-    expect(screen.getByTestId("bucket-dist-badge-wmkk-b1")).toHaveTextContent("d=1");
-    expect(screen.getByTestId("bucket-dist-badge-wmkk-b3")).toHaveTextContent("d=1");
-    expect(screen.getByTestId("bucket-dist-badge-wmkk-b0")).toHaveTextContent("d=2");
+    // Market MODE marked solely by amber left accent bar (no MODE pill or d= tags)
+    const rows = screen.getAllByTestId("xray-bucket-row");
+    expect(rows[2]).toHaveAttribute("data-market-mode", "true");
+    expect(rows[1]).not.toHaveAttribute("data-market-mode");
+    expect(screen.queryByTestId("bucket-mode-badge-wmkk-b2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("bucket-dist-badge-wmkk-b1")).not.toBeInTheDocument();
 
-    // Default side is NO: 31°C shows Fair NO 87.5%, NO Bid/Ask 78¢ / 83¢, NO Net Edge +8.5¢
+    // Default side is NO: 31°C shows Fair NO 87.5% (sky-300), NO Bid/Ask 78¢ / 83¢, NO Net Edge +8.5¢ (emerald-400)
     expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("87.5%");
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveClass("text-sky-300");
     expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("78¢");
     expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("83¢");
     expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("+8.5¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveClass("text-emerald-400");
     expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("—");
 
     // Fan chart header renders WN3 mean (p10-p90) and MKT mean chips + SVG WN3 overlay

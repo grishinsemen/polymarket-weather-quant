@@ -646,17 +646,14 @@ export function CityXRayPanel({
 
                   <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1">
                     <div className="font-semibold text-slate-100">
-                      2. Bid / Ask, Depth и MODE / d=1, d=2
+                      2. Bid / Ask, Depth и рыночная мода
                     </div>
                     <p className="text-slate-300">
                       <span className="font-semibold text-emerald-400">Зелёный BID (слева)</span> —
                       покупатели выбранного исхода,{" "}
                       <span className="font-semibold text-rose-400">Красный ASK (справа)</span> —
-                      продавцы. <span className="font-semibold text-amber-300">MODE</span> —
-                      рыночный пик (макс. цена YES),{" "}
-                      <span className="font-mono-tabular text-slate-100">d=1 / d=2</span> — шаги до
-                      моды (US/EU: <span className="font-mono-tabular">d≥2</span>, Азия/LOWEST:{" "}
-                      <span className="font-mono-tabular">d≥1</span>).
+                      продавцы. Жёлтая полоска слева от бакета отмечает рыночную моду (главный
+                      фаворит Polymarket по цене YES).
                     </p>
                   </div>
 
@@ -734,7 +731,7 @@ export function CityXRayPanel({
               onClick={() => setQuoteSide("NO")}
               className={`px-2 py-0.5 rounded transition-colors ${
                 quoteSide === "NO"
-                  ? "bg-cyan-600 text-white font-semibold"
+                  ? "bg-sky-600 text-white font-semibold"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
@@ -746,7 +743,7 @@ export function CityXRayPanel({
               onClick={() => setQuoteSide("YES")}
               className={`px-2 py-0.5 rounded transition-colors ${
                 quoteSide === "YES"
-                  ? "bg-emerald-600 text-white font-semibold"
+                  ? "bg-sky-600 text-white font-semibold"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
@@ -773,8 +770,8 @@ export function CityXRayPanel({
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-[#1c2638] bg-[#0a101b] text-[10px] uppercase tracking-wider text-slate-400">
-              <th className="px-2.5 py-2 font-medium">Bucket</th>
-              <th className="px-2.5 py-2 font-medium w-40">
+              <th className="px-2.5 py-2 font-medium w-36">Bucket</th>
+              <th className="px-2.5 py-2 font-medium w-44">
                 {quoteSide === "NO" ? "Fair NO" : "Fair Probability"}
               </th>
               <th className="px-2.5 py-2 font-medium text-right">
@@ -809,8 +806,6 @@ export function CityXRayPanel({
               const askDepthWidth = (displayAskDepth / maxDepth) * 100;
               const displayEdge = isNo ? noMetrics.noNetEdge : b.net_edge;
               const isMarketMode = marketModeIdx !== null && idx === marketModeIdx;
-              const distFromMode =
-                marketModeIdx !== null ? Math.abs(idx - marketModeIdx) : null;
               const orderOutcome = b.resting_order
                 ? resolveOrderOutcomeSide(
                     b.resting_order.outcome_side,
@@ -822,42 +817,20 @@ export function CityXRayPanel({
                 <tr
                   key={b.bucket_id}
                   data-testid="xray-bucket-row"
+                  data-market-mode={isMarketMode ? "true" : undefined}
                   className={`border-b border-[#182132] ${
-                    b.is_impossible
-                      ? "opacity-45 bg-[#080d16]"
-                      : isMarketMode
-                        ? "bg-amber-950/15 hover:bg-amber-950/25"
-                        : "hover:bg-[#111927]"
+                    b.is_impossible ? "opacity-45 bg-[#080d16]" : "hover:bg-[#111927]"
                   }`}
                 >
                   <td
-                    className={`px-2.5 py-1.5 font-mono-tabular font-medium text-slate-200 ${
+                    title={isMarketMode ? "Market Mode (Polymarket peak)" : undefined}
+                    className={`px-2.5 py-1.5 font-mono-tabular font-medium text-slate-200 whitespace-nowrap ${
                       isMarketMode ? "border-l-2 border-amber-400/80 pl-2" : ""
                     }`}
                   >
-                    <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                      <span className={b.is_impossible ? "line-through text-slate-500" : ""}>
-                        {b.label}
-                      </span>
-                      {isMarketMode && (
-                        <span
-                          data-testid={`bucket-mode-badge-${b.bucket_id}`}
-                          className="inline-block px-1 py-0.2 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-950/70 text-amber-300 border border-amber-700/60"
-                        >
-                          MODE
-                        </span>
-                      )}
-                      {!isMarketMode && distFromMode !== null && !b.is_impossible && (
-                        <span
-                          data-testid={`bucket-dist-badge-${b.bucket_id}`}
-                          className={`text-[9px] font-mono-tabular ${
-                            distFromMode === 1 ? "text-amber-400/75" : "text-slate-500"
-                          }`}
-                        >
-                          d={distFromMode}
-                        </span>
-                      )}
-                    </div>
+                    <span className={b.is_impossible ? "line-through text-slate-500" : ""}>
+                      {b.label}
+                    </span>
                   </td>
 
                   <td
@@ -867,15 +840,13 @@ export function CityXRayPanel({
                     <div className="flex items-center gap-2">
                       <div className="flex-1 h-2 bg-slate-800/80 rounded overflow-hidden">
                         <div
-                          className={`h-full ${isNo ? "bg-cyan-400/75" : "bg-sky-400"}`}
+                          className="h-full bg-sky-400"
                           style={{ width: `${fairPctWidth}%` }}
                         />
                       </div>
                       <span
                         data-testid={`bucket-fair-${b.bucket_id}`}
-                        className={`font-mono-tabular text-[11px] w-12 text-right ${
-                          isNo ? "text-cyan-300" : "text-sky-300"
-                        }`}
+                        className="font-mono-tabular text-[11px] text-sky-300 w-12 text-right"
                       >
                         {fmtPct(displayFair)}
                       </span>
@@ -919,9 +890,7 @@ export function CityXRayPanel({
                       data-testid={`bucket-net-edge-${b.bucket_id}`}
                       className={
                         displayEdge >= 0.05
-                          ? isNo
-                            ? "text-cyan-300 font-semibold"
-                            : "text-emerald-400 font-semibold"
+                          ? "text-emerald-400 font-semibold"
                           : "text-slate-400"
                       }
                     >
