@@ -41,6 +41,7 @@ from weather_quant.ml.quantile_mos import (
 from weather_quant.probability.engine import (
     DailyBiasObservation,
     build_daily_bias_observations_from_history,
+    extract_wn3_gee_extreme_c,
 )
 from weather_quant.replay.fast_store import InMemoryReplayStore
 from weather_quant.replay.metrics import (
@@ -923,6 +924,7 @@ def bake_bundle_probs(
     last_prob_input_stamp: dict[str, tuple[datetime | None, int, Any]] = {}
     checked_close_events: set[str] = set()
     probs_out: dict[ProbTupleKey, EventProbabilitySnapshot] = {}
+    wn3_ready_by_key: dict[ProbTupleKey, bool] = {}
     cache_hits = 0
     computed_cnt = 0
 
@@ -1006,6 +1008,17 @@ def bake_bundle_probs(
             shared_key = (model_rec.model_version, event.event_id, *prob_key)
             if disk_cache is not None and shared_key in disk_cache:
                 probs_out[tup_key] = disk_cache[shared_key]
+                if base_prob_engine.enable_wn3_gee_overlay:
+                    wn3_ready_by_key[tup_key] = (
+                        extract_wn3_gee_extreme_c(
+                            ens,
+                            event.local_date,
+                            event.station.timezone,
+                            event.polarity,
+                            decision_time_utc=tick_time,
+                        )
+                        is not None
+                    )
                 cache_hits += 1
                 continue
 
@@ -1123,6 +1136,17 @@ def bake_bundle_probs(
                 continue
 
             probs_out[tup_key] = snap
+            if base_prob_engine.enable_wn3_gee_overlay:
+                wn3_ready_by_key[tup_key] = (
+                    extract_wn3_gee_extreme_c(
+                        ens,
+                        event.local_date,
+                        event.station.timezone,
+                        event.polarity,
+                        decision_time_utc=tick_time,
+                    )
+                    is not None
+                )
             computed_cnt += 1
             if disk_cache is not None:
                 disk_cache[shared_key] = snap
@@ -1152,6 +1176,7 @@ def bake_bundle_probs(
             if ensure_utc(pe.ingested_at_utc) <= start_utc
         ],
         "probs": probs_out,
+        "wn3_ready_by_key": wn3_ready_by_key if base_prob_engine.enable_wn3_gee_overlay else None,
     }
     try:
         with gzip.open(tmp_path, "wb", compresslevel=3) as fh:
@@ -1451,6 +1476,7 @@ class BakedProbs(dict):  # type: ignore[type-arg]
     """Baked probability mapping carrying the model-specific prior ensemble headers."""
 
     prior_ensembles_lite: list[EnsembleLite] | None = None
+    wn3_ready_by_key: dict[ProbTupleKey, bool] | None = None
 
 
 def attach_prior_ensembles_to_probs(
@@ -1502,6 +1528,7 @@ def load_bundle_probs(
             )
     probs = BakedProbs(payload["probs"])
     probs.prior_ensembles_lite = payload.get("prior_ensembles_lite")
+    probs.wn3_ready_by_key = payload.get("wn3_ready_by_key")
     return probs
 
 
@@ -1516,6 +1543,7 @@ async def run_replay_on_bundle(
     record_audit: bool = False,
     eval_premarket_forecasts: bool = False,
     progress_cb: ReplayProgressCallback | None = None,
+    wn3_ready_fn: Callable[[WeatherEvent, datetime], bool] | None = None,
 ) -> ExperimentReplayResult:
     """Run a fast deterministic 5m Experiment Replay over a loaded ReplayBundle."""
     start_utc = bundle.start_utc
@@ -1647,6 +1675,9 @@ async def run_replay_on_bundle(
 
     ens_cover_cache: dict[tuple[int, Any, str], bool] = {}
     latest_probs: dict[str, EventProbabilitySnapshot] = {}
+    wn3_overlay_enabled = bool((model_rec.config_json or {}).get("enable_wn3_gee_overlay", False))
+    probs_wn3_map: Mapping[ProbTupleKey, bool] | None = getattr(probs, "wn3_ready_by_key", None)
+    latest_wn3_ready: dict[str, bool] = {}
     last_prob_input_stamp: dict[str, tuple[datetime | None, int, Any]] = {}
     premarket_eval: dict[str, ForecastEvalObservation] = {}
     premarket_model_only: dict[str, ForecastEvalObservation] = {}
@@ -1979,6 +2010,22 @@ async def run_replay_on_bundle(
                     update={"computed_at_utc": tick_time}
                 )
                 last_prob_input_stamp[event.event_id] = prob_key
+                if wn3_overlay_enabled:
+                    if probs_wn3_map is not None and tup_key in probs_wn3_map:
+                        latest_wn3_ready[event.event_id] = bool(probs_wn3_map[tup_key])
+                    elif wn3_ready_fn is not None:
+                        latest_wn3_ready[event.event_id] = bool(wn3_ready_fn(event, tick_time))
+                    elif isinstance(ens.metadata, Mapping) and "weathernext3_gee" in ens.metadata:
+                        latest_wn3_ready[event.event_id] = (
+                            extract_wn3_gee_extreme_c(
+                                ens,  # type: ignore[arg-type]
+                                event.local_date,
+                                event.station.timezone,
+                                event.polarity,
+                                decision_time_utc=tick_time,
+                            )
+                            is not None
+                        )
 
             event_prob = latest_probs.get(event.event_id)
             event_books = latest_books.get(event.event_id, {})
@@ -2021,6 +2068,12 @@ async def run_replay_on_bundle(
                     event_books,
                     latest_routine,
                     ensemble_ingested_at_utc=ens.ingested_at_utc,
+                    wn3_overlay_enabled=wn3_overlay_enabled,
+                    wn3_coverage_ready=(
+                        latest_wn3_ready.get(event.event_id)
+                        if wn3_overlay_enabled
+                        else None
+                    ),
                 )
                 if (
                     tick_res.placed

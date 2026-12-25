@@ -242,6 +242,7 @@ R_CLUSTER_CAP = "SYNOPTIC_CLUSTER_CAP"
 R_BUY_NO_TOO_CLOSE_TO_MODE = "BUY_NO_TOO_CLOSE_TO_MARKET_MODE"
 R_BUY_NO_CENTER_DISAGREEMENT = "BUY_NO_CENTER_DISAGREEMENT"
 R_STALE_CYCLE_CENTER_GAP = "STALE_CYCLE_CENTER_GAP"
+R_WAIT_WN3_COVERAGE = "WAIT_WN3_COVERAGE"
 
 SYNOPTIC_CLUSTER_BY_STATION: dict[str, str] = {
     "KLGA": "US_EAST",
@@ -449,6 +450,10 @@ class StrategyParams(BaseModel):
     enable_us_eu_fresh_cycle_gate: bool = False
     us_eu_fresh_cycle_max_age_hours: float = 4.0
     us_eu_fresh_cycle_max_gap_c: float = 0.8
+    # V6.5.5 structural entry safeguards (all strictly opt-in, default disabled for 0-diff v6.5.4)
+    use_mass_valid_book_dist: bool = False
+    event_level_anomaly_kill_switch: bool = False
+    require_wn3_ready_early_premarket_hours: float | None = None
 
     @classmethod
     def from_manifest(cls, manifest: StrategyVersionRecord) -> "StrategyParams":
@@ -1419,6 +1424,26 @@ def v6_5_4_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -
             "config_json": {
                 **dict(base.config_json),
                 "high_mae_highest_stations": [],
+            },
+            "is_active": False,
+        }
+    )
+
+
+def v6_5_5_multi_kelly_strict_manifest(created_at_utc: datetime | None = None) -> StrategyVersionRecord:
+    """Return V6.5.5 ``kelly-multi-strict-v6.5.5``: V6.5.4 + mass valid_book_dist & early D-2 WN3 wait."""
+    base = v6_5_4_multi_kelly_strict_manifest(created_at_utc)
+    return base.model_copy(
+        update={
+            "strategy_version": "kelly-multi-strict-v6.5.5",
+            "description": (
+                "V6.5.5 Structural Entry Safeguards: V6.5.4 + mass-based valid_book_dist (>=3 buckets & >=80% mass) "
+                "and early D-2 WAIT_WN3_COVERAGE (>18h to local midnight)"
+            ),
+            "config_json": {
+                **dict(base.config_json),
+                "use_mass_valid_book_dist": True,
+                "require_wn3_ready_early_premarket_hours": 18.0,
             },
             "is_active": False,
         }
@@ -3116,7 +3141,12 @@ class StrategyEngine:
                 mids.append(None)
 
         min_req_covered = max(3, int(0.60 * n_b))
-        valid_book_dist = valid_count >= min_req_covered and (0.80 - _EPS <= mid_sum <= 1.35 + _EPS)
+        covered_ok = valid_count >= min_req_covered or (
+            self.params.use_mass_valid_book_dist
+            and valid_count >= 3
+            and mid_sum >= 0.80 - _EPS
+        )
+        valid_book_dist = covered_ok and (0.80 - _EPS <= mid_sum <= 1.35 + _EPS)
 
         mkt_mode_idx: int | None = None
         if valid_book_dist:
@@ -3215,6 +3245,8 @@ class StrategyEngine:
         latest_metar: MetarObservation | None = None,
         speci_alert: SpeciCancelAlert | None = None,
         ensemble_ingested_at_utc: datetime | None = None,
+        wn3_overlay_enabled: bool = False,
+        wn3_coverage_ready: bool | None = None,
     ) -> TickResult:
         """Evaluate one Weather Event: advance fills, manage exits, then place new entries.
 
@@ -3622,6 +3654,88 @@ class StrategyEngine:
         if in_blackout and blackout_reason is not None:
             await self._skip(result, event, "*", [blackout_reason], mv)
             return result
+        if (
+            not intraday
+            and self.params.require_wn3_ready_early_premarket_hours is not None
+            and wn3_overlay_enabled
+            and wn3_coverage_ready is False
+        ):
+            try:
+                tz_wn3 = ZoneInfo(event.station.timezone)
+            except (ZoneInfoNotFoundError, Exception):
+                tz_wn3 = timezone.utc
+            day_start_wn3 = datetime(
+                event.local_date.year,
+                event.local_date.month,
+                event.local_date.day,
+                0,
+                0,
+                tzinfo=tz_wn3,
+            ).astimezone(timezone.utc)
+            hrs_to_midnight = (day_start_wn3 - ensure_utc(now)).total_seconds() / 3600.0
+            if hrs_to_midnight > self.params.require_wn3_ready_early_premarket_hours + _EPS:
+                await self._skip(
+                    result,
+                    event,
+                    "*",
+                    [R_WAIT_WN3_COVERAGE],
+                    mv,
+                    {
+                        "hours_to_local_midnight": round(hrs_to_midnight, 3),
+                        "threshold_hours": self.params.require_wn3_ready_early_premarket_hours,
+                    },
+                )
+                return result
+        if (
+            self.params.event_level_anomaly_kill_switch
+            and self.params.max_anomaly_divergence is not None
+            and (not intraday or self.params.anomaly_divergence_intraday)
+        ):
+            worst_anomaly: tuple[float, str, float, float, float, str] | None = None
+            for ab in event.buckets:
+                aprob = prob_by_bucket.get(ab.bucket_id)
+                abook = books.get(ab.bucket_id)
+                if (
+                    aprob is None
+                    or aprob.is_impossible
+                    or abook is None
+                    or self._is_stale(abook, now)
+                    or (abook.best_bid is None and abook.best_ask is None)
+                    or self._depth_usd(abook) < self.manifest.min_top_liquidity_usd - _EPS
+                    or abook.midpoint is None
+                ):
+                    continue
+                afair = aprob.fair_probability
+                araw = raw_fair_by_bucket.get(ab.bucket_id, afair)
+                adiff = abs(araw - abook.midpoint)
+                if adiff > self.params.max_anomaly_divergence + _EPS:
+                    if worst_anomaly is None or adiff > worst_anomaly[0]:
+                        worst_anomaly = (
+                            adiff,
+                            ab.bucket_id,
+                            araw,
+                            afair,
+                            float(abook.midpoint),
+                            aprob.model_version,
+                        )
+            if worst_anomaly is not None:
+                adiff, abid, araw, afair, amid, amv = worst_anomaly
+                await self._skip(
+                    result,
+                    event,
+                    "*",
+                    [R_ANOMALY_DIVERGENCE],
+                    amv,
+                    {
+                        "trigger_bucket_id": abid,
+                        "raw_fair": araw,
+                        "shrunk_fair": afair,
+                        "midpoint": amid,
+                        "divergence": round(adiff, 6),
+                        "scope": "event",
+                    },
+                )
+                return result
         phase = PHASE_INTRADAY if intraday else PHASE_PREMARKET
         ordered_buckets = sorted(event.buckets, key=lambda b: b.outcome_index)
         candidates: list[_Candidate] = []
@@ -4852,6 +4966,8 @@ class StrategyEngine:
         latest_metars: Mapping[str, MetarObservation] | None = None,
         model_version: str | None = None,
         speci_alerts: Mapping[str, SpeciCancelAlert] | None = None,
+        wn3_overlay_enabled: bool = False,
+        wn3_coverage_ready_by_event: Mapping[str, bool] | None = None,
     ) -> list[TickResult]:
         """Evaluate events against the latest persisted probabilities and live ``ClobOrderBookStream``."""
         from weather_quant.probability.engine import get_latest_event_probability_snapshot
@@ -4889,7 +5005,22 @@ class StrategyEngine:
                     books[bucket.bucket_id] = book
             metar = (latest_metars or {}).get(event.station.icao)
             speci = (speci_alerts or {}).get(event.station.icao.upper())
-            out.append(await self.tick_event(event, snap, books, metar, speci_alert=speci))
+            wn3_ready = (
+                wn3_coverage_ready_by_event.get(event.event_id)
+                if wn3_coverage_ready_by_event is not None
+                else None
+            )
+            out.append(
+                await self.tick_event(
+                    event,
+                    snap,
+                    books,
+                    metar,
+                    speci_alert=speci,
+                    wn3_overlay_enabled=wn3_overlay_enabled,
+                    wn3_coverage_ready=wn3_ready,
+                )
+            )
             ticked_event_ids.add(event.event_id)
 
         # Ensure any remaining OPEN positions (e.g. inactive/expired events) still reflect ZEROED losses

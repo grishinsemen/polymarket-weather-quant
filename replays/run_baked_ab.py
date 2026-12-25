@@ -57,6 +57,7 @@ from weather_quant.strategy.engine import (
     v6_5_2_multi_kelly_strict_manifest,
     v6_5_3_multi_kelly_strict_manifest,
     v6_5_4_multi_kelly_strict_manifest,
+    v6_5_5_multi_kelly_strict_manifest,
 )
 
 PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -124,6 +125,7 @@ async def _load_model_and_strategy_readonly(
                     v6_5_2_multi_kelly_strict_manifest(),
                     v6_5_3_multi_kelly_strict_manifest(),
                     v6_5_4_multi_kelly_strict_manifest(),
+                    v6_5_5_multi_kelly_strict_manifest(),
                 )
             }
             strat_rec = builtins.get(strategy_version)

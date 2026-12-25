@@ -53,6 +53,7 @@ from weather_quant.probability.engine import (
     bucket_distance,
     bucket_effective_bounds,
     build_daily_bias_observations_from_history,
+    extract_wn3_gee_extreme_c,
     round_half_away,
     to_event_unit,
 )
@@ -1337,6 +1338,7 @@ async def _execute_replay_isolated(
             ev.station.icao.strip().upper(): ev.station for ev in events_sorted
         }
         latest_probs: dict[str, EventProbabilitySnapshot] = {}
+        latest_wn3_ready: dict[str, bool] = {}
         last_prob_input_stamp: dict[str, tuple[datetime | None, int]] = {}
         premarket_eval: dict[str, ForecastEvalObservation] = {}
         premarket_model_only: dict[str, ForecastEvalObservation] = {}
@@ -1568,6 +1570,17 @@ async def _execute_replay_isolated(
                             update={"computed_at_utc": tick_time}
                         )
                         last_prob_input_stamp[event.event_id] = prob_key
+                        if base_prob_engine.enable_wn3_gee_overlay:
+                            latest_wn3_ready[event.event_id] = (
+                                extract_wn3_gee_extreme_c(
+                                    ens,
+                                    event.local_date,
+                                    event.station.timezone,
+                                    event.polarity,
+                                    decision_time_utc=tick_time,
+                                )
+                                is not None
+                            )
                     else:
                         if recent_bias_by_station is not None:
                             bias_obs: Sequence[DailyBiasObservation] = recent_bias_by_station.get(icao_ev, ())
@@ -1678,6 +1691,17 @@ async def _execute_replay_isolated(
                             continue
                         latest_probs[event.event_id] = snap
                         last_prob_input_stamp[event.event_id] = prob_key
+                        if base_prob_engine.enable_wn3_gee_overlay:
+                            latest_wn3_ready[event.event_id] = (
+                                extract_wn3_gee_extreme_c(
+                                    ens,
+                                    event.local_date,
+                                    event.station.timezone,
+                                    event.polarity,
+                                    decision_time_utc=tick_time,
+                                )
+                                is not None
+                            )
                         if prob_cache is not None:
                             prob_cache[shared_key] = snap
 
@@ -1726,6 +1750,12 @@ async def _execute_replay_isolated(
                         event_books,
                         latest_routine,
                         ensemble_ingested_at_utc=ens.ingested_at_utc,
+                        wn3_overlay_enabled=bool(base_prob_engine.enable_wn3_gee_overlay),
+                        wn3_coverage_ready=(
+                            latest_wn3_ready.get(event.event_id)
+                            if base_prob_engine.enable_wn3_gee_overlay
+                            else None
+                        ),
                     )
                     if (
                         tick_res.placed

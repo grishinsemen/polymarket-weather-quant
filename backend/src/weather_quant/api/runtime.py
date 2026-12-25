@@ -30,6 +30,7 @@ from weather_quant.probability.engine import (
     DailyBiasObservation,
     EnsembleProbabilityEngine,
     build_daily_bias_observations_from_history,
+    extract_wn3_gee_extreme_c,
     get_latest_event_probability_snapshot,
     list_station_routine_metars,
     save_event_probability_snapshot,
@@ -261,6 +262,7 @@ class AutonomousRuntime:
         self._archived_metar_keys: set[tuple[str, str]] = set()
         self._metar_keys_warmed_from_archive: bool = False
         self._last_saved_prob_sig: dict[tuple[str, str], tuple[tuple[tuple[str, float, bool], ...], datetime]] = {}
+        self._last_wn3_ready_by_event: dict[str, bool] = {}
         self._reactive_events_by_id: dict[str, WeatherEvent] = {}
         self._watched_event_ids: set[str] = set()
         self._last_book_top: dict[str, tuple[float | None, float | None, bool]] = {}
@@ -272,6 +274,41 @@ class AutonomousRuntime:
     def get_cached_ensembles(self) -> dict[str, EnsembleSnapshot]:
         """Return shallow copy of in-memory station ensemble cache."""
         return dict(self._ensemble_cache)
+
+    def _resolve_wn3_coverage_ready(
+        self,
+        event: WeatherEvent,
+        now_utc: datetime,
+        *,
+        ensemble: EnsembleSnapshot | None = None,
+    ) -> bool:
+        """Return whether GEE WeatherNext 3 applied for *event* on the latest snapshot."""
+        if ensemble is not None:
+            return (
+                extract_wn3_gee_extreme_c(
+                    ensemble,
+                    event.local_date,
+                    event.station.timezone,
+                    event.polarity,
+                    decision_time_utc=now_utc,
+                )
+                is not None
+            )
+        if event.event_id in self._last_wn3_ready_by_event:
+            return self._last_wn3_ready_by_event[event.event_id]
+        cached_ens = self._ensemble_cache.get(event.station.icao.upper())
+        if cached_ens is None:
+            return False
+        return (
+            extract_wn3_gee_extreme_c(
+                cached_ens,
+                event.local_date,
+                event.station.timezone,
+                event.polarity,
+                decision_time_utc=now_utc,
+            )
+            is not None
+        )
 
     async def _load_hist_ensembles(
         self,
@@ -1213,6 +1250,10 @@ class AutonomousRuntime:
                     )
                     continue
                 await self._maybe_save_prob_snapshot(db, prob_snap, now_utc)
+                if prob_engine.enable_wn3_gee_overlay:
+                    self._last_wn3_ready_by_event[event.event_id] = self._resolve_wn3_coverage_ready(
+                        event, now_utc, ensemble=ensemble
+                    )
                 probs_computed += 1
 
             # 3b. Settle expired live positions whose local settlement day has closed
@@ -1261,12 +1302,23 @@ class AutonomousRuntime:
                 for ev_id in sorted(missing_open_ids):
                     if ev_id in by_id:
                         strategy_events.append(by_id[ev_id])
+            wn3_enabled = bool(prob_engine.enable_wn3_gee_overlay)
+            wn3_ready_by_event = (
+                {
+                    ev.event_id: self._resolve_wn3_coverage_ready(ev, now_utc)
+                    for ev in strategy_events
+                }
+                if wn3_enabled
+                else None
+            )
             tick_results = await strategy_engine.run_cycle(
                 strategy_events,
                 stream,
                 latest_metars=latest_metars,
                 model_version=active_mv,
                 speci_alerts=getattr(radar, "latest_speci_alerts", None),
+                wn3_overlay_enabled=wn3_enabled,
+                wn3_coverage_ready_by_event=wn3_ready_by_event,
             )
             signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
             await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
@@ -1380,6 +1432,8 @@ class AutonomousRuntime:
         ]
         for ev_id in stale_ws_events:
             self._last_ws_reaction_utc.pop(ev_id, None)
+        for ev_id in [eid for eid in self._last_wn3_ready_by_event if eid not in active_or_open_event_ids]:
+            self._last_wn3_ready_by_event.pop(ev_id, None)
 
         stale_leads = [
             icao
@@ -1515,7 +1569,8 @@ class AutonomousRuntime:
             strategy_engine = await self._get_strategy_engine()
             stream = self._get_clob_stream()
             stream.register_event(event)
-            active_mv = (await db.get_active_model_version()).model_version
+            active_model_rec = await db.get_active_model_version()
+            active_mv = active_model_rec.model_version
             prob_snap = await get_latest_event_probability_snapshot(
                 db,
                 event_id=event.event_id,
@@ -1541,12 +1596,20 @@ class AutonomousRuntime:
             latest_metar = latest_metars.get(event.station.icao.upper())
             speci_alerts = getattr(radar, "latest_speci_alerts", None)
             speci_alert = speci_alerts.get(event.station.icao.upper()) if speci_alerts else None
+            wn3_enabled = bool((active_model_rec.config_json or {}).get("enable_wn3_gee_overlay", False))
+            wn3_ready = (
+                self._resolve_wn3_coverage_ready(event, now_utc)
+                if wn3_enabled
+                else None
+            )
             res = await strategy_engine.tick_event(
                 event,
                 prob_snap,
                 books,
                 latest_metar=latest_metar,
                 speci_alert=speci_alert,
+                wn3_overlay_enabled=wn3_enabled,
+                wn3_coverage_ready=wn3_ready,
             )
             bot = getattr(self.app.state, "telegram_bot", None)
             signals_count, fills_count = await self._dispatch_tick_alerts([res], [event], bot)
@@ -1696,6 +1759,10 @@ class AutonomousRuntime:
                                     global_bias_obs=self._global_bias_by_polarity_cache.get(event.polarity, ()),
                                 )
                             await self._maybe_save_prob_snapshot(db, prob_snap, now_utc)
+                            if prob_engine.enable_wn3_gee_overlay:
+                                self._last_wn3_ready_by_event[event.event_id] = self._resolve_wn3_coverage_ready(
+                                    event, now_utc, ensemble=ensemble
+                                )
                         except (ValueError, ZoneInfoNotFoundError):
                             prob_snap = None
 
@@ -1719,12 +1786,20 @@ class AutonomousRuntime:
                     )
                     is not None
                 }
+                wn3_enabled_m = bool(prob_engine.enable_wn3_gee_overlay)
+                wn3_ready_m = (
+                    self._resolve_wn3_coverage_ready(event, now_utc)
+                    if wn3_enabled_m
+                    else None
+                )
                 res = await strategy_engine.tick_event(
                     event,
                     prob_snap,
                     books,
                     latest_metar=latest_metars.get(icao),
                     speci_alert=speci_alerts.get(icao) if speci_alerts else None,
+                    wn3_overlay_enabled=wn3_enabled_m,
+                    wn3_coverage_ready=wn3_ready_m,
                 )
                 reacted_results.append(res)
 
