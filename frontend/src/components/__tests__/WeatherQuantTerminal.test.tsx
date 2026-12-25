@@ -2630,8 +2630,11 @@ describe("WeatherQuantTerminal", () => {
     expect(screen.getByTestId("ensemble-wn3-range-bar")).toBeInTheDocument();
     expect(screen.getByTestId("ensemble-wn3-bound-label")).toHaveTextContent("WN3 p90 31.2°");
 
-    // Switching to NO edge flips Fair, Bid/Ask, and Net Edge to NO view with matching sky/emerald colors
-    fireEvent.click(screen.getByTestId("xray-side-no"));
+    // Clicking Net Edge column header switches to NO view with matching sky/emerald colors
+    const toggleBtn = screen.getByTestId("xray-side-toggle");
+    expect(toggleBtn).toHaveTextContent("Net Edge");
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveTextContent("NO Net Edge");
     expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("87.5%");
     expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveClass("text-sky-300");
     expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("78¢");
@@ -2639,5 +2642,10 @@ describe("WeatherQuantTerminal", () => {
     expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("+8.5¢");
     expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveClass("text-emerald-400");
     expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("—");
+
+    // Clicking again toggles back to YES view
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveTextContent("Net Edge");
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("12.5%");
   });
 });

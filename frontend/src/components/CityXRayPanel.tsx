@@ -615,7 +615,7 @@ export function CityXRayPanel({
                       Как читать таблицу стакана
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      (переключатель YES / NO сверху таблицы; по умолчанию YES)
+                      (клик по заголовку Net Edge переключает YES / NO; по умолчанию YES)
                     </span>
                   </div>
                   <button
@@ -719,53 +719,6 @@ export function CityXRayPanel({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 -mb-2">
-        <div className="flex items-center gap-2">
-          <div
-            data-testid="xray-side-toggle"
-            className="inline-flex rounded bg-[#0a101b] p-0.5 border border-[#1c2638] text-[10px] font-mono-tabular"
-          >
-            <button
-              type="button"
-              data-testid="xray-side-yes"
-              onClick={() => setQuoteSide("YES")}
-              className={`px-2 py-0.5 rounded transition-colors ${
-                quoteSide === "YES"
-                  ? "bg-sky-600 text-white font-semibold"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              YES Edge
-            </button>
-            <button
-              type="button"
-              data-testid="xray-side-no"
-              onClick={() => setQuoteSide("NO")}
-              className={`px-2 py-0.5 rounded transition-colors ${
-                quoteSide === "NO"
-                  ? "bg-sky-600 text-white font-semibold"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              NO Edge
-            </button>
-          </div>
-          <span className="text-[10px] font-mono-tabular text-slate-500">
-            {quoteSide === "NO"
-              ? "NO quotes & maker edge (100¢ − YES)"
-              : "YES quotes & maker edge"}
-          </span>
-        </div>
-        {marketModeIdx !== null && (
-          <span className="text-[10px] font-mono-tabular text-slate-400">
-            Market Mode:{" "}
-            <span className="text-amber-300 font-semibold">
-              {xray.buckets[marketModeIdx]?.label}
-            </span>
-          </span>
-        )}
-      </div>
-
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse text-xs">
           <thead>
@@ -781,7 +734,19 @@ export function CityXRayPanel({
                 {useNoDepth ? "Depth (Top-5 NO)" : "Depth (Top-5)"}
               </th>
               <th className="px-2.5 py-2 font-medium text-right">
-                {quoteSide === "NO" ? "NO Net Edge" : "Net Edge"}
+                <button
+                  type="button"
+                  data-testid="xray-side-toggle"
+                  onClick={() => setQuoteSide((prev) => (prev === "YES" ? "NO" : "YES"))}
+                  title={
+                    quoteSide === "NO"
+                      ? "Переключить отображение на YES Edge"
+                      : "Переключить отображение на NO Edge"
+                  }
+                  className="inline-flex items-center gap-1 uppercase tracking-wider font-medium text-slate-300 hover:text-sky-300 transition-colors cursor-pointer"
+                >
+                  <span>{quoteSide === "NO" ? "NO Net Edge" : "Net Edge"}</span>
+                </button>
               </th>
               <th className="px-2.5 py-2 font-medium text-right">State</th>
             </tr>
