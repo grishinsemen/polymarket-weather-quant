@@ -1276,15 +1276,21 @@ async def test_metar_poll_seeds_wn3_after_loading_hist_ensembles(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 7. CLOB WS active-only sync + 500-token chunking & /api/terminal/snapshot filter
+# 7. CLOB WS active-only sync + chunked subscribe + max_size & /api/terminal/snapshot filter
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe_at_500() -> None:
-    """sync_active_events must drop expired tokens/books and chunk >500 tokens into market + subscribe."""
+async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe() -> None:
+    """sync_active_events must drop expired tokens/books, chunk subscriptions at 200, and raise max_size."""
+    import functools
     import json
-    from weather_quant.clob.orderbook_ws import ClobOrderBookStream
+    import websockets
+    from weather_quant.clob.orderbook_ws import (
+        ClobOrderBookStream,
+        DEFAULT_WS_MAX_MESSAGE_BYTES,
+        SUBSCRIBE_CHUNK_SIZE,
+    )
 
     eddm = get_station("EDDM")
     assert eddm is not None
@@ -1292,6 +1298,12 @@ async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe_at
     live_ev = _make_event(eddm, date(2026, 12, 26), "ev-live")
 
     stream = ClobOrderBookStream()
+    assert DEFAULT_WS_MAX_MESSAGE_BYTES >= 16 * 1024 * 1024
+    assert isinstance(stream._ws_factory, functools.partial)
+    assert stream._ws_factory.func is websockets.connect
+    assert stream._ws_factory.keywords.get("max_size") == DEFAULT_WS_MAX_MESSAGE_BYTES
+    assert stream.subscribe_chunk_size == SUBSCRIBE_CHUNK_SIZE == 200
+
     stream.register_events([old_ev, live_ev])
     assert len(stream.active_token_ids()) == len(old_ev.buckets) + len(live_ev.buckets)
 
@@ -1300,7 +1312,7 @@ async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe_at
     assert set(stream.active_token_ids()) == {b.token_id for b in live_ev.buckets}
     assert old_ev.event_id not in {e.event_id for e in stream.registered_events()}
 
-    # Build 650 tokens (>500) and verify chunked subscribe frames
+    # Build 700 tokens (>200) and verify chunked subscribe frames (200 + 200 + 200 + 100)
     many_events = [
         _make_event(eddm, date(2026, 12, 26), f"ev-big-{i}")
         for i in range(100)  # 100 * 7 = 700 tokens
@@ -1320,11 +1332,10 @@ async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe_at
             pass
 
     await stream._send_subscribe(_DummyWs())
-    assert len(sent_frames) == 2
+    assert len(sent_frames) == 4
     assert sent_frames[0]["type"] == "market"
-    assert len(sent_frames[0]["assets_ids"]) == 500
-    assert sent_frames[1]["operation"] == "subscribe"
-    assert len(sent_frames[1]["assets_ids"]) == 200
+    assert [len(f["assets_ids"]) for f in sent_frames] == [200, 200, 200, 100]
+    assert all(f["operation"] == "subscribe" for f in sent_frames[1:])
 
 
 @pytest.mark.asyncio

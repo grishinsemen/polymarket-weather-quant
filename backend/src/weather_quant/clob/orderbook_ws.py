@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import logging
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 POLYMARKET_CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 POLYMARKET_CLOB_BOOKS_URL = "https://clob.polymarket.com/books"
 TOP_DEPTH_LEVELS = 5
+DEFAULT_WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB (initial book arrays can exceed websockets' 1 MiB default)
+SUBSCRIBE_CHUNK_SIZE = 200
 
 
 async def fetch_clob_books_rest(
@@ -193,10 +196,17 @@ class ClobOrderBookStream:
         ping_interval_seconds: float = 10.0,
         reconnect_delay_seconds: float = 1.0,
         max_reconnect_delay_seconds: float = 30.0,
+        max_message_bytes: int | None = DEFAULT_WS_MAX_MESSAGE_BYTES,
+        subscribe_chunk_size: int = SUBSCRIBE_CHUNK_SIZE,
         on_snapshot: SnapshotCallback | None = None,
     ) -> None:
         self.ws_url = ws_url
-        self._ws_factory: WsFactory = ws_factory or websockets.connect
+        self.max_message_bytes = max_message_bytes
+        self.subscribe_chunk_size = max(1, int(subscribe_chunk_size))
+        self._ws_factory: WsFactory = ws_factory or functools.partial(
+            websockets.connect,
+            max_size=self.max_message_bytes,
+        )
         self._resync_books_fn = resync_books_fn
         self.clock: Clock = clock or SystemClock()
         self.stale_threshold_seconds = stale_threshold_seconds
@@ -704,7 +714,7 @@ class ClobOrderBookStream:
         if not token_ids:
             self._subscribed_tokens.clear()
             return
-        chunk_size = 500
+        chunk_size = self.subscribe_chunk_size
         if len(token_ids) <= chunk_size:
             await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
         else:
