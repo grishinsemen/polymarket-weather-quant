@@ -3534,31 +3534,60 @@ async def get_latest_event_probability_snapshot(
 async def list_latest_event_probability_snapshots(
     db: Database,
     model_version: str | None = None,
+    *,
+    event_ids: Sequence[str] | set[str] | None = None,
+    bucket_meta: dict[tuple[str, str], tuple[str, int]] | None = None,
 ) -> list[EventProbabilitySnapshot]:
-    """Fetch the latest persisted EventProbabilitySnapshot for every predicted event."""
+    """Fetch the latest persisted EventProbabilitySnapshot for every (or selected) predicted event."""
     if model_version is None:
         active = await db.get_active_model_version()
         target_version = active.model_version
     else:
         target_version = model_version
 
-    async with db.conn.execute(
-        """
-        SELECT p.*
-        FROM predictions p
-        INNER JOIN (
-            SELECT event_id, MAX(computed_at_utc) AS latest_ts
-            FROM predictions
-            WHERE model_version = ?
-            GROUP BY event_id
-        ) latest
-        ON p.event_id = latest.event_id AND p.computed_at_utc = latest.latest_ts
-        WHERE p.model_version = ?
-        ORDER BY p.event_id
-        """,
-        (target_version, target_version),
-    ) as cursor:
-        rows = await cursor.fetchall()
+    if event_ids is not None:
+        id_list = sorted({str(eid) for eid in event_ids if eid})
+        if not id_list:
+            return []
+        rows: list[Any] = []
+        chunk_size = 400
+        for idx in range(0, len(id_list), chunk_size):
+            chunk = id_list[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"""
+                SELECT p.*
+                FROM predictions p
+                INNER JOIN (
+                    SELECT event_id, MAX(computed_at_utc) AS latest_ts
+                    FROM predictions
+                    WHERE model_version = ? AND event_id IN ({placeholders})
+                    GROUP BY event_id
+                ) latest
+                ON p.event_id = latest.event_id AND p.computed_at_utc = latest.latest_ts
+                WHERE p.model_version = ?
+                ORDER BY p.event_id
+            """
+            params = (target_version, *chunk, target_version)
+            async with db.conn.execute(sql, params) as cursor:
+                rows.extend(await cursor.fetchall())
+    else:
+        async with db.conn.execute(
+            """
+            SELECT p.*
+            FROM predictions p
+            INNER JOIN (
+                SELECT event_id, MAX(computed_at_utc) AS latest_ts
+                FROM predictions
+                WHERE model_version = ?
+                GROUP BY event_id
+            ) latest
+            ON p.event_id = latest.event_id AND p.computed_at_utc = latest.latest_ts
+            WHERE p.model_version = ?
+            ORDER BY p.event_id
+            """,
+            (target_version, target_version),
+        ) as cursor:
+            rows = list(await cursor.fetchall())
     if not rows:
         return []
 
@@ -3566,8 +3595,8 @@ async def list_latest_event_probability_snapshots(
     for row in rows:
         grouped.setdefault(str(row["event_id"]), []).append(row)
 
-    bucket_meta = await _load_bucket_metadata(db)
-    return [_rows_to_snapshot(group, bucket_meta) for group in grouped.values()]
+    resolved_meta = bucket_meta if bucket_meta is not None else await _load_bucket_metadata(db)
+    return [_rows_to_snapshot(group, resolved_meta) for group in grouped.values()]
 
 
 async def list_station_routine_metars(

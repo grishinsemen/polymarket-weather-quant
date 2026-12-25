@@ -1930,7 +1930,7 @@ async def get_terminal_snapshot(
                 strategy_version=strategy_version,
                 include_demo=include_demo,
             )
-            payload_json = resp_obj.model_dump_json()
+            payload_json = await asyncio.to_thread(resp_obj.model_dump_json)
             cache[cache_key] = (time.monotonic(), payload_json)
             return Response(content=payload_json, media_type="application/json")
     return await _build_terminal_snapshot_response(
@@ -2045,10 +2045,42 @@ async def _build_terminal_snapshot_response(
     selected_strat = strat_map.get(selected_sv, active_sv)
 
     stream = get_clob_stream(request)
-    stream.register_events(events)
     archive_store = get_archive_store(request)
 
-    latest_probs = await list_latest_event_probability_snapshots(db, selected_mv)
+    fills = await store.list_fills(limit=2000)
+    raw_positions = await store.list_positions()
+
+    live_events = [e for e in events if settlement_close_utc(e) > now]
+    open_event_ids = (
+        {p.event_id for p in raw_positions if p.status == "OPEN"}
+        | {o.event_id for o in orders if o.status in ("OPEN", "PARTIAL")}
+    )
+    if live_events:
+        recent_settled_cutoff = now - timedelta(hours=36)
+        display_events = [
+            e
+            for e in events
+            if settlement_close_utc(e) > now
+            or e.event_id in open_event_ids
+            or settlement_close_utc(e) >= recent_settled_cutoff
+        ]
+        stream.register_events(live_events)
+    else:
+        # Preserve small/historical test fixtures where all events predate wall-clock now
+        display_events = events[-250:]
+        stream.register_events(display_events)
+
+    display_bucket_meta: dict[tuple[str, str], tuple[str, int]] = {
+        (ev.event_id, b.bucket_id): (b.label, b.outcome_index)
+        for ev in display_events
+        for b in ev.buckets
+    }
+    latest_probs = await list_latest_event_probability_snapshots(
+        db,
+        selected_mv,
+        event_ids=[ev.event_id for ev in display_events],
+        bucket_meta=display_bucket_meta,
+    )
     probs_by_event: dict[str, EventProbabilitySnapshot] = {
         snap.event_id: snap for snap in latest_probs
     }
@@ -2063,8 +2095,9 @@ async def _build_terminal_snapshot_response(
 
     missing_book_events: list[str] = []
     missing_ens_events: list[WeatherEvent] = []
+    live_event_ids = {e.event_id for e in live_events}
 
-    for event in events:
+    for event in display_events:
         books: dict[str, OrderBookSnapshot] = {}
         for bucket in event.buckets:
             live_book = stream.get_snapshot(
@@ -2075,7 +2108,7 @@ async def _build_terminal_snapshot_response(
             if live_book is not None:
                 books[bucket.bucket_id] = live_book
         books_by_event[event.event_id] = books
-        if not books and event.buckets:
+        if not books and event.buckets and (not live_event_ids or event.event_id in live_event_ids or event.event_id in open_event_ids):
             missing_book_events.append(event.event_id)
 
         icao = event.station.icao.upper()
@@ -2140,8 +2173,6 @@ async def _build_terminal_snapshot_response(
             if match is not None:
                 ensembles_by_event[event.event_id] = match
 
-    fills = await store.list_fills(limit=2000)
-    raw_positions = await store.list_positions()
     positions: list[PositionRecord] = []
     for pos in raw_positions:
         if pos.status != "OPEN":
@@ -2210,9 +2241,10 @@ async def _build_terminal_snapshot_response(
         for a in raw_audit
     ]
 
-    screener, xrays = _build_terminal_views(
+    screener, xrays = await asyncio.to_thread(
+        _build_terminal_views,
         now=now,
-        events=events,
+        events=display_events,
         model_versions=model_versions,
         strategy_versions=strategy_versions,
         selected_mv=selected_mv,
@@ -2227,9 +2259,12 @@ async def _build_terminal_snapshot_response(
         audit_items=audit_items,
     )
 
-    all_events_by_id = {
-        e.event_id: e for e in await db.list_weather_events(active_only=False)
-    }
+    all_events_by_id: dict[str, WeatherEvent] = {e.event_id: e for e in events}
+    for p in positions:
+        if p.status in ("CLOSED", "SETTLED") and p.event_id not in all_events_by_id:
+            ev_missing = await db.get_weather_event(p.event_id, active_only=False)
+            if ev_missing is not None:
+                all_events_by_id[p.event_id] = ev_missing
     buy_stats_by_bucket: dict[tuple[str, str, str, str], tuple[float, float]] = {}
     for f in fills:
         if f.side == "BUY":

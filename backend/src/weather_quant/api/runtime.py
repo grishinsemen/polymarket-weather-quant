@@ -961,7 +961,13 @@ class AutonomousRuntime:
         events = list(self._reactive_events_by_id.values())
         if not events:
             db: Database = self.app.state.db
-            events = await db.list_weather_events(active_only=True)
+            events = [
+                ev
+                for ev in await db.list_weather_events(active_only=True)
+                if settlement_close_utc(ev) > now_utc
+            ]
+        else:
+            events = [ev for ev in events if settlement_close_utc(ev) > now_utc]
         if not events:
             return 0
         strategy_engine = getattr(self.app.state, "strategy_engine", None)
@@ -1292,12 +1298,16 @@ class AutonomousRuntime:
             bot = getattr(self.app.state, "telegram_bot", None)
             await self._archive_new_metars(db, latest_metars, archive, bot, now_utc)
 
-            # 2. Register events on CLOB stream, refresh cold/stale books via REST fallback, and push live_tick early
+            # 2. Register ONLY active (unexpired) events on CLOB stream, refresh cold/stale books via REST fallback
             strategy_engine = await self._get_strategy_engine()
             stale_threshold = strategy_engine.manifest.stale_feed_seconds
             stream = self._get_clob_stream()
-            stream.register_events(events)
             active_events = [e for e in events if settlement_close_utc(e) > now_utc]
+            sync_active_fn = getattr(stream, "sync_active_events", None)
+            if callable(sync_active_fn):
+                sync_active_fn(active_events)
+            else:
+                stream.register_events(active_events)
             active_token_ids = [b.token_id for e in active_events for b in e.buckets]
             stale_tokens = stream.stale_token_ids(
                 active_token_ids,
@@ -1352,7 +1362,7 @@ class AutonomousRuntime:
             if self._orderbook_archive_task is None or self._orderbook_archive_task.done():
                 book_snapshots = [
                     snap
-                    for event in events
+                    for event in active_events
                     for bucket in event.buckets
                     if (
                         snap := stream.get_snapshot(

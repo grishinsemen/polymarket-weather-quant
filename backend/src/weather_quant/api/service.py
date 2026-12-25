@@ -218,9 +218,10 @@ class StationRadarService:
     async def broadcast_state(self, state: RadarStateResponse) -> None:
         if not self._ws_clients:
             return
+        payload = await asyncio.to_thread(state.model_dump, mode="json")
         frame: dict[str, Any] = {
             "type": "state_snapshot",
-            "payload": state.model_dump(mode="json"),
+            "payload": payload,
         }
         stale: list[WebSocket] = []
         for ws in list(self._ws_clients):

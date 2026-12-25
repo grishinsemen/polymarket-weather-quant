@@ -241,6 +241,29 @@ class ClobOrderBookStream:
         for event in events:
             self.register_event(event)
 
+    def sync_active_events(self, events: list[WeatherEvent]) -> None:
+        """Replace active subscriptions with *events*, pruning expired tokens and books."""
+        new_events: dict[str, WeatherEvent] = {}
+        new_token_meta: dict[str, tuple[str, str]] = {}
+        for event in events:
+            new_events[event.event_id] = event
+            for bucket in event.buckets:
+                new_token_meta[bucket.token_id] = (event.event_id, bucket.bucket_id)
+
+        old_tokens = set(self._token_meta.keys())
+        new_tokens = set(new_token_meta.keys())
+        removed_tokens = old_tokens - new_tokens
+        added_tokens = new_tokens - self._subscribed_tokens
+
+        self._events = new_events
+        self._token_meta = new_token_meta
+        for tid in removed_tokens:
+            self._books.pop(tid, None)
+            self._subscribed_tokens.discard(tid)
+
+        if added_tokens or (removed_tokens and self._ws_connected):
+            self._subscription_changed.set()
+
     def active_token_ids(self) -> list[str]:
         return list(self._token_meta.keys())
 
@@ -679,8 +702,22 @@ class ClobOrderBookStream:
         self._subscription_changed.clear()
         token_ids = self.active_token_ids()
         if not token_ids:
+            self._subscribed_tokens.clear()
             return
-        await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
+        chunk_size = 500
+        if len(token_ids) <= chunk_size:
+            await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
+        else:
+            await ws.send(json.dumps({"assets_ids": token_ids[:chunk_size], "type": "market"}))
+            for idx in range(chunk_size, len(token_ids), chunk_size):
+                await ws.send(
+                    json.dumps(
+                        {
+                            "assets_ids": token_ids[idx : idx + chunk_size],
+                            "operation": "subscribe",
+                        }
+                    )
+                )
         self._subscribed_tokens = set(token_ids)
 
     async def _ping_loop(self, ws: WsConnection, session_done: asyncio.Event) -> None:

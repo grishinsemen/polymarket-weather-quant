@@ -1273,3 +1273,92 @@ async def test_metar_poll_seeds_wn3_after_loading_hist_ensembles(tmp_path: Path)
         assert "EDDM" in wn3_feed._daily_extremes_by_icao
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. CLOB WS active-only sync + 500-token chunking & /api/terminal/snapshot filter
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_clob_ws_sync_active_events_prunes_expired_and_chunks_subscribe_at_500() -> None:
+    """sync_active_events must drop expired tokens/books and chunk >500 tokens into market + subscribe."""
+    import json
+    from weather_quant.clob.orderbook_ws import ClobOrderBookStream
+
+    eddm = get_station("EDDM")
+    assert eddm is not None
+    old_ev = _make_event(eddm, date(2026, 11, 30), "ev-old")
+    live_ev = _make_event(eddm, date(2026, 12, 26), "ev-live")
+
+    stream = ClobOrderBookStream()
+    stream.register_events([old_ev, live_ev])
+    assert len(stream.active_token_ids()) == len(old_ev.buckets) + len(live_ev.buckets)
+
+    # Prune to live_ev only
+    stream.sync_active_events([live_ev])
+    assert set(stream.active_token_ids()) == {b.token_id for b in live_ev.buckets}
+    assert old_ev.event_id not in {e.event_id for e in stream.registered_events()}
+
+    # Build 650 tokens (>500) and verify chunked subscribe frames
+    many_events = [
+        _make_event(eddm, date(2026, 12, 26), f"ev-big-{i}")
+        for i in range(100)  # 100 * 7 = 700 tokens
+    ]
+    stream.sync_active_events(many_events)
+
+    sent_frames: list[dict[str, Any]] = []
+
+    class _DummyWs:
+        async def send(self, msg: str) -> None:
+            sent_frames.append(json.loads(msg))
+
+        async def recv(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            pass
+
+    await stream._send_subscribe(_DummyWs())
+    assert len(sent_frames) == 2
+    assert sent_frames[0]["type"] == "market"
+    assert len(sent_frames[0]["assets_ids"]) == 500
+    assert sent_frames[1]["operation"] == "subscribe"
+    assert len(sent_frames[1]["assets_ids"]) == 200
+
+
+@pytest.mark.asyncio
+async def test_terminal_snapshot_filters_old_settled_and_never_registers_expired_on_ws(tmp_path: Path) -> None:
+    """/api/terminal/snapshot must keep live + recent settled (<=36h) only and register ONLY live events on CLOB WS."""
+    t0 = datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc)
+    clock = VirtualClock(t0)
+    db_path = str(tmp_path / "term_filter.db")
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        eddm = get_station("EDDM")
+        assert eddm is not None
+        ev_ancient = _make_event(eddm, date(2026, 12, 5), "ev-ancient")
+        ev_recent_settled = _make_event(eddm, date(2026, 12, 24), "ev-recent-settled")
+        ev_live = _make_event(eddm, date(2026, 12, 26), "ev-live-active")
+        for ev in (ev_ancient, ev_recent_settled, ev_live):
+            await db.upsert_weather_event(ev)
+    finally:
+        await db.close()
+
+    app = create_app(db_path=db_path, clock=clock, enable_background_poll=False, archive_dir=str(tmp_path / "arch"))
+    with TestClient(app) as client:
+        resp = client.get("/api/terminal/snapshot?include_demo=false")
+        assert resp.status_code == 200
+        body = resp.json()
+        xray_ids = set(body["xrays"].keys())
+        assert "ev-live-active" in xray_ids
+        assert "ev-recent-settled" in xray_ids
+        assert "ev-ancient" not in xray_ids
+
+        # CLOB WS must ONLY have live event tokens registered (never settled/ancient!)
+        registered_tokens = set(app.state.clob_stream.active_token_ids())
+        assert {b.token_id for b in ev_live.buckets}.issubset(registered_tokens)
+        assert not ({b.token_id for b in ev_ancient.buckets} & registered_tokens)
+        assert not ({b.token_id for b in ev_recent_settled.buckets} & registered_tokens)
+

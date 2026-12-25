@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
 from contextlib import asynccontextmanager
@@ -122,8 +123,9 @@ def create_app(
         radar_service.register_ws(websocket)
         try:
             state = await radar_service.get_state()
+            payload = await asyncio.to_thread(state.model_dump, mode="json")
             await websocket.send_json(
-                {"type": "state_snapshot", "payload": state.model_dump(mode="json")}
+                {"type": "state_snapshot", "payload": payload}
             )
             while True:
                 msg = await websocket.receive_text()
