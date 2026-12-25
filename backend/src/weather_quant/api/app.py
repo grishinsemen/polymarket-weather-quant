@@ -110,16 +110,7 @@ def create_app(
 
     @fastapi_app.get("/api/health")
     async def health() -> dict[str, object]:
-        state = await radar_service.get_state()
-        return {
-            "status": "ok",
-            "active_model_version": state.active_model_version,
-            "active_strategy_version": state.active_strategy_version,
-            "station_count": len(state.catalog_stations),
-            "active_event_count": state.eligible_count,
-            "quarantined_count": state.quarantined_count,
-            "server_time_utc": state.server_time_utc.isoformat(),
-        }
+        return await radar_service.get_health_summary()
 
     @fastapi_app.get("/api/state", response_model=RadarStateResponse)
     async def get_state() -> RadarStateResponse:

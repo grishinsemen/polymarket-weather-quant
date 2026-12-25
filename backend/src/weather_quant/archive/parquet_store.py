@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
 import shutil
 import tempfile
 import time
+from array import array
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
 
@@ -29,6 +32,8 @@ from weather_quant.domain.models import (
     OrderBookSnapshot,
     OrderLevel,
 )
+from weather_quant.probability.engine import select_bias_candidates_by_local_date
+from weather_quant.probability.student_t_emos import HIST_BIAS_DIRECT_NWP_KEYS
 
 ArchiveKind = Literal["orderbook", "metar", "ensemble"]
 TModel = TypeVar("TModel", OrderBookSnapshot, MetarObservation, EnsembleSnapshot)
@@ -163,6 +168,58 @@ class OrderBookMetadataScan:
 
 _LEVEL_CACHE_LIMIT = 30_000
 _ENRICHMENT_META_MARKERS = ("shadow_models", "weathernext3_gee", "direct_nwp", "mosmix_s_")
+HIST_BIAS_STRIPPED_TOP_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "cloud_cover",
+        "cloud_cover_timestamps_utc",
+        "relative_humidity_2m",
+        "wind_direction_10m",
+        "wind_speed_10m",
+    }
+)
+
+
+def compact_historical_bias_snapshot(snap: EnsembleSnapshot) -> EnsembleSnapshot:
+    """Compact an EnsembleSnapshot strictly for in-memory historical bias/AR(1) caching.
+
+    - Converts each member trajectory row to ``array('d')`` via ``model_copy`` (preserving full
+      Pydantic validation on creation; never uses ``model_construct``).
+    - Strips top-level live-only weather arrays, ``shadow_models.cloud_cover``, and shadow-only
+      ``direct_nwp`` keys outside ``HIST_BIAS_DIRECT_NWP_KEYS``.
+    - Leaves ``weathernext3_gee``, ``model_hourly_means_c``, ``mos_anchors_by_date``,
+      ``shadow_models`` model trajectories, and all ``HIST_BIAS_DIRECT_NWP_KEYS`` intact.
+    - Never mutates *snap* or its metadata dict in-place.
+    """
+    raw_meta = snap.metadata
+    if isinstance(raw_meta, dict):
+        new_meta: dict[str, Any] = {
+            k: v for k, v in raw_meta.items() if k not in HIST_BIAS_STRIPPED_TOP_METADATA_KEYS
+        }
+        dnwp = new_meta.get("direct_nwp")
+        if isinstance(dnwp, dict):
+            kept_dnwp = {dk: dv for dk, dv in dnwp.items() if dk in HIST_BIAS_DIRECT_NWP_KEYS}
+            if kept_dnwp:
+                new_meta["direct_nwp"] = kept_dnwp
+            else:
+                new_meta.pop("direct_nwp", None)
+        shadow = new_meta.get("shadow_models")
+        if isinstance(shadow, dict) and "cloud_cover" in shadow:
+            new_meta["shadow_models"] = {
+                sk: sv for sk, sv in shadow.items() if sk != "cloud_cover"
+            }
+    else:
+        new_meta = {}
+
+    compact_members: list[Any] = [
+        row if isinstance(row, array) and row.typecode == "d" else array("d", row)
+        for row in snap.member_temps_c
+    ]
+    return snap.model_copy(
+        update={
+            "member_temps_c": compact_members,
+            "metadata": new_meta,
+        }
+    )
 
 
 def _extract_enrichment_dedupe_tag(raw_meta: Any) -> str:
@@ -1096,6 +1153,249 @@ class ParquetArchiveStore:
 
         items.sort(key=lambda s: _ensure_utc(s.ingested_at_utc))
         return items
+
+    def read_historical_bias_ensemble_snapshots(
+        self,
+        *,
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+        use_freshest_premarket: bool = True,
+        tz_by_icao: Mapping[str, str] | None = None,
+        stations_filter: set[str] | frozenset[str] | None = None,
+        existing_by_key: Mapping[tuple[str, datetime, datetime], EnsembleSnapshot] | None = None,
+    ) -> list[EnsembleSnapshot]:
+        """Streaming, low-RAM historical ensemble loader strictly for ``_hist_ensembles_cache``.
+
+        1. Pass 1: metadata-only 6-hour dedupe (identical keys/ranking to
+           ``read_latest_ensemble_snapshots(dedupe_by='station_day')``).
+        2. Pass 2: streaming ``iter_batches`` over ``hourly_timestamps_json`` + Arrow C++ check
+           that ``member_temps_json`` is non-empty (no giant JSON strings converted to Python),
+           selecting one snapshot per ``(station, local_date)`` via the shared engine rule
+           (unknown stations outside ``STATION_CATALOG`` are kept unfiltered).
+        3. Pass 3: reuse already-loaded snapshots from ``existing_by_key`` by
+           ``(station_icao, fetched_at_utc, ingested_at_utc)``; decode only new winners via
+           streaming ``iter_batches``, validate with Pydantic, and compact with ``array('d')``
+           + historical-only metadata stripping.
+        """
+        kind_dir = self.base_dir / "ensemble"
+        if not kind_dir.exists():
+            return []
+
+        start_norm = _ensure_utc(start_utc) if start_utc is not None else None
+        end_norm = _ensure_utc(end_utc) if end_utc is not None else None
+        min_date = start_norm.date().isoformat() if start_norm is not None else None
+        max_date = end_norm.date().isoformat() if end_norm is not None else None
+        allowed_icaos = {s.strip().upper() for s in stations_filter} if stations_filter else None
+        keep: Literal["latest", "earliest"] = "latest" if use_freshest_premarket else "earliest"
+
+        tz_cache: dict[str, ZoneInfo | timezone] = {}
+        for cat_icao, cat_st in STATION_CATALOG.items():
+            try:
+                tz_cache[cat_icao.strip().upper()] = ZoneInfo(cat_st.timezone)
+            except Exception:
+                tz_cache[cat_icao.strip().upper()] = timezone.utc
+        if tz_by_icao:
+            for k, tz_name in tz_by_icao.items():
+                try:
+                    tz_cache[k.strip().upper()] = ZoneInfo(tz_name)
+                except Exception:
+                    tz_cache[k.strip().upper()] = timezone.utc
+        known_stations = set(tz_cache.keys())
+
+        # Pass 1: lightweight metadata scan + 6-hour dedupe (exact parity with read_latest_ensemble_snapshots)
+        winners: dict[tuple[str, ...], tuple[tuple[datetime, datetime], Path, int, str, datetime, datetime]] = {}
+        try:
+            for part_dir in sorted(kind_dir.glob("dt=*")):
+                dt_str = part_dir.name.removeprefix("dt=")
+                if min_date is not None and dt_str < min_date:
+                    continue
+                if max_date is not None and dt_str > max_date:
+                    continue
+                for file_path in sorted(part_dir.glob("*.parquet")):
+                    meta = pq.read_table(
+                        file_path,
+                        columns=["station_icao", "fetched_at_utc", "ingested_at_utc"],
+                        use_threads=False,
+                    )
+                    if meta.num_rows == 0:
+                        continue
+                    st_col = meta.column("station_icao").to_pylist()
+                    ft_col = meta.column("fetched_at_utc").to_pylist()
+                    in_col = meta.column("ingested_at_utc").to_pylist()
+                    del meta
+                    for idx in range(len(st_col)):
+                        icao = str(st_col[idx]).strip().upper()
+                        if allowed_icaos is not None and icao not in allowed_icaos:
+                            continue
+                        ingested = _ensure_utc(in_col[idx])
+                        if start_norm is not None and ingested < start_norm:
+                            continue
+                        if end_norm is not None and ingested > end_norm:
+                            continue
+                        fetched = _ensure_utc(ft_col[idx])
+                        if keep == "latest" and tz_by_icao is not None:
+                            st_tz = tz_cache.get(icao, timezone.utc)
+                            eff_ts = fetched if fetched >= ingested else ingested
+                            local_ing = ingested.astimezone(st_tz)
+                            pre02_tag = (
+                                "pre02"
+                                if (local_ing.hour, local_ing.minute, local_ing.second, local_ing.microsecond)
+                                <= (2, 0, 0, 0)
+                                else "post02"
+                            )
+                            key: tuple[str, ...] = (icao, eff_ts.astimezone(st_tz).date().isoformat(), pre02_tag)
+                        elif keep == "latest":
+                            st_tz = tz_cache.get(icao, timezone.utc)
+                            local_ing = ingested.astimezone(st_tz)
+                            pre02_tag = (
+                                "pre02"
+                                if (local_ing.hour, local_ing.minute, local_ing.second, local_ing.microsecond)
+                                <= (2, 0, 0, 0)
+                                else "post02"
+                            )
+                            key = (icao, ingested.date().isoformat(), str(ingested.hour // 6), pre02_tag)
+                        else:
+                            key = (icao, ingested.date().isoformat())
+                        rank_ts = (fetched, ingested) if keep == "latest" else (ingested, fetched)
+                        prev = winners.get(key)
+                        if prev is None:
+                            winners[key] = (rank_ts, file_path, idx, icao, fetched, ingested)
+                        elif keep == "latest" and rank_ts > prev[0]:
+                            winners[key] = (rank_ts, file_path, idx, icao, fetched, ingested)
+                        elif keep == "earliest" and rank_ts < prev[0]:
+                            winners[key] = (rank_ts, file_path, idx, icao, fetched, ingested)
+
+            self.release_unused_memory()
+            if not winners:
+                return []
+
+            # Pass 2: streaming non-empty member_temps_json check + hourly_timestamps_json extraction
+            by_file_pass2: dict[Path, dict[int, tuple[str, datetime, datetime]]] = defaultdict(dict)
+            for _rank_ts, file_path, idx, icao, fetched, ingested in winners.values():
+                by_file_pass2[file_path][idx] = (icao, fetched, ingested)
+
+            candidates_by_icao: dict[str, list[tuple[datetime, Sequence[datetime], tuple[Path, int, tuple[str, datetime, datetime]]]]] = defaultdict(list)
+            selected_unique: dict[tuple[Path, int], tuple[str, datetime, datetime]] = {}
+
+            for file_path, idx_map in sorted(by_file_pass2.items()):
+                disk_idx_map: dict[int, tuple[str, datetime, datetime]] = {}
+                reused_rows: dict[int, tuple[str, datetime, datetime, Sequence[datetime]]] = {}
+                if existing_by_key:
+                    for row_idx, (icao, fetched, ingested) in idx_map.items():
+                        rkey = (icao, fetched, ingested)
+                        cached_snap = existing_by_key.get(rkey)
+                        if cached_snap is not None:
+                            if cached_snap.member_temps_c and cached_snap.hourly_timestamps_utc:
+                                reused_rows[row_idx] = (icao, fetched, ingested, cached_snap.hourly_timestamps_utc)
+                        else:
+                            disk_idx_map[row_idx] = (icao, fetched, ingested)
+                else:
+                    disk_idx_map = idx_map
+
+                disk_rows_ts: dict[int, list[datetime]] = {}
+                if disk_idx_map:
+                    pf = pq.ParquetFile(file_path)
+                    row_base = 0
+                    for batch in pf.iter_batches(
+                        batch_size=64,
+                        columns=["hourly_timestamps_json", "member_temps_json"],
+                    ):
+                        n_b = batch.num_rows
+                        wanted_local = sorted(
+                            r - row_base for r in disk_idx_map if row_base <= r < row_base + n_b
+                        )
+                        if wanted_local:
+                            sub = batch.take(wanted_local)
+                            mt_col = sub.column("member_temps_json")
+                            trimmed = pc.utf8_trim_whitespace(mt_col)
+                            non_empty = pc.and_(
+                                pc.is_valid(mt_col),
+                                pc.and_(
+                                    pc.not_equal(trimmed, pa.scalar("[]")),
+                                    pc.not_equal(trimmed, pa.scalar("")),
+                                ),
+                            ).to_pylist()
+                            ts_col = sub.column("hourly_timestamps_json").to_pylist()
+                            del sub, mt_col, trimmed
+                            for loc_i, ok_m, raw_ts in zip(wanted_local, non_empty, ts_col):
+                                if not ok_m or not raw_ts:
+                                    continue
+                                raw_list = json.loads(raw_ts)
+                                if not raw_list:
+                                    continue
+                                disk_rows_ts[row_base + loc_i] = [
+                                    _ensure_utc(datetime.fromisoformat(ts_str)) for ts_str in raw_list
+                                ]
+                        row_base += n_b
+                        del batch
+                    del pf
+                    self.release_unused_memory()
+
+                # Process rows in deterministic ascending row_idx order so tie-breaking matches cold load
+                for row_idx in sorted(idx_map.keys()):
+                    icao, fetched, ingested = idx_map[row_idx]
+                    rkey = (icao, fetched, ingested)
+                    if row_idx in reused_rows:
+                        ts_seq: Sequence[datetime] = reused_rows[row_idx][3]
+                    elif row_idx in disk_rows_ts:
+                        ts_seq = disk_rows_ts[row_idx]
+                    else:
+                        continue
+                    if icao not in known_stations:
+                        selected_unique[(file_path, row_idx)] = rkey
+                    else:
+                        candidates_by_icao[icao].append((ingested, ts_seq, (file_path, row_idx, rkey)))
+
+            for icao, cands in candidates_by_icao.items():
+                chosen_by_day = select_bias_candidates_by_local_date(
+                    cands,
+                    station_tz=tz_cache[icao],
+                    select_freshest_premarket=use_freshest_premarket,
+                    target_dates=None,
+                    decision_time_utc=None,
+                )
+                for fp_sel, ridx_sel, rkey_sel in chosen_by_day.values():
+                    selected_unique[(fp_sel, ridx_sel)] = rkey_sel
+
+            # Pass 3: reuse already-loaded objects and stream-decode only newly selected rows
+            items: list[EnsembleSnapshot] = []
+            to_decode_by_file: dict[Path, set[int]] = defaultdict(set)
+            for (fp_sel, ridx_sel), rkey_sel in selected_unique.items():
+                cached_snap = existing_by_key.get(rkey_sel) if existing_by_key else None
+                if cached_snap is not None:
+                    items.append(cached_snap)
+                else:
+                    to_decode_by_file[fp_sel].add(ridx_sel)
+
+            for file_path, wanted_set in sorted(to_decode_by_file.items()):
+                pf = pq.ParquetFile(file_path)
+                row_base = 0
+                for batch in pf.iter_batches(batch_size=32):
+                    n_b = batch.num_rows
+                    wanted_local = sorted(
+                        r - row_base for r in wanted_set if row_base <= r < row_base + n_b
+                    )
+                    if wanted_local:
+                        sub = batch.take(wanted_local)
+                        rows = sub.to_pylist()
+                        del sub
+                        for row in rows:
+                            snap = _row_to_ensemble(row)
+                            items.append(compact_historical_bias_snapshot(snap))
+                        del rows
+                    row_base += n_b
+                    del batch
+                del pf
+                self.release_unused_memory()
+
+            items.sort(key=lambda s: _ensure_utc(s.ingested_at_utc))
+            return items
+        finally:
+            gc.collect()
+            self.release_unused_memory()
+
+    async def aread_historical_bias_ensemble_snapshots(self, **kwargs: Any) -> list[EnsembleSnapshot]:
+        return await asyncio.to_thread(self.read_historical_bias_ensemble_snapshots, **kwargs)
 
     def read_latest_orderbook_snapshots(
         self,

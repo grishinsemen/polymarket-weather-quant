@@ -379,6 +379,30 @@ class TelegramRadarBot:
             lines.append(f"Last WS error: {last_error}")
         return await self._dispatch_once(key, "\n".join(lines))
 
+    async def notify_runtime_alert(
+        self,
+        *,
+        alert_code: str,
+        summary: str,
+        detail: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Alert operator on repeated runtime degradation (e.g. historical cache reload failures)."""
+        if not self.enabled:
+            return False
+        if now_utc is None:
+            ref_now = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            ref_now = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            ref_now = now_utc.astimezone(timezone.utc)
+        bucket_5m = int(ref_now.timestamp() // 300)
+        key: DedupKey = ("RUNTIME", "*", "runtime", f"{alert_code}:{bucket_5m}")
+        lines = [f"ALERT | {alert_code}", summary]
+        if detail:
+            lines.append(detail)
+        return await self._dispatch_once(key, "\n".join(lines))
+
     async def send_daily_digest(
         self,
         summary: PortfolioSummary,

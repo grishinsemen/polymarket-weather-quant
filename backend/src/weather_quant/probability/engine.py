@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -93,6 +94,120 @@ DEFAULT_BIAS_SHRINKAGE_DAYS = 6.0
 DEFAULT_SCALE_SHRINKAGE_DAYS = 6.0
 Z_P90 = 1.2815515655446004
 MIN_FULL_LOCAL_DAY_HOURS = 23
+
+
+def bias_premarket_cutoff_utc(
+    local_date: date,
+    station_tz: ZoneInfo | timezone,
+) -> datetime:
+    """Canonical local 00:00 + 2h UTC cutoff shared by archive history loader and bias engine."""
+    return (
+        datetime(local_date.year, local_date.month, local_date.day, 0, 0, tzinfo=station_tz)
+        .astimezone(timezone.utc)
+        + timedelta(hours=2)
+    )
+
+
+def covered_local_dates_from_timestamps(
+    timestamps_utc: Sequence[datetime],
+    station_tz: ZoneInfo | timezone,
+    *,
+    min_hours: int = MIN_FULL_LOCAL_DAY_HOURS,
+) -> set[date]:
+    """Return local dates with at least *min_hours* hourly timestamps in *station_tz*."""
+    day_counts: dict[date, int] = {}
+    for ts in timestamps_utc:
+        d_ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(station_tz).date()
+        day_counts[d_ts] = day_counts.get(d_ts, 0) + 1
+    return {d_ts for d_ts, cnt in day_counts.items() if cnt >= min_hours}
+
+
+def select_bias_candidates_by_local_date(
+    candidates: Sequence[tuple[datetime, Sequence[datetime], Any]],
+    *,
+    station_tz: ZoneInfo | timezone,
+    select_freshest_premarket: bool,
+    target_dates: set[date] | None = None,
+    decision_time_utc: datetime | None = None,
+    min_hours: int = MIN_FULL_LOCAL_DAY_HOURS,
+) -> dict[date, Any]:
+    """Select one historical ensemble candidate per local_date using the canonical engine rule.
+
+    Each candidate is ``(ingested_at_utc, hourly_timestamps_utc, payload)`` where ``payload`` has
+    already been verified to contain non-empty member temperatures.
+    """
+    if not candidates:
+        return {}
+    decision_utc: datetime | None = None
+    if decision_time_utc is not None:
+        decision_utc = (
+            decision_time_utc
+            if decision_time_utc.tzinfo
+            else decision_time_utc.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+
+    ordered = sorted(
+        candidates,
+        key=lambda item: (
+            item[0] if item[0].tzinfo else item[0].replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc),
+    )
+    selected: dict[date, Any] = {}
+    if select_freshest_premarket:
+        cutoffs: dict[date, datetime] = (
+            {d: bias_premarket_cutoff_utc(d, station_tz) for d in target_dates}
+            if target_dates is not None
+            else {}
+        )
+        remaining: set[date] | None = set(target_dates) if target_dates is not None else None
+        for ingested_raw, timestamps_utc, payload in reversed(ordered):
+            if remaining is not None and not remaining:
+                break
+            if not timestamps_utc:
+                continue
+            s_ingested = (
+                ingested_raw if ingested_raw.tzinfo else ingested_raw.replace(tzinfo=timezone.utc)
+            ).astimezone(timezone.utc)
+            if decision_utc is not None and s_ingested >= decision_utc:
+                continue
+            covered_days = covered_local_dates_from_timestamps(
+                timestamps_utc, station_tz, min_hours=min_hours
+            )
+            for d in covered_days:
+                if remaining is not None:
+                    if d not in remaining:
+                        continue
+                    cutoff = cutoffs[d]
+                    if s_ingested <= cutoff:
+                        selected[d] = payload
+                        remaining.remove(d)
+                else:
+                    if d in selected:
+                        continue
+                    cutoff = cutoffs.get(d)
+                    if cutoff is None:
+                        cutoff = bias_premarket_cutoff_utc(d, station_tz)
+                        cutoffs[d] = cutoff
+                    if s_ingested <= cutoff:
+                        selected[d] = payload
+    else:
+        remaining_early: set[date] | None = set(target_dates) if target_dates is not None else None
+        for _ingested_raw, timestamps_utc, payload in ordered:
+            if remaining_early is not None and not remaining_early:
+                break
+            if not timestamps_utc:
+                continue
+            covered_days = covered_local_dates_from_timestamps(
+                timestamps_utc, station_tz, min_hours=min_hours
+            )
+            for d in covered_days:
+                if remaining_early is not None:
+                    if d in remaining_early:
+                        selected[d] = payload
+                        remaining_early.remove(d)
+                elif d not in selected:
+                    selected[d] = payload
+    return selected
 
 
 def ensemble_covers_local_date(
@@ -1008,6 +1123,7 @@ class EnsembleProbabilityEngine:
             if wn3_gee_warmstart_path
             else (DEFAULT_WN3_WARMSTART_PATH if enable_wn3_gee_overlay else None)
         )
+        self._cache_lock = threading.Lock()
         self._wn3_bias_cache: dict[tuple[Any, ...], float] = {}
         self.use_direct_nwp_override = bool(use_direct_nwp_override)
         self.use_premarket_d1_boundary = bool(use_premarket_d1_boundary)
@@ -1326,7 +1442,8 @@ class EnsembleProbabilityEngine:
             len(global_bias_obs),
             self.wn3_gee_warmstart_path,
         )
-        cached_b = self._wn3_bias_cache.get(cache_key)
+        with self._cache_lock:
+            cached_b = self._wn3_bias_cache.get(cache_key)
         if cached_b is not None:
             return cached_b
 
@@ -1417,9 +1534,10 @@ class EnsembleProbabilityEngine:
             n_eff = (w_sum * w_sum) / max(sum(w * w for w in s_w), 1e-9)
             res_b = (n_eff * raw_b + shrk * prior_bias) / (n_eff + shrk)
 
-        if len(self._wn3_bias_cache) >= 4096:
-            self._wn3_bias_cache.clear()
-        self._wn3_bias_cache[cache_key] = res_b
+        with self._cache_lock:
+            if len(self._wn3_bias_cache) >= 4096:
+                self._wn3_bias_cache.clear()
+            self._wn3_bias_cache[cache_key] = res_b
         return res_b
 
     def _excluded_shadow_models(
@@ -1525,7 +1643,8 @@ class EnsembleProbabilityEngine:
             len(recent_bias_obs),
             ws_day_key,
         )
-        cached_s = self._merged_station_cache.get(s_cache_key)
+        with self._cache_lock:
+            cached_s = self._merged_station_cache.get(s_cache_key)
         reuse_merged_station = cached_s is not None and cached_s[0] is recent_bias_obs
         live_station_out: tuple[DailyBiasObservation, ...] | None = cached_s[1] if reuse_merged_station else None
 
@@ -1535,7 +1654,8 @@ class EnsembleProbabilityEngine:
             polarity.value,
             ws_day_key,
         )
-        cached_g = self._merged_global_cache.get(g_cache_key)
+        with self._cache_lock:
+            cached_g = self._merged_global_cache.get(g_cache_key)
         reuse_merged_global = cached_g is not None and cached_g[0] is global_bias_obs
         merged_global_out: tuple[DailyBiasObservation, ...] | None = cached_g[1] if reuse_merged_global else None
 
@@ -1654,15 +1774,17 @@ class EnsembleProbabilityEngine:
 
         if live_station_out is None:
             live_station_out = tuple(live_station)
-            if len(self._merged_station_cache) >= 512:
-                self._merged_station_cache.clear()
-            self._merged_station_cache[s_cache_key] = (recent_bias_obs, live_station_out)
+            with self._cache_lock:
+                if len(self._merged_station_cache) >= 512:
+                    self._merged_station_cache.clear()
+                self._merged_station_cache[s_cache_key] = (recent_bias_obs, live_station_out)
 
         if merged_global_out is None:
             merged_global_out = tuple(merged_global)
-            if len(self._merged_global_cache) >= 32:
-                self._merged_global_cache.clear()
-            self._merged_global_cache[g_cache_key] = (global_bias_obs, merged_global_out)
+            with self._cache_lock:
+                if len(self._merged_global_cache) >= 32:
+                    self._merged_global_cache.clear()
+                self._merged_global_cache[g_cache_key] = (global_bias_obs, merged_global_out)
 
         return live_station_out, merged_global_out
 
@@ -3302,6 +3424,23 @@ async def _load_bucket_metadata(db: Database) -> dict[tuple[str, str], tuple[str
     return mapping
 
 
+async def _load_bucket_metadata_for_event(
+    db: Database,
+    event_id: str,
+) -> dict[tuple[str, str], tuple[str, int]]:
+    """Map (event_id, bucket_id) -> (label, outcome_index) for a single Weather Event."""
+    get_ev = getattr(db, "get_weather_event", None)
+    if callable(get_ev):
+        event = await get_ev(event_id, active_only=False)
+        if event is None:
+            return {}
+        return {
+            (event.event_id, bucket.bucket_id): (bucket.label, bucket.outcome_index)
+            for bucket in event.buckets
+        }
+    return await _load_bucket_metadata(db)
+
+
 def _rows_to_snapshot(
     rows: Sequence[Any],
     bucket_meta: dict[tuple[str, str], tuple[str, int]],
@@ -3388,7 +3527,7 @@ async def get_latest_event_probability_snapshot(
     if not rows:
         return None
 
-    bucket_meta = await _load_bucket_metadata(db)
+    bucket_meta = await _load_bucket_metadata_for_event(db, event_id)
     return _rows_to_snapshot(rows, bucket_meta)
 
 
@@ -3515,58 +3654,20 @@ def build_daily_bias_observations_from_history(
         return []
 
     # Pick either the freshest strict pre-day snapshot (<= local 02:00) or legacy earliest snapshot
-    ens_by_day: dict[date, EnsembleSnapshot] = {}
-    sorted_ens = sorted(
-        (e for e in ensembles if e.station_icao.strip().upper() == target_icao),
-        key=lambda e: (
-            e.ingested_at_utc
-            if e.ingested_at_utc.tzinfo
-            else e.ingested_at_utc.replace(tzinfo=timezone.utc)
-        ),
+    station_candidates = [
+        (snap.ingested_at_utc, snap.hourly_timestamps_utc, snap)
+        for snap in ensembles
+        if snap.station_icao.strip().upper() == target_icao
+        and snap.hourly_timestamps_utc
+        and snap.member_temps_c
+    ]
+    ens_by_day: dict[date, EnsembleSnapshot] = select_bias_candidates_by_local_date(
+        station_candidates,
+        station_tz=tz,
+        select_freshest_premarket=select_freshest_premarket,
+        target_dates=set(metars_by_day),
+        decision_time_utc=decision_utc,
     )
-    if select_freshest_premarket:
-        day_cutoffs = {
-            d: datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz).astimezone(timezone.utc) + timedelta(hours=2)
-            for d in metars_by_day
-        }
-        remaining = set(metars_by_day)
-        for snap in reversed(sorted_ens):
-            if not remaining:
-                break
-            if not snap.hourly_timestamps_utc or not snap.member_temps_c:
-                continue
-            s_ingested = (
-                snap.ingested_at_utc
-                if snap.ingested_at_utc.tzinfo
-                else snap.ingested_at_utc.replace(tzinfo=timezone.utc)
-            ).astimezone(timezone.utc)
-            if decision_utc is not None and s_ingested >= decision_utc:
-                continue
-            day_counts: dict[date, int] = {}
-            for ts in snap.hourly_timestamps_utc:
-                d_ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
-                day_counts[d_ts] = day_counts.get(d_ts, 0) + 1
-            covered_days = {
-                d_ts for d_ts, cnt in day_counts.items() if cnt >= MIN_FULL_LOCAL_DAY_HOURS
-            }
-            for d in covered_days:
-                if d in remaining and s_ingested <= day_cutoffs[d]:
-                    ens_by_day[d] = snap
-                    remaining.remove(d)
-    else:
-        for snap in sorted_ens:
-            if not snap.hourly_timestamps_utc or not snap.member_temps_c:
-                continue
-            day_counts = {}
-            for ts in snap.hourly_timestamps_utc:
-                d_ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(tz).date()
-                day_counts[d_ts] = day_counts.get(d_ts, 0) + 1
-            covered_days = {
-                d_ts for d_ts, cnt in day_counts.items() if cnt >= MIN_FULL_LOCAL_DAY_HOURS
-            }
-            for d in covered_days:
-                if d in metars_by_day and d not in ens_by_day:
-                    ens_by_day[d] = snap
 
     out: list[DailyBiasObservation] = []
     for d in sorted(ens_by_day):

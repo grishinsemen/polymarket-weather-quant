@@ -909,6 +909,19 @@ class Database:
         )
         await self.conn.commit()
 
+    async def count_weather_events(self, active_only: bool = True) -> int:
+        sql = "SELECT COUNT(*) FROM weather_events"
+        if active_only:
+            sql += " WHERE active = 1"
+        async with self.conn.execute(sql) as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]) if row is not None else 0
+
+    async def count_quarantined_events(self) -> int:
+        async with self.conn.execute("SELECT COUNT(*) FROM quarantined_events") as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]) if row is not None else 0
+
     async def list_weather_events(self, active_only: bool = True) -> list[WeatherEvent]:
         sql = "SELECT * FROM weather_events"
         if active_only:

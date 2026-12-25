@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -26,6 +27,7 @@ from weather_quant.domain.models import Bucket, EnsembleSnapshot, Polarity, Stat
 
 _EPS = 1e-9
 _CDF_FLOOR = 1e-6
+_CACHE_LOCK = threading.Lock()
 
 # Learned strictly on 365-day walk-forward history <= 2026-11-24 (zero OOS leakage into 2026-11-25+)
 DEFAULT_REGIONAL_NWP_WEIGHTS: dict[str, tuple[float, float, float]] = {
@@ -455,6 +457,20 @@ def extract_direct_nwp_extremes_c(
         if has_core and len(day_vals) >= min_req:
             out[target_model] = max(day_vals) if polarity == Polarity.HIGHEST else min(day_vals)
     return out
+
+
+# Canonical allowlist of metadata["direct_nwp"] sub-keys read by historical bias extraction
+# (extract_clean_direct_nwp_slots_c is a strict superset of extract_direct_nwp_extremes_c).
+HIST_BIAS_DIRECT_NWP_KEYS: frozenset[str] = frozenset(
+    {
+        "nws_gridpoints_hourly",
+        "national_local_hourly",
+        "hrrr_direct_hourly",
+        "nbm_direct_hourly",
+        "ecmwf_aifs_direct_hourly",
+        "nws_wfo_minmax",
+    }
+)
 
 
 def extract_clean_direct_nwp_slots_c(
@@ -1199,7 +1215,8 @@ def _get_cached_global_pm_priors(
         decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
     )
     ck = (id(global_bias_obs), event_local_date, int(window_days))
-    cached = _GLOBAL_PM_CACHE.get(ck)
+    with _CACHE_LOCK:
+        cached = _GLOBAL_PM_CACHE.get(ck)
     if cached is not None and cached[0] is global_bias_obs:
         max_ts = cached[1]
         if max_ts is None or max_ts < dec_utc:
@@ -1247,9 +1264,10 @@ def _get_cached_global_pm_priors(
 
     max_ts_all = _max_obs_utc(global_bias_obs)
     if max_ts_all is None or max_ts_all < dec_utc:
-        if len(_GLOBAL_PM_CACHE) >= 48:
-            _GLOBAL_PM_CACHE.clear()
-        _GLOBAL_PM_CACHE[ck] = (global_bias_obs, max_ts_all, g_valid, prior_by_model, old3_prior)
+        with _CACHE_LOCK:
+            if len(_GLOBAL_PM_CACHE) >= 48:
+                _GLOBAL_PM_CACHE.clear()
+            _GLOBAL_PM_CACHE[ck] = (global_bias_obs, max_ts_all, g_valid, prior_by_model, old3_prior)
     return g_valid, prior_by_model, old3_prior
 
 
@@ -1845,7 +1863,8 @@ def compute_ewma_t_mle_scale(
         decision_time.replace(tzinfo=timezone.utc) if decision_time.tzinfo is None else decision_time.astimezone(timezone.utc)
     )
     sc_key = (id(global_bias_obs), event_local_date, int(window_days), hl, float(nu), str(obs_field))
-    sc_cached = _GLOBAL_SCALE_CACHE.get(sc_key)
+    with _CACHE_LOCK:
+        sc_cached = _GLOBAL_SCALE_CACHE.get(sc_key)
     use_cached_gp = False
     global_prior = 1.0
     if sc_cached is not None and sc_cached[0] is global_bias_obs:
@@ -1903,9 +1922,10 @@ def compute_ewma_t_mle_scale(
         if all_have_std:
             max_ts_sc = _max_obs_utc(global_bias_obs)
             if max_ts_sc is None or max_ts_sc < dec_utc:
-                if len(_GLOBAL_SCALE_CACHE) >= 48:
-                    _GLOBAL_SCALE_CACHE.clear()
-                _GLOBAL_SCALE_CACHE[sc_key] = (global_bias_obs, max_ts_sc, global_prior)
+                with _CACHE_LOCK:
+                    if len(_GLOBAL_SCALE_CACHE) >= 48:
+                        _GLOBAL_SCALE_CACHE.clear()
+                    _GLOBAL_SCALE_CACHE[sc_key] = (global_bias_obs, max_ts_sc, global_prior)
 
     s_valid = _filter_valid_bias_obs(
         recent_bias_obs,
@@ -2603,7 +2623,8 @@ def compute_adaweather_model_weights(
             bias_shrinkage_days,
             tuple(base_weights.get(m) for m in cands),
         )
-        cached_ada = _ADAWEATHER_CACHE.get(ada_ck)
+        with _CACHE_LOCK:
+            cached_ada = _ADAWEATHER_CACHE.get(ada_ck)
         if cached_ada is not None and cached_ada[0] is global_bias_obs:
             out.update(cached_ada[1])
             return out
@@ -2625,9 +2646,10 @@ def compute_adaweather_model_weights(
         ]
     if not g_valid:
         if ada_ck is not None:
-            if len(_ADAWEATHER_CACHE) >= 256:
-                _ADAWEATHER_CACHE.clear()
-            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+            with _CACHE_LOCK:
+                if len(_ADAWEATHER_CACHE) >= 256:
+                    _ADAWEATHER_CACHE.clear()
+                _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
         return out
 
     # Group strictly by local_date in chronological order for causal per-station bias tracking
@@ -2714,9 +2736,10 @@ def compute_adaweather_model_weights(
     eligible = [m for m in cands if obs_days_cnt[m] >= int(min_obs_days) and ewma_mse_den[m] > _EPS]
     if len(eligible) < 2:
         if ada_ck is not None:
-            if len(_ADAWEATHER_CACHE) >= 256:
-                _ADAWEATHER_CACHE.clear()
-            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+            with _CACHE_LOCK:
+                if len(_ADAWEATHER_CACHE) >= 256:
+                    _ADAWEATHER_CACHE.clear()
+                _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
         return out
 
     mses = {m: ewma_mse_num[m] / ewma_mse_den[m] for m in eligible}
@@ -2730,9 +2753,10 @@ def compute_adaweather_model_weights(
     ada_sum = sum(raw_ada.values())
     if ada_sum <= _EPS:
         if ada_ck is not None:
-            if len(_ADAWEATHER_CACHE) >= 256:
-                _ADAWEATHER_CACHE.clear()
-            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
+            with _CACHE_LOCK:
+                if len(_ADAWEATHER_CACHE) >= 256:
+                    _ADAWEATHER_CACHE.clear()
+                _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, {})
         return out
 
     lam = max(0.0, min(1.0, float(blend_lambda)))
@@ -2744,7 +2768,8 @@ def compute_adaweather_model_weights(
         out[m] = val
         updates[m] = val
     if ada_ck is not None:
-        if len(_ADAWEATHER_CACHE) >= 256:
-            _ADAWEATHER_CACHE.clear()
-        _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, updates)
+        with _CACHE_LOCK:
+            if len(_ADAWEATHER_CACHE) >= 256:
+                _ADAWEATHER_CACHE.clear()
+            _ADAWEATHER_CACHE[ada_ck] = (global_bias_obs, updates)
     return out

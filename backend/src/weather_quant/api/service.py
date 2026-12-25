@@ -162,6 +162,22 @@ class StationRadarService:
             await self.broadcast_state(state)
             return state
 
+    async def get_health_summary(self) -> dict[str, object]:
+        """Return lightweight health counters without deserializing all historical WeatherEvents."""
+        active_model = await self.db.get_active_model_version()
+        active_strategy = await self.db.get_active_strategy_version()
+        active_event_count = await self.db.count_weather_events(active_only=True)
+        quarantined_count = await self.db.count_quarantined_events()
+        return {
+            "status": "ok",
+            "active_model_version": active_model.model_version,
+            "active_strategy_version": active_strategy.strategy_version,
+            "station_count": len(list_stations()),
+            "active_event_count": active_event_count,
+            "quarantined_count": quarantined_count,
+            "server_time_utc": self.clock.now().isoformat(),
+        }
+
     async def get_state(self) -> RadarStateResponse:
         """Build current RadarStateResponse from persisted operational state."""
         active_model = await self.db.get_active_model_version()

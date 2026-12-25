@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import hashlib
 import logging
 import math
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -17,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from fastapi import FastAPI
 
-from weather_quant.archive.parquet_store import ParquetArchiveStore
+from weather_quant.archive.parquet_store import ParquetArchiveStore, compact_historical_bias_snapshot
 from weather_quant.clob.orderbook_ws import ClobOrderBookStream
 from weather_quant.domain.clock import Clock, SystemClock, ensure_utc
 from weather_quant.domain.models import EnsembleSnapshot, MetarObservation, OrderBookSnapshot, Polarity, WeatherEvent
@@ -217,6 +216,7 @@ class AutonomousRuntime:
         prediction_save_heartbeat_minutes: int = 60,
         intraday_lead_archive_min_interval_seconds: float = 900.0,
         direct_nwp_archive_min_interval_seconds: float = 3600.0,
+        hist_reload_alert_threshold: int = 3,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -237,6 +237,7 @@ class AutonomousRuntime:
         self.direct_nwp_archive_min_interval_seconds = max(
             0.0, float(direct_nwp_archive_min_interval_seconds)
         )
+        self.hist_reload_alert_threshold = max(1, int(hist_reload_alert_threshold))
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
         self._orderbook_archive_task: asyncio.Task[None] | None = None
@@ -251,6 +252,12 @@ class AutonomousRuntime:
         self._hist_ensembles_cache: list[EnsembleSnapshot] = []
         self._hist_ensembles_loaded_at: datetime | None = None
         self._hist_ensembles_cache_key: tuple[int, bool] | None = None
+        self._hist_ensembles_has_valid_cache: bool = False
+        self._hist_ensembles_degraded: bool = False
+        self._hist_ensembles_consecutive_failures: int = 0
+        self._hist_ensembles_generation: int = 0
+        self._hist_ensembles_max_ingested_utc: datetime | None = None
+        self._station_bias_memo: dict[tuple[Any, ...], list[DailyBiasObservation]] = {}
         self._global_bias_by_polarity_cache: dict[Polarity, list[DailyBiasObservation]] = {}
         self._ensemble_cooldown_until: datetime | None = None
         self._ensemble_consecutive_429s: int = 0
@@ -316,45 +323,124 @@ class AutonomousRuntime:
         prob_engine: EnsembleProbabilityEngine,
         now_utc: datetime,
     ) -> list[EnsembleSnapshot]:
-        """Load 45d historical ensembles for past-day bias/AR(1) without overlapping 2x RAM spikes."""
+        """Load compact historical ensembles for bias/AR(1) with object reuse and fail-safe retention."""
         cache_key = (int(prob_engine.bias_window_days), bool(prob_engine.use_freshest_premarket_bias))
         if (
             self._hist_ensembles_loaded_at is not None
             and self._hist_ensembles_cache_key == cache_key
+            and self._hist_ensembles_has_valid_cache
+            and not self._hist_ensembles_degraded
             and (now_utc - self._hist_ensembles_loaded_at) < timedelta(minutes=self.hist_ensembles_refresh_minutes)
         ):
             return self._hist_ensembles_cache
 
-        # Release the previous cache and freed Arrow buffers BEFORE allocating the new list
-        self._hist_ensembles_cache = []
-        gc.collect()
-        release_fn = getattr(archive, "release_unused_memory", None)
-        if callable(release_fn):
-            release_fn()
+        existing_by_key: dict[tuple[str, datetime, datetime], EnsembleSnapshot] = (
+            {
+                (
+                    s.station_icao.strip().upper(),
+                    ensure_utc(s.fetched_at_utc),
+                    ensure_utc(s.ingested_at_utc),
+                ): s
+                for s in self._hist_ensembles_cache
+            }
+            if self._hist_ensembles_cache_key == cache_key
+            else {}
+        )
 
         try:
-            loaded = await archive.aread_latest_ensemble_snapshots(
-                start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
-                dedupe_by="station_day",
-                keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
-            )
-            # Strip live-only cloud cover arrays never read by historical bias/AR(1) builders to bound RAM
-            for snap in loaded:
-                md = snap.metadata
-                if isinstance(md, dict):
-                    md.pop("cloud_cover", None)
-                    md.pop("cloud_cover_timestamps_utc", None)
+            hist_reader = getattr(archive, "aread_historical_bias_ensemble_snapshots", None)
+            if callable(hist_reader):
+                loaded = await hist_reader(
+                    start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
+                    use_freshest_premarket=prob_engine.use_freshest_premarket_bias,
+                    existing_by_key=existing_by_key,
+                )
+            else:
+                raw_loaded = await archive.aread_latest_ensemble_snapshots(
+                    start_utc=now_utc - timedelta(days=prob_engine.bias_window_days),
+                    dedupe_by="station_day",
+                    keep="latest" if prob_engine.use_freshest_premarket_bias else "earliest",
+                )
+                loaded = await asyncio.to_thread(
+                    lambda snaps: [
+                        existing_by_key.get(
+                            (
+                                s.station_icao.strip().upper(),
+                                ensure_utc(s.fetched_at_utc),
+                                ensure_utc(s.ingested_at_utc),
+                            )
+                        )
+                        or compact_historical_bias_snapshot(s)
+                        for s in snaps
+                    ],
+                    raw_loaded,
+                )
+                release_fn = getattr(archive, "release_unused_memory", None)
+                if callable(release_fn):
+                    await asyncio.to_thread(release_fn)
+
+            # Atomically replace cache reference ONLY after load succeeds
             self._hist_ensembles_cache = loaded
             self._hist_ensembles_loaded_at = now_utc
             self._hist_ensembles_cache_key = cache_key
-        except Exception:
-            self._hist_ensembles_cache = []
-            self._hist_ensembles_loaded_at = None
-            self._hist_ensembles_cache_key = None
-        finally:
-            gc.collect()
-            if callable(release_fn):
-                release_fn()
+            self._hist_ensembles_has_valid_cache = True
+            self._hist_ensembles_degraded = False
+            self._hist_ensembles_consecutive_failures = 0
+            self._hist_ensembles_generation += 1
+            self._hist_ensembles_max_ingested_utc = max(
+                (ensure_utc(s.ingested_at_utc) for s in loaded),
+                default=None,
+            )
+            self._station_bias_memo.clear()
+        except Exception as exc:
+            self._hist_ensembles_consecutive_failures += 1
+            has_compatible_cache = (
+                self._hist_ensembles_has_valid_cache
+                and self._hist_ensembles_cache_key == cache_key
+            )
+            if has_compatible_cache:
+                # Keep previous valid cache intact; reset TTL so next cycle retries
+                self._hist_ensembles_loaded_at = None
+                self._hist_ensembles_degraded = False
+                logger.exception(
+                    "Historical ensemble cache reload failed (#%d); retaining previous %d snapshot(s) for %s",
+                    self._hist_ensembles_consecutive_failures,
+                    len(self._hist_ensembles_cache),
+                    cache_key,
+                )
+            else:
+                # No usable cache for current cache_key: continue archiving but safely skip trading
+                self._hist_ensembles_cache = []
+                self._hist_ensembles_loaded_at = None
+                self._hist_ensembles_cache_key = None
+                self._hist_ensembles_has_valid_cache = False
+                self._hist_ensembles_degraded = True
+                self._hist_ensembles_max_ingested_utc = None
+                self._station_bias_memo.clear()
+                logger.exception(
+                    "Historical ensemble cache load failed (#%d) with no usable cache for %s; skipping trading while archiving continues",
+                    self._hist_ensembles_consecutive_failures,
+                    cache_key,
+                )
+
+            if self._hist_ensembles_consecutive_failures >= self.hist_reload_alert_threshold:
+                bot = getattr(self.app.state, "telegram_bot", None)
+                alert_fn = getattr(bot, "notify_runtime_alert", None)
+                if callable(alert_fn):
+                    try:
+                        await alert_fn(
+                            alert_code="HIST_CACHE_RELOAD_FAILED",
+                            summary=(
+                                f"Historical ensemble cache load failed {self._hist_ensembles_consecutive_failures} "
+                                f"consecutive time(s) (degraded={self._hist_ensembles_degraded}, "
+                                f"retained={len(self._hist_ensembles_cache)})."
+                            ),
+                            detail=f"{type(exc).__name__}: {exc}",
+                            now_utc=now_utc,
+                        )
+                    except Exception:
+                        logger.exception("Failed sending HIST_CACHE_RELOAD_FAILED alert")
+
         return self._hist_ensembles_cache
 
     def _get_archive_store(self) -> ParquetArchiveStore:
@@ -410,6 +496,169 @@ class AutonomousRuntime:
             hub = ExternalMosFeedHub(clock=clock, enabled=is_live, enable_mosmix_s_shadow=is_live)
             self.app.state.mos_feed_hub = hub
         return hub
+
+    @staticmethod
+    def _bias_engine_config_sig(prob_engine: EnsembleProbabilityEngine) -> tuple[Any, ...]:
+        return (
+            int(prob_engine.bias_window_days),
+            bool(prob_engine.use_regional_nwp_weights),
+            tuple(sorted((k, tuple(v)) for k, v in (prob_engine.regional_nwp_weights or {}).items())),
+            bool(prob_engine.use_shadow_phys_ai),
+            tuple(sorted((k, tuple(v)) for k, v in (prob_engine.regional_family_weights or {}).items())),
+            tuple(sorted((k, float(v)) for k, v in (prob_engine.shadow_model_weights or {}).items())),
+            bool(prob_engine.use_family_variance),
+            tuple(sorted((k, tuple(v)) for k, v in (prob_engine.regional_het_var or {}).items())),
+            tuple(sorted((k, tuple(v)) for k, v in (prob_engine.regional_family_het_var or {}).items())),
+            bool(prob_engine.use_freshest_premarket_bias),
+            bool(prob_engine.enable_phase0_drop1_cleanup),
+            bool(prob_engine.enable_ncep_aigefs025_slot),
+            bool(prob_engine.enable_intl_taf_anchor),
+            bool(prob_engine.enable_wn3_gee_overlay),
+        )
+
+    @staticmethod
+    def _completed_metars_fingerprint(
+        station_icao: str,
+        station_timezone: str,
+        remark_tenths_enabled: bool,
+        metars: Sequence[MetarObservation],
+        now_utc: datetime,
+    ) -> tuple[date, tuple[tuple[date, int, float, float, datetime], ...]] | None:
+        try:
+            tz = ZoneInfo(station_timezone)
+        except Exception:
+            return None
+        dec_u = ensure_utc(now_utc)
+        current_local_date = dec_u.astimezone(tz).date()
+        target_icao = station_icao.strip().upper()
+        per_day: dict[date, list[tuple[datetime, float]]] = {}
+        for obs in metars:
+            if not obs.is_routine or obs.raw_report.strip().upper().startswith("SPECI"):
+                continue
+            if obs.station_icao.strip().upper() != target_icao:
+                continue
+            obs_u = ensure_utc(obs.observed_at_utc)
+            if obs_u >= dec_u:
+                continue
+            obs_day = obs_u.astimezone(tz).date()
+            if obs_day >= current_local_date:
+                continue
+            temp_c = EnsembleProbabilityEngine.obs_settlement_temp_c(obs, remark_tenths_enabled)
+            per_day.setdefault(obs_day, []).append((obs_u, temp_c))
+        day_sig = tuple(
+            (
+                d,
+                len(pts),
+                max(t for _, t in pts),
+                min(t for _, t in pts),
+                max(u for u, _ in pts),
+            )
+            for d, pts in sorted(per_day.items())
+        )
+        return current_local_date, day_sig
+
+    def _build_station_bias_obs_memoized(
+        self,
+        prob_engine: EnsembleProbabilityEngine,
+        event: WeatherEvent,
+        station_hist: Sequence[EnsembleSnapshot],
+        metars: Sequence[MetarObservation],
+        now_utc: datetime,
+        *,
+        cfg_sig: tuple[Any, ...] | None = None,
+        metar_fp_cache: dict[tuple[str, str, bool], tuple[date, tuple[tuple[date, int, float, float, datetime], ...]] | None] | None = None,
+    ) -> list[DailyBiasObservation]:
+        """Compute station DailyBiasObservations with bit-exact memoization keyed by event.local_date."""
+        can_memoize = (
+            self._hist_ensembles_max_ingested_utc is None
+            or self._hist_ensembles_max_ingested_utc < ensure_utc(now_utc)
+        )
+        if not can_memoize:
+            return self._build_station_bias_obs(prob_engine, event, station_hist, metars, now_utc)
+
+        icao = event.station.icao.strip().upper()
+        fp_key = (icao, event.station.timezone, bool(event.remark_tenths_enabled))
+        if metar_fp_cache is not None and fp_key in metar_fp_cache:
+            fp = metar_fp_cache[fp_key]
+        else:
+            fp = self._completed_metars_fingerprint(
+                icao,
+                event.station.timezone,
+                event.remark_tenths_enabled,
+                metars,
+                now_utc,
+            )
+            if metar_fp_cache is not None:
+                metar_fp_cache[fp_key] = fp
+        if fp is None:
+            return self._build_station_bias_obs(prob_engine, event, station_hist, metars, now_utc)
+
+        current_local_date, day_sig = fp
+        eff_cfg = cfg_sig if cfg_sig is not None else self._bias_engine_config_sig(prob_engine)
+        memo_key = (
+            self._hist_ensembles_generation,
+            eff_cfg,
+            icao,
+            event.station.timezone,
+            event.polarity.value,
+            bool(event.remark_tenths_enabled),
+            event.local_date,  # explicit before_local_date boundary for 100% D0/D+1/D+2 0-diff
+            current_local_date,
+            day_sig,
+        )
+        cached = self._station_bias_memo.get(memo_key)
+        if cached is not None:
+            return cached
+
+        result = self._build_station_bias_obs(prob_engine, event, station_hist, metars, now_utc)
+        if len(self._station_bias_memo) >= 2048:
+            self._station_bias_memo.clear()
+        self._station_bias_memo[memo_key] = result
+        return result
+
+    def _build_cycle_bias_pools_sync(
+        self,
+        *,
+        prob_engine: EnsembleProbabilityEngine,
+        live_events: Sequence[WeatherEvent],
+        hist_ensembles: Sequence[EnsembleSnapshot],
+        event_metars_cache: Mapping[str, Sequence[MetarObservation]],
+        now_utc: datetime,
+    ) -> tuple[dict[str, list[DailyBiasObservation]], dict[Polarity, list[DailyBiasObservation]]]:
+        """Worker-thread helper building per-event station bias and global bias pools off the event loop."""
+        hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
+        for _snap in hist_ensembles:
+            hist_by_icao.setdefault(_snap.station_icao.strip().upper(), []).append(_snap)
+
+        cfg_sig = self._bias_engine_config_sig(prob_engine)
+        metar_fp_cache: dict[
+            tuple[str, str, bool],
+            tuple[date, tuple[tuple[date, int, float, float, datetime], ...]] | None,
+        ] = {}
+        station_bias_by_event: dict[str, list[DailyBiasObservation]] = {}
+        global_bias_by_polarity: dict[Polarity, list[DailyBiasObservation]] = {
+            Polarity.HIGHEST: [],
+            Polarity.LOWEST: [],
+        }
+        seen_global_keys: set[tuple[str, str, str]] = set()
+        for event in live_events:
+            icao = event.station.icao.upper()
+            s_bias = self._build_station_bias_obs_memoized(
+                prob_engine,
+                event,
+                hist_by_icao.get(icao, ()),
+                event_metars_cache.get(icao, ()),
+                now_utc,
+                cfg_sig=cfg_sig,
+                metar_fp_cache=metar_fp_cache,
+            )
+            station_bias_by_event[event.event_id] = s_bias
+            for b_obs in s_bias:
+                gk = (icao, event.polarity.value, b_obs.local_date.isoformat())
+                if gk not in seen_global_keys:
+                    seen_global_keys.add(gk)
+                    global_bias_by_polarity.setdefault(event.polarity, []).append(b_obs)
+        return station_bias_by_event, global_bias_by_polarity
 
     @staticmethod
     def _build_station_bias_obs(
@@ -1142,53 +1391,51 @@ class AutonomousRuntime:
             wn3_gee_feed = self._get_weathernext_gee_feed(
                 enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
             )
-            if wn3_gee_feed is not None and wn3_gee_feed.enabled and not wn3_gee_feed.warmed_from_archive:
-                wn3_gee_feed.seed_daily_extremes_from_snapshots(hist_ensembles, now_utc=now_utc)
+            if (
+                not self._hist_ensembles_degraded
+                and wn3_gee_feed is not None
+                and wn3_gee_feed.enabled
+                and not wn3_gee_feed.warmed_from_archive
+            ):
+                seed_snaps = [*hist_ensembles, *self._ensemble_cache.values()]
+                await asyncio.to_thread(
+                    wn3_gee_feed.seed_daily_extremes_from_snapshots,
+                    seed_snaps,
+                    now_utc=now_utc,
+                )
 
-            # Build per-event station bias and cross-station hierarchical global bias pool by polarity
-            hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
-            for _snap in hist_ensembles:
-                hist_by_icao.setdefault(_snap.station_icao.strip().upper(), []).append(_snap)
+            # Build per-event station bias and cross-station hierarchical global bias pool off the event loop
+            live_events = [ev for ev in events if settlement_close_utc(ev) > now_utc]
             event_metars_cache: dict[str, list[MetarObservation]] = {}
             station_bias_by_event: dict[str, list[DailyBiasObservation]] = {}
             global_bias_by_polarity: dict[Polarity, list[DailyBiasObservation]] = {
                 Polarity.HIGHEST: [],
                 Polarity.LOWEST: [],
             }
-            seen_global_keys: set[tuple[str, str, str]] = set()
-            for event in events:
-                if settlement_close_utc(event) <= now_utc:
-                    continue
-                icao = event.station.icao.upper()
-                if icao not in event_metars_cache:
-                    event_metars_cache[icao] = await list_station_routine_metars(db, icao)
-                s_bias = self._build_station_bias_obs(
-                    prob_engine,
-                    event,
-                    hist_by_icao.get(icao, ()),
-                    event_metars_cache[icao],
-                    now_utc,
+            if not self._hist_ensembles_degraded:
+                for event in live_events:
+                    icao = event.station.icao.upper()
+                    if icao not in event_metars_cache:
+                        event_metars_cache[icao] = await list_station_routine_metars(db, icao)
+                station_bias_by_event, global_bias_by_polarity = await asyncio.to_thread(
+                    self._build_cycle_bias_pools_sync,
+                    prob_engine=prob_engine,
+                    live_events=live_events,
+                    hist_ensembles=hist_ensembles,
+                    event_metars_cache=event_metars_cache,
+                    now_utc=now_utc,
                 )
-                station_bias_by_event[event.event_id] = s_bias
-                for b_obs in s_bias:
-                    gk = (icao, event.polarity.value, b_obs.local_date.isoformat())
-                    if gk not in seen_global_keys:
-                        seen_global_keys.add(gk)
-                        global_bias_by_polarity.setdefault(event.polarity, []).append(b_obs)
-            self._global_bias_by_polarity_cache = global_bias_by_polarity
+                self._global_bias_by_polarity_cache = global_bias_by_polarity
 
             active_dates_by_icao: dict[str, list[Any]] = {}
-            for ev in events:
-                if settlement_close_utc(ev) > now_utc:
-                    active_dates_by_icao.setdefault(ev.station.icao.upper(), []).append(ev.local_date)
+            for ev in live_events:
+                active_dates_by_icao.setdefault(ev.station.icao.upper(), []).append(ev.local_date)
 
             due_ensemble_icaos = self._select_due_ensemble_stations(active_events, now_utc)
             enriched_icaos: set[str] = set()
             fetched_network_count = 0
 
-            for event in events:
-                if settlement_close_utc(event) <= now_utc:
-                    continue
+            for event in live_events:
                 ev_icao = event.station.icao.upper()
                 can_fetch_here = ev_icao in due_ensemble_icaos
                 can_enrich_here = ev_icao not in enriched_icaos
@@ -1215,13 +1462,17 @@ class AutonomousRuntime:
                     due_ensemble_icaos.discard(ev_icao)
                     if ensemble is not None and ensemble is not prev_cached:
                         fetched_network_count += 1
+                if self._hist_ensembles_degraded:
+                    # Archive collection continues above, but probability/trading safely skip without usable history
+                    continue
                 if ensemble is None:
                     continue
                 intraday_metars = event_metars_cache.get(event.station.icao.upper(), [])
                 recent_bias_obs = station_bias_by_event.get(event.event_id, [])
                 try:
                     if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):
-                        prob_snap = mos_provider.compute_probabilities(
+                        prob_snap = await asyncio.to_thread(
+                            mos_provider.compute_probabilities,
                             station=event.station,
                             event=event,
                             ensemble=ensemble,
@@ -1230,7 +1481,8 @@ class AutonomousRuntime:
                             clock=clock,
                         )
                     else:
-                        prob_snap = prob_engine.compute_probabilities(
+                        prob_snap = await asyncio.to_thread(
+                            prob_engine.compute_probabilities,
                             station=event.station,
                             event=event,
                             ensemble=ensemble,
@@ -1262,12 +1514,11 @@ class AutonomousRuntime:
             open_rest = await strategy_engine.store.list_resting_orders()
             open_event_ids = {p.event_id for p in open_pos} | {o.event_id for o in open_rest}
             if open_event_ids:
-                all_db_events = await db.list_weather_events(active_only=False)
-                expired_events = [
-                    ev
-                    for ev in all_db_events
-                    if ev.event_id in open_event_ids and now_utc >= settlement_close_utc(ev)
-                ]
+                expired_events: list[WeatherEvent] = []
+                for ev_id in sorted(open_event_ids):
+                    ev_obj = await db.get_weather_event(ev_id, active_only=False)
+                    if ev_obj is not None and now_utc >= settlement_close_utc(ev_obj):
+                        expired_events.append(ev_obj)
                 if expired_events:
                     expired_metars: list[MetarObservation] = []
                     seen_icaos: set[str] = set()
@@ -1302,26 +1553,31 @@ class AutonomousRuntime:
                 for ev_id in sorted(missing_open_ids):
                     if ev_id in by_id:
                         strategy_events.append(by_id[ev_id])
-            wn3_enabled = bool(prob_engine.enable_wn3_gee_overlay)
-            wn3_ready_by_event = (
-                {
-                    ev.event_id: self._resolve_wn3_coverage_ready(ev, now_utc)
-                    for ev in strategy_events
-                }
-                if wn3_enabled
-                else None
-            )
-            tick_results = await strategy_engine.run_cycle(
-                strategy_events,
-                stream,
-                latest_metars=latest_metars,
-                model_version=active_mv,
-                speci_alerts=getattr(radar, "latest_speci_alerts", None),
-                wn3_overlay_enabled=wn3_enabled,
-                wn3_coverage_ready_by_event=wn3_ready_by_event,
-            )
-            signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
-            await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
+            signals_count = 0
+            fills_count = 0
+            if self._hist_ensembles_degraded:
+                logger.warning("Skipping strategy_engine.run_cycle while historical ensemble cache is unavailable")
+            else:
+                wn3_enabled = bool(prob_engine.enable_wn3_gee_overlay)
+                wn3_ready_by_event = (
+                    {
+                        ev.event_id: self._resolve_wn3_coverage_ready(ev, now_utc)
+                        for ev in strategy_events
+                    }
+                    if wn3_enabled
+                    else None
+                )
+                tick_results = await strategy_engine.run_cycle(
+                    strategy_events,
+                    stream,
+                    latest_metars=latest_metars,
+                    model_version=active_mv,
+                    speci_alerts=getattr(radar, "latest_speci_alerts", None),
+                    wn3_overlay_enabled=wn3_enabled,
+                    wn3_coverage_ready_by_event=wn3_ready_by_event,
+                )
+                signals_count, fills_count = await self._dispatch_tick_alerts(tick_results, strategy_events, bot)
+                await self._refresh_reactive_watch_state(strategy_events, strategy_engine)
 
             # 5. Once-per-UTC-day (after 01:02Z so prior-day Parquet files are >= 60m old)
             #    in-memory cache eviction, lossless compaction of completed prior Parquet days & SQLite noise hygiene
@@ -1451,6 +1707,8 @@ class AutonomousRuntime:
         for icao in stale_dnwp:
             self._last_direct_nwp_archived.pop(icao, None)
 
+        self._station_bias_memo.clear()
+
         prune_mos_fn = getattr(mos_hub, "prune_stale_entries", None)
         mos_pruned = prune_mos_fn(ref_u) if callable(prune_mos_fn) else 0
         prune_skip_fn = getattr(strategy_engine, "prune_stale_skips", None)
@@ -1556,6 +1814,8 @@ class AutonomousRuntime:
     async def react_to_event(self, event_id: str) -> dict[str, int]:
         """Immediately evaluate one Weather Event against the latest probability & live WS books."""
         async with self._cycle_lock:
+            if self._hist_ensembles_degraded:
+                return {"evaluated": 0, "signals_count": 0, "fills_count": 0, "cancelled_count": 0}
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
             radar = self.app.state.radar_service
@@ -1684,10 +1944,20 @@ class AutonomousRuntime:
             wn3_gee_feed = self._get_weathernext_gee_feed(
                 enable_overlay=bool(prob_engine.enable_wn3_gee_overlay)
             )
-            if wn3_gee_feed is not None and wn3_gee_feed.enabled and not wn3_gee_feed.warmed_from_archive:
-                wn3_gee_feed.seed_daily_extremes_from_snapshots(hist_ensembles, now_utc=now_utc)
             fetcher = self._get_ensemble_fetcher()
             hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
+            if (
+                not self._hist_ensembles_degraded
+                and wn3_gee_feed is not None
+                and wn3_gee_feed.enabled
+                and not wn3_gee_feed.warmed_from_archive
+            ):
+                seed_snaps = [*hist_ensembles, *self._ensemble_cache.values()]
+                await asyncio.to_thread(
+                    wn3_gee_feed.seed_daily_extremes_from_snapshots,
+                    seed_snaps,
+                    now_utc=now_utc,
+                )
 
             strategy_engine = await self._get_strategy_engine()
             stream = self._get_clob_stream()
@@ -1704,6 +1974,11 @@ class AutonomousRuntime:
             hist_by_icao: dict[str, list[EnsembleSnapshot]] = {}
             for _snap in hist_ensembles:
                 hist_by_icao.setdefault(_snap.station_icao.strip().upper(), []).append(_snap)
+            bias_cfg_sig = self._bias_engine_config_sig(prob_engine)
+            metar_fp_cache: dict[
+                tuple[str, str, bool],
+                tuple[date, tuple[tuple[date, int, float, float, datetime], ...]] | None,
+            ] = {}
             enriched_icaos: set[str] = set()
             for event in affected_events:
                 icao = event.station.icao.upper()
@@ -1729,17 +2004,23 @@ class AutonomousRuntime:
                     )
                     if can_enrich_here:
                         enriched_icaos.add(icao)
+                    if self._hist_ensembles_degraded:
+                        continue
                     if ensemble is not None:
-                        s_bias = self._build_station_bias_obs(
+                        s_bias = await asyncio.to_thread(
+                            self._build_station_bias_obs_memoized,
                             prob_engine,
                             event,
                             hist_by_icao.get(icao, ()),
                             intraday_metars,
                             now_utc,
+                            cfg_sig=bias_cfg_sig,
+                            metar_fp_cache=metar_fp_cache,
                         )
                         try:
                             if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):
-                                prob_snap = mos_provider.compute_probabilities(
+                                prob_snap = await asyncio.to_thread(
+                                    mos_provider.compute_probabilities,
                                     station=event.station,
                                     event=event,
                                     ensemble=ensemble,
@@ -1748,7 +2029,8 @@ class AutonomousRuntime:
                                     clock=clock,
                                 )
                             else:
-                                prob_snap = prob_engine.compute_probabilities(
+                                prob_snap = await asyncio.to_thread(
+                                    prob_engine.compute_probabilities,
                                     station=event.station,
                                     event=event,
                                     ensemble=ensemble,
@@ -1766,6 +2048,8 @@ class AutonomousRuntime:
                         except (ValueError, ZoneInfoNotFoundError):
                             prob_snap = None
 
+                if self._hist_ensembles_degraded:
+                    continue
                 if prob_snap is None:
                     prob_snap = await get_latest_event_probability_snapshot(
                         db,
