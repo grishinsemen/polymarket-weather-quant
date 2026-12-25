@@ -2481,7 +2481,7 @@ describe("WeatherQuantTerminal", () => {
     expect(within(replayStratSelect).getByText("kelly-multi-strict-v6.3.6")).toBeInTheDocument();
   });
 
-  it("defaults X-Ray table to NO quotes/edge with MODE & distance badges and switches cleanly to YES", () => {
+  it("defaults X-Ray table to YES quotes/edge with market mode accent bar and switches cleanly to NO", () => {
     const customBuckets: XRayBucketRow[] = [
       {
         bucket_id: "wmkk-b0",
@@ -2614,14 +2614,14 @@ describe("WeatherQuantTerminal", () => {
     expect(screen.queryByTestId("bucket-mode-badge-wmkk-b2")).not.toBeInTheDocument();
     expect(screen.queryByTestId("bucket-dist-badge-wmkk-b1")).not.toBeInTheDocument();
 
-    // Default side is NO: 31°C shows Fair NO 87.5% (sky-300), NO Bid/Ask 78¢ / 83¢, NO Net Edge +8.5¢ (emerald-400)
-    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("87.5%");
+    // Default side is YES: 31°C shows Fair YES 12.5%, Bid/Ask 17¢ / 22¢, Net Edge —; 29°C shows +11.0¢
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("12.5%");
     expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveClass("text-sky-300");
-    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("78¢");
-    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("83¢");
-    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("+8.5¢");
-    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveClass("text-emerald-400");
-    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("—");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("17¢");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("22¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("—");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("+11.0¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveClass("text-emerald-400");
 
     // Fan chart header renders WN3 mean (p10-p90) and MKT mean chips + SVG WN3 overlay
     expect(screen.getByTestId("ensemble-wn3-chip")).toHaveTextContent("WN3 29.9°C (28.6–31.2)");
@@ -2630,12 +2630,14 @@ describe("WeatherQuantTerminal", () => {
     expect(screen.getByTestId("ensemble-wn3-range-bar")).toBeInTheDocument();
     expect(screen.getByTestId("ensemble-wn3-bound-label")).toHaveTextContent("WN3 p90 31.2°");
 
-    // Switching to YES edge flips Fair, Bid/Ask, and Net Edge back to YES view
-    fireEvent.click(screen.getByTestId("xray-side-yes"));
-    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("12.5%");
-    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("17¢");
-    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("22¢");
-    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("—");
-    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("+11.0¢");
+    // Switching to NO edge flips Fair, Bid/Ask, and Net Edge to NO view with matching sky/emerald colors
+    fireEvent.click(screen.getByTestId("xray-side-no"));
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("87.5%");
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveClass("text-sky-300");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("78¢");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("83¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("+8.5¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveClass("text-emerald-400");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("—");
   });
 });

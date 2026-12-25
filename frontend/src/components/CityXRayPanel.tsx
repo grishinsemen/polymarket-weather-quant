@@ -403,7 +403,7 @@ export function CityXRayPanel({
 }: CityXRayPanelProps) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(true);
   const [isFaqOpen, setIsFaqOpen] = useState(false);
-  const [quoteSide, setQuoteSide] = useState<OutcomeSide>("NO");
+  const [quoteSide, setQuoteSide] = useState<OutcomeSide>("YES");
   const [historyScope, setHistoryScope] = useState<"all" | "current">("current");
   const [panelFilter, setPanelFilter] = useState<"all" | "orders" | "positions">("all");
   const [panelSort, setPanelSort] = useState<"date" | "usd" | null>(null);
@@ -615,7 +615,7 @@ export function CityXRayPanel({
                       Как читать таблицу стакана
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      (переключатель NO / YES сверху таблицы; по умолчанию NO)
+                      (переключатель YES / NO сверху таблицы; по умолчанию YES)
                     </span>
                   </div>
                   <button
@@ -727,18 +727,6 @@ export function CityXRayPanel({
           >
             <button
               type="button"
-              data-testid="xray-side-no"
-              onClick={() => setQuoteSide("NO")}
-              className={`px-2 py-0.5 rounded transition-colors ${
-                quoteSide === "NO"
-                  ? "bg-sky-600 text-white font-semibold"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              NO Edge
-            </button>
-            <button
-              type="button"
               data-testid="xray-side-yes"
               onClick={() => setQuoteSide("YES")}
               className={`px-2 py-0.5 rounded transition-colors ${
@@ -748,6 +736,18 @@ export function CityXRayPanel({
               }`}
             >
               YES Edge
+            </button>
+            <button
+              type="button"
+              data-testid="xray-side-no"
+              onClick={() => setQuoteSide("NO")}
+              className={`px-2 py-0.5 rounded transition-colors ${
+                quoteSide === "NO"
+                  ? "bg-sky-600 text-white font-semibold"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              NO Edge
             </button>
           </div>
           <span className="text-[10px] font-mono-tabular text-slate-500">
