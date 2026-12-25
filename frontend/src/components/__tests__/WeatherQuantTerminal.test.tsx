@@ -2480,4 +2480,159 @@ describe("WeatherQuantTerminal", () => {
     expect(within(replayStratSelect).getByText("kelly-multi-strict-v6.3.4 (LIVE)")).toBeInTheDocument();
     expect(within(replayStratSelect).getByText("kelly-multi-strict-v6.3.6")).toBeInTheDocument();
   });
+
+  it("defaults X-Ray table to NO quotes/edge with MODE & distance badges and switches cleanly to YES", () => {
+    const customBuckets: XRayBucketRow[] = [
+      {
+        bucket_id: "wmkk-b0",
+        label: "28°C or below",
+        outcome_index: 0,
+        fair_probability: 0.05,
+        raw_ensemble_probability: 0.05,
+        bias_adjusted_probability: 0.05,
+        best_bid: 0.03,
+        best_ask: 0.07,
+        midpoint: 0.05,
+        spread: 0.04,
+        bid_depth_usd: 10,
+        ask_depth_usd: 12,
+        net_edge: 0.01,
+        no_net_edge: 0.01,
+        no_bid_depth_usd: 150,
+        no_ask_depth_usd: 110,
+        is_impossible: false,
+        resting_order: null,
+        open_position: null,
+      },
+      {
+        bucket_id: "wmkk-b1",
+        label: "29°C",
+        outcome_index: 1,
+        fair_probability: 0.34,
+        raw_ensemble_probability: 0.34,
+        bias_adjusted_probability: 0.34,
+        best_bid: 0.22,
+        best_ask: 0.26,
+        midpoint: 0.24,
+        spread: 0.04,
+        bid_depth_usd: 80,
+        ask_depth_usd: 90,
+        net_edge: 0.11,
+        no_net_edge: -0.09,
+        no_bid_depth_usd: 250,
+        no_ask_depth_usd: 280,
+        is_impossible: false,
+        resting_order: null,
+        open_position: null,
+      },
+      {
+        bucket_id: "wmkk-b2",
+        label: "30°C",
+        outcome_index: 2,
+        fair_probability: 0.48,
+        raw_ensemble_probability: 0.48,
+        bias_adjusted_probability: 0.48,
+        best_bid: 0.48,
+        best_ask: 0.52,
+        midpoint: 0.50,
+        spread: 0.04,
+        bid_depth_usd: 200,
+        ask_depth_usd: 120,
+        net_edge: -0.01,
+        no_net_edge: 0.03,
+        no_bid_depth_usd: 115,
+        no_ask_depth_usd: 210,
+        is_impossible: false,
+        resting_order: null,
+        open_position: null,
+      },
+      {
+        bucket_id: "wmkk-b3",
+        label: "31°C or higher",
+        outcome_index: 3,
+        fair_probability: 0.125,
+        raw_ensemble_probability: 0.125,
+        bias_adjusted_probability: 0.125,
+        best_bid: 0.17,
+        best_ask: 0.22,
+        midpoint: 0.195,
+        spread: 0.05,
+        bid_depth_usd: 35,
+        ask_depth_usd: 105,
+        net_edge: -0.055,
+        no_net_edge: 0.085,
+        no_bid_depth_usd: 372,
+        no_ask_depth_usd: 170,
+        is_impossible: false,
+        resting_order: null,
+        open_position: null,
+      },
+    ];
+
+    const snap: TerminalSnapshotResponse = {
+      ...FIXTURE_SNAPSHOT,
+      xrays: {
+        ...FIXTURE_SNAPSHOT.xrays,
+        "evt-rksi": {
+          ...FIXTURE_SNAPSHOT.xrays["evt-rksi"],
+          buckets: customBuckets,
+          ensemble_fan: {
+            ...FIXTURE_SNAPSHOT.xrays["evt-rksi"].ensemble_fan,
+            wn3_mean: 29.9,
+            wn3_p10: 28.6,
+            wn3_p90: 31.2,
+            market_mean: 29.85,
+          },
+        },
+      },
+    };
+
+    render(
+      <WeatherQuantTerminal
+        snapshot={snap}
+        wsStatus="connected"
+        selectedEventId="evt-rksi"
+        activeTab="terminal"
+        selectedModelVersion="ensemble-3layer-v1"
+        selectedStrategyVersion="conservative-kelly-100-v1"
+        onSelectEvent={vi.fn()}
+        onSelectTab={vi.fn()}
+        onFilterModelVersion={vi.fn()}
+        onFilterStrategyVersion={vi.fn()}
+        onTogglePause={vi.fn(async () => {})}
+        onSync={vi.fn(async () => {})}
+        onSeedDemo={vi.fn(async () => {})}
+        onRunReplay={vi.fn(async () => {})}
+        onPromoteRun={vi.fn(async () => {})}
+      />,
+    );
+
+    // Market MODE badge on 30°C (mid=0.50) and distance tags d=1 / d=2 on neighbors
+    expect(screen.getByTestId("bucket-mode-badge-wmkk-b2")).toHaveTextContent("MODE");
+    expect(screen.getByTestId("bucket-dist-badge-wmkk-b1")).toHaveTextContent("d=1");
+    expect(screen.getByTestId("bucket-dist-badge-wmkk-b3")).toHaveTextContent("d=1");
+    expect(screen.getByTestId("bucket-dist-badge-wmkk-b0")).toHaveTextContent("d=2");
+
+    // Default side is NO: 31°C shows Fair NO 87.5%, NO Bid/Ask 78¢ / 83¢, NO Net Edge +8.5¢
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("87.5%");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("78¢");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("83¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("+8.5¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("—");
+
+    // Fan chart header renders WN3 mean (p10-p90) and MKT mean chips + SVG WN3 overlay
+    expect(screen.getByTestId("ensemble-wn3-chip")).toHaveTextContent("WN3 29.9°C (28.6–31.2)");
+    expect(screen.getByTestId("ensemble-mkt-chip")).toHaveTextContent("MKT 29.9°C");
+    expect(screen.getByTestId("ensemble-wn3-bound-line")).toBeInTheDocument();
+    expect(screen.getByTestId("ensemble-wn3-range-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("ensemble-wn3-bound-label")).toHaveTextContent("WN3 p90 31.2°");
+
+    // Switching to YES edge flips Fair, Bid/Ask, and Net Edge back to YES view
+    fireEvent.click(screen.getByTestId("xray-side-yes"));
+    expect(screen.getByTestId("bucket-fair-wmkk-b3")).toHaveTextContent("12.5%");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("17¢");
+    expect(screen.getByTestId("bucket-bid-ask-wmkk-b3")).toHaveTextContent("22¢");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b3")).toHaveTextContent("—");
+    expect(screen.getByTestId("bucket-net-edge-wmkk-b1")).toHaveTextContent("+11.0¢");
+  });
 });

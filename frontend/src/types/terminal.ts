@@ -143,6 +143,10 @@ export interface EnsembleFanSeries {
   adjusted_p50?: (number | null)[];
   adjusted_p90?: (number | null)[];
   intraday_residual_c?: number | null;
+  wn3_mean?: number | null;
+  wn3_p10?: number | null;
+  wn3_p90?: number | null;
+  market_mean?: number | null;
   metar_points: MetarChartPoint[];
   unit: "C" | "F";
 }
@@ -161,6 +165,9 @@ export interface XRayBucketRow {
   bid_depth_usd: number;
   ask_depth_usd: number;
   net_edge: number;
+  no_net_edge?: number | null;
+  no_bid_depth_usd?: number | null;
+  no_ask_depth_usd?: number | null;
   is_impossible: boolean;
   resting_order: MakerOrder | null;
   open_position: PositionRecord | null;

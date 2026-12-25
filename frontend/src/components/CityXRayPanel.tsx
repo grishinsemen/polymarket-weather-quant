@@ -12,6 +12,7 @@ import type {
   ClosedPositionItem,
   MakerOrder,
   PositionRecord,
+  XRayBucketRow,
 } from "@/types/terminal";
 
 interface CityXRayPanelProps {
@@ -228,6 +229,167 @@ function fmtSignedUsd(val: number): string {
   return `+$${normalized.toFixed(2)}`;
 }
 
+function round4(val: number): number {
+  return Math.round(val * 10_000) / 10_000;
+}
+
+function deriveNoRowMetrics(b: XRayBucketRow): {
+  fairNo: number;
+  noBid: number | null;
+  noAsk: number | null;
+  noNetEdge: number;
+} {
+  const fairNo = b.is_impossible
+    ? 1.0
+    : Math.max(0, Math.min(1, round4(1 - b.fair_probability)));
+  const noBid =
+    b.best_ask !== null && b.best_ask > 0 && b.best_ask < 1
+      ? round4(1 - b.best_ask)
+      : null;
+  const noAsk =
+    b.best_bid !== null && b.best_bid > 0 && b.best_bid < 1
+      ? round4(1 - b.best_bid)
+      : null;
+  if (typeof b.no_net_edge === "number" && Number.isFinite(b.no_net_edge)) {
+    return { fairNo, noBid, noAsk, noNetEdge: b.no_net_edge };
+  }
+  if (b.is_impossible || noBid === null || fairNo <= 0) {
+    return { fairNo, noBid, noAsk, noNetEdge: 0 };
+  }
+  const noRef =
+    noAsk !== null && noAsk - noBid > 0.01 + 1e-9
+      ? Math.min(0.99, noBid + 0.01)
+      : Math.min(0.99, noBid);
+  return {
+    fairNo,
+    noBid,
+    noAsk,
+    noNetEdge: round4(fairNo - noRef),
+  };
+}
+
+function parseBucketLabelBounds(label: string): [number, number] | null {
+  const lower = label.toLowerCase();
+  const rangeMatch = label.match(/(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)/);
+  if (rangeMatch) {
+    const lo = Number(rangeMatch[1]);
+    const hi = Number(rangeMatch[2]);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      const isInt = Number.isInteger(lo) && Number.isInteger(hi);
+      return isInt ? [lo - 0.5, hi + 0.5] : [lo, hi];
+    }
+  }
+  const singleMatch = label.match(/-?\d+(?:\.\d+)?/);
+  if (!singleMatch) return null;
+  const val = Number(singleMatch[0]);
+  if (!Number.isFinite(val)) return null;
+  const isInt = Number.isInteger(val);
+  if (lower.includes("below") || lower.includes("less") || lower.includes("under") || lower.includes("≤") || lower.includes("<=")) {
+    return [Number.NEGATIVE_INFINITY, isInt ? val + 0.5 : val];
+  }
+  if (lower.includes("higher") || lower.includes("above") || lower.includes("more") || lower.includes("over") || lower.includes("≥") || lower.includes(">=")) {
+    return [isInt ? val - 0.5 : val, Number.POSITIVE_INFINITY];
+  }
+  return isInt ? [val - 0.5, val + 0.5] : [val, val];
+}
+
+function computeMarketModeAndMean(buckets: XRayBucketRow[]): {
+  modeIdx: number | null;
+  marketMean: number | null;
+} {
+  const n = buckets.length;
+  if (n === 0) return { modeIdx: null, marketMean: null };
+  const eps = 1e-9;
+  const mids: (number | null)[] = [];
+  let validCount = 0;
+  let midSum = 0;
+
+  for (const b of buckets) {
+    const mid =
+      b.midpoint !== null
+        ? b.midpoint
+        : b.best_bid !== null && b.best_ask !== null
+          ? (b.best_bid + b.best_ask) / 2
+          : null;
+    const spread =
+      b.spread !== null
+        ? b.spread
+        : b.best_bid !== null && b.best_ask !== null
+          ? b.best_ask - b.best_bid
+          : null;
+    if (
+      mid !== null &&
+      b.best_bid !== null &&
+      b.best_ask !== null &&
+      spread !== null &&
+      spread <= 0.25 + eps &&
+      mid >= 0
+    ) {
+      mids.push(mid);
+      validCount += 1;
+      midSum += mid;
+    } else {
+      mids.push(null);
+    }
+  }
+
+  const minReqCovered = Math.max(3, Math.floor(0.6 * n));
+  const coveredOk =
+    validCount >= minReqCovered || (validCount >= 3 && midSum >= 0.8 - eps);
+  const validBookDist =
+    coveredOk && midSum >= 0.8 - eps && midSum <= 1.35 + eps;
+
+  let modeIdx: number | null = null;
+  if (validCount >= 1) {
+    let bestIdx = -1;
+    let bestMid = -1;
+    for (let i = 0; i < n; i++) {
+      const m = mids[i];
+      if (m !== null && m > bestMid) {
+        bestMid = m;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0 && (validBookDist || bestMid >= 0.25 - eps)) {
+      modeIdx = bestIdx;
+    }
+  }
+
+  if (!validBookDist) {
+    return { modeIdx, marketMean: null };
+  }
+
+  const parsedBounds = buckets.map((b) => parseBucketLabelBounds(b.label));
+  if (parsedBounds.some((x) => x === null)) {
+    return { modeIdx, marketMean: null };
+  }
+  const finiteWidths = parsedBounds
+    .filter(
+      (b): b is [number, number] =>
+        b !== null && Number.isFinite(b[0]) && Number.isFinite(b[1]),
+    )
+    .map(([lo, hi]) => hi - lo)
+    .sort((a, b) => a - b);
+  const step =
+    finiteWidths.length > 0 ? finiteWidths[Math.floor(finiteWidths.length / 2)] : 1.0;
+
+  const centers = (parsedBounds as [number, number][]).map(([lo, hi]) => {
+    if (Number.isFinite(lo) && Number.isFinite(hi)) return 0.5 * (lo + hi);
+    if (Number.isFinite(hi)) return hi - 0.5 * step;
+    if (Number.isFinite(lo)) return lo + 0.5 * step;
+    return 0;
+  });
+
+  const pRaw = mids.map((m) => (m !== null ? Math.max(1e-4, m / midSum) : 1e-4));
+  const pSum = pRaw.reduce((a, x) => a + x, 0);
+  if (pSum <= eps) return { modeIdx, marketMean: null };
+  const mu = centers.reduce((acc, c, idx) => acc + (pRaw[idx] / pSum) * c, 0);
+  return {
+    modeIdx,
+    marketMean: Number.isFinite(mu) ? Math.round(mu * 100) / 100 : null,
+  };
+}
+
 export function CityXRayPanel({
   xray,
   allXrays,
@@ -241,6 +403,7 @@ export function CityXRayPanel({
 }: CityXRayPanelProps) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(true);
   const [isFaqOpen, setIsFaqOpen] = useState(false);
+  const [quoteSide, setQuoteSide] = useState<OutcomeSide>("NO");
   const [historyScope, setHistoryScope] = useState<"all" | "current">("current");
   const [panelFilter, setPanelFilter] = useState<"all" | "orders" | "positions">("all");
   const [panelSort, setPanelSort] = useState<"date" | "usd" | null>(null);
@@ -280,11 +443,24 @@ export function CityXRayPanel({
   const effectiveNowMs =
     nowMs ?? (serverTimeUtc ? new Date(serverTimeUtc).getTime() : Date.now());
 
+  const hasExactNoDepth = xray.buckets.some(
+    (b) =>
+      typeof b.no_bid_depth_usd === "number" ||
+      typeof b.no_ask_depth_usd === "number",
+  );
+  const useNoDepth = quoteSide === "NO" && hasExactNoDepth;
   const maxDepth = Math.max(
     1,
-    ...xray.buckets.map((b) => Math.max(b.bid_depth_usd, b.ask_depth_usd)),
+    ...xray.buckets.map((b) =>
+      useNoDepth
+        ? Math.max(b.no_bid_depth_usd ?? 0, b.no_ask_depth_usd ?? 0)
+        : Math.max(b.bid_depth_usd, b.ask_depth_usd),
+    ),
   );
   const maxProb = Math.max(0.05, ...xray.buckets.map((b) => b.fair_probability));
+  const { modeIdx: marketModeIdx, marketMean: clientMarketMean } =
+    computeMarketModeAndMean(xray.buckets);
+  const resolvedMarketMean = xray.ensemble_fan.market_mean ?? clientMarketMean;
 
   const { orders: unifiedOrders, positions: unifiedPositions } =
     collectPortfolioOrdersAndPositions(xray, allXrays, screenerOrder);
@@ -405,15 +581,7 @@ export function CityXRayPanel({
             </div>
           )}
         </div>
-        <div className="flex flex-col items-end justify-between gap-2 self-stretch">
-          <a
-            href={xray.event.url}
-            target="_blank"
-            rel="noreferrer"
-            className="text-[11px] px-2.5 py-1 rounded bg-[#142033] text-sky-300 border border-sky-800/60 hover:bg-[#1a2942]"
-          >
-            Polymarket Event
-          </a>
+        <div className="flex items-center gap-2 self-start">
           <div ref={faqContainerRef} className="relative">
             <button
               type="button"
@@ -447,7 +615,7 @@ export function CityXRayPanel({
                       Как читать таблицу стакана
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      (все котировки и объёмы показаны со стороны YES)
+                      (переключатель NO / YES сверху таблицы; по умолчанию NO)
                     </span>
                   </div>
                   <button
@@ -464,32 +632,31 @@ export function CityXRayPanel({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1">
                     <div className="font-semibold text-sky-300">
-                      1. Fair Probability (%) = честная цена YES в центах
+                      1. Fair Probability (%) = честная цена исхода в центах
                     </div>
                     <p className="text-slate-300">
-                      Вероятность модели — это объективная цена исхода{" "}
-                      <span className="font-mono-tabular text-slate-100">YES</span>. Например,{" "}
-                      <span className="font-mono-tabular text-sky-300">48.2%</span> ≈{" "}
-                      <span className="font-mono-tabular text-slate-100">48¢</span> (потолок
-                      безубыточности). С фильтром{" "}
+                      В режиме <span className="font-mono-tabular text-cyan-300">NO</span> показана
+                      вероятность <span className="font-mono-tabular">Fair NO = 100% − Fair YES</span>,
+                      в режиме <span className="font-mono-tabular text-sky-300">YES</span> —{" "}
+                      <span className="font-mono-tabular">Fair YES</span>. С фильтром{" "}
                       <span className="font-mono-tabular text-emerald-300">min Edge ≥ +5¢</span>{" "}
-                      покупка <span className="font-mono-tabular">YES</span> интересна не дороже{" "}
-                      <span className="font-mono-tabular text-slate-100">43¢</span>.
+                      мейкерская покупка интересна минимум на 5¢ дешевле честной цены.
                     </p>
                   </div>
 
                   <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1">
                     <div className="font-semibold text-slate-100">
-                      2. Bid / Ask и Depth (Top-5) — очередь и витрина YES
+                      2. Bid / Ask, Depth и MODE / d=1, d=2
                     </div>
                     <p className="text-slate-300">
-                      <span className="font-semibold text-emerald-400">Зелёный BID (слева)</span>{" "}
-                      — покупатели <span className="font-mono-tabular">YES</span>: цена и{" "}
-                      <span className="font-mono-tabular">$</span>-объём, куда можно продать{" "}
-                      <span className="font-mono-tabular">YES</span> сразу.{" "}
-                      <span className="font-semibold text-rose-400">Красный ASK (справа)</span>{" "}
-                      — продавцы <span className="font-mono-tabular">YES</span>: цена и объём, по
-                      которым можно купить <span className="font-mono-tabular">YES</span> сразу.
+                      <span className="font-semibold text-emerald-400">Зелёный BID (слева)</span> —
+                      покупатели выбранного исхода,{" "}
+                      <span className="font-semibold text-rose-400">Красный ASK (справа)</span> —
+                      продавцы. <span className="font-semibold text-amber-300">MODE</span> —
+                      рыночный пик (макс. цена YES),{" "}
+                      <span className="font-mono-tabular text-slate-100">d=1 / d=2</span> — шаги до
+                      моды (US/EU: <span className="font-mono-tabular">d≥2</span>, Азия/LOWEST:{" "}
+                      <span className="font-mono-tabular">d≥1</span>).
                     </p>
                   </div>
 
@@ -498,48 +665,42 @@ export function CityXRayPanel({
                       3. Куда смотреть и как ставит бот (Post-Only, 0% комиссия)
                     </div>
                     <p className="text-slate-300">
-                      Сравнивайте <span className="text-sky-300">Fair %</span> с{" "}
-                      <span className="font-mono-tabular">Bid / Ask</span>. Если{" "}
-                      <span className="text-sky-300">Fair</span> заметно{" "}
+                      Сравнивайте <span className="text-cyan-300">Fair NO</span> с{" "}
+                      <span className="font-mono-tabular">NO Bid / Ask</span>. Если{" "}
+                      <span className="text-cyan-300">Fair NO</span> заметно{" "}
                       <span className="text-emerald-300">выше</span> рынка (напр.{" "}
-                      <span className="font-mono-tabular">18%</span> против{" "}
-                      <span className="font-mono-tabular">9¢ / 10¢</span>) —{" "}
-                      <span className="font-mono-tabular">YES</span> дёшев, бот встаёт мейкером{" "}
-                      <span className="font-mono-tabular text-sky-300">BUY YES</span> чуть выше{" "}
-                      <span className="text-emerald-400">BID</span> (обычно{" "}
-                      <span className="font-mono-tabular">BID + 1¢</span>), не переплачивая{" "}
-                      <span className="text-rose-400">ASK</span>.
+                      <span className="font-mono-tabular">87.5%</span> против{" "}
+                      <span className="font-mono-tabular">78¢ / 83¢</span>) — бот встаёт мейкером{" "}
+                      <span className="font-mono-tabular text-sky-300">BUY NO</span> по{" "}
+                      <span className="font-mono-tabular">NO BID + 1¢</span> (79¢).
                     </p>
                   </div>
 
                   <div className="rounded border border-[#182132] bg-[#0d1422] p-2.5 space-y-1">
                     <div className="font-semibold text-slate-100">
-                      4. Как читать NO (зеркало через 100¢)
+                      4. Как NO связан с YES (зеркало через 100¢)
                     </div>
                     <p className="text-slate-300">
-                      <span className="font-mono-tabular text-sky-300">
-                        Fair NO = 100% − Fair YES
+                      <span className="font-mono-tabular text-cyan-300">
+                        NO Bid = 100¢ − YES Ask
                       </span>
-                      . Если <span className="font-mono-tabular">YES</span> перегрет (напр.{" "}
-                      <span className="font-mono-tabular">Fair 18%</span>, а рынок{" "}
-                      <span className="font-mono-tabular">32¢ / 36¢</span>), бот ставит{" "}
-                      <span className="font-mono-tabular text-sky-300">BUY NO</span> около{" "}
-                      <span className="font-mono-tabular text-slate-100">100¢ − красный ASK</span>{" "}
-                      (<span className="font-mono-tabular">~64¢</span> при честной{" "}
-                      <span className="font-mono-tabular">82¢</span>). Купить{" "}
-                      <span className="font-mono-tabular">NO</span> с рынка ={" "}
-                      <span className="font-mono-tabular">100¢ − зелёный BID</span> (объём в
-                      зелёном столбике слева).
+                      ,{" "}
+                      <span className="font-mono-tabular text-cyan-300">
+                        NO Ask = 100¢ − YES Bid
+                      </span>
+                      . На графике-веере ниже чипы{" "}
+                      <span className="font-mono-tabular text-violet-300">WN3</span> и{" "}
+                      <span className="font-mono-tabular text-indigo-300">MKT</span> показывают
+                      прогноз WeatherNext 3 (среднее и p10–p90) и центр рынка.
                     </p>
                   </div>
                 </div>
 
                 <div className="rounded border border-[#182132] bg-[#0d1422] px-2.5 py-2 text-[10.5px] text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
                   <span>
-                    <span className="font-semibold text-emerald-400">Net Edge</span> — запас
-                    выгоды по <span className="font-mono-tabular">YES</span> (
-                    <span className="font-mono-tabular">Fair − цена мейкерской покупки</span>;
-                    зелёным подсвечен <span className="font-mono-tabular">≥ +5¢</span>).
+                    <span className="font-semibold text-cyan-300">Net Edge</span> — запас выгоды по
+                    выбранной стороне (<span className="font-mono-tabular">Fair − мейкерская покупка</span>;
+                    подсвечен <span className="font-mono-tabular">≥ +5¢</span>).
                   </span>
                   <span>
                     <span className="font-semibold text-slate-200">ZEROED</span> — бакет уже
@@ -550,7 +711,62 @@ export function CityXRayPanel({
               </div>
             )}
           </div>
+          <a
+            href={xray.event.url}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[11px] px-2.5 py-1 rounded bg-[#142033] text-sky-300 border border-sky-800/60 hover:bg-[#1a2942]"
+          >
+            Polymarket Event
+          </a>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 -mb-2">
+        <div className="flex items-center gap-2">
+          <div
+            data-testid="xray-side-toggle"
+            className="inline-flex rounded bg-[#0a101b] p-0.5 border border-[#1c2638] text-[10px] font-mono-tabular"
+          >
+            <button
+              type="button"
+              data-testid="xray-side-no"
+              onClick={() => setQuoteSide("NO")}
+              className={`px-2 py-0.5 rounded transition-colors ${
+                quoteSide === "NO"
+                  ? "bg-cyan-600 text-white font-semibold"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              NO Edge
+            </button>
+            <button
+              type="button"
+              data-testid="xray-side-yes"
+              onClick={() => setQuoteSide("YES")}
+              className={`px-2 py-0.5 rounded transition-colors ${
+                quoteSide === "YES"
+                  ? "bg-emerald-600 text-white font-semibold"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              YES Edge
+            </button>
+          </div>
+          <span className="text-[10px] font-mono-tabular text-slate-500">
+            {quoteSide === "NO"
+              ? "NO quotes & maker edge (100¢ − YES)"
+              : "YES quotes & maker edge"}
+          </span>
+        </div>
+        {marketModeIdx !== null && (
+          <span className="text-[10px] font-mono-tabular text-slate-400">
+            Market Mode:{" "}
+            <span className="text-amber-300 font-semibold">
+              {xray.buckets[marketModeIdx]?.label}
+            </span>
+          </span>
+        )}
       </div>
 
       <div className="overflow-x-auto">
@@ -558,18 +774,43 @@ export function CityXRayPanel({
           <thead>
             <tr className="border-b border-[#1c2638] bg-[#0a101b] text-[10px] uppercase tracking-wider text-slate-400">
               <th className="px-2.5 py-2 font-medium">Bucket</th>
-              <th className="px-2.5 py-2 font-medium w-40">Fair Probability</th>
-              <th className="px-2.5 py-2 font-medium text-right">Bid / Ask</th>
-              <th className="px-2.5 py-2 font-medium w-44 text-center">Depth (Top-5)</th>
-              <th className="px-2.5 py-2 font-medium text-right">Net Edge</th>
+              <th className="px-2.5 py-2 font-medium w-40">
+                {quoteSide === "NO" ? "Fair NO" : "Fair Probability"}
+              </th>
+              <th className="px-2.5 py-2 font-medium text-right">
+                {quoteSide === "NO" ? "NO Bid / Ask" : "Bid / Ask"}
+              </th>
+              <th className="px-2.5 py-2 font-medium w-44 text-center">
+                {useNoDepth ? "Depth (Top-5 NO)" : "Depth (Top-5)"}
+              </th>
+              <th className="px-2.5 py-2 font-medium text-right">
+                {quoteSide === "NO" ? "NO Net Edge" : "Net Edge"}
+              </th>
               <th className="px-2.5 py-2 font-medium text-right">State</th>
             </tr>
           </thead>
           <tbody>
-            {xray.buckets.map((b) => {
-              const fairPctWidth = (b.fair_probability / maxProb) * 100;
-              const bidDepthWidth = (b.bid_depth_usd / maxDepth) * 100;
-              const askDepthWidth = (b.ask_depth_usd / maxDepth) * 100;
+            {xray.buckets.map((b, idx) => {
+              const noMetrics = deriveNoRowMetrics(b);
+              const isNo = quoteSide === "NO";
+              const displayFair = isNo ? noMetrics.fairNo : b.fair_probability;
+              const fairPctWidth = isNo
+                ? displayFair * 100
+                : (b.fair_probability / maxProb) * 100;
+              const displayBid = isNo ? noMetrics.noBid : b.best_bid;
+              const displayAsk = isNo ? noMetrics.noAsk : b.best_ask;
+              const displayBidDepth = useNoDepth
+                ? (b.no_bid_depth_usd ?? 0)
+                : b.bid_depth_usd;
+              const displayAskDepth = useNoDepth
+                ? (b.no_ask_depth_usd ?? 0)
+                : b.ask_depth_usd;
+              const bidDepthWidth = (displayBidDepth / maxDepth) * 100;
+              const askDepthWidth = (displayAskDepth / maxDepth) * 100;
+              const displayEdge = isNo ? noMetrics.noNetEdge : b.net_edge;
+              const isMarketMode = marketModeIdx !== null && idx === marketModeIdx;
+              const distFromMode =
+                marketModeIdx !== null ? Math.abs(idx - marketModeIdx) : null;
               const orderOutcome = b.resting_order
                 ? resolveOrderOutcomeSide(
                     b.resting_order.outcome_side,
@@ -582,39 +823,78 @@ export function CityXRayPanel({
                   key={b.bucket_id}
                   data-testid="xray-bucket-row"
                   className={`border-b border-[#182132] ${
-                    b.is_impossible ? "opacity-45 bg-[#080d16]" : "hover:bg-[#111927]"
+                    b.is_impossible
+                      ? "opacity-45 bg-[#080d16]"
+                      : isMarketMode
+                        ? "bg-amber-950/15 hover:bg-amber-950/25"
+                        : "hover:bg-[#111927]"
                   }`}
                 >
-                  <td className="px-2.5 py-1.5 font-mono-tabular font-medium text-slate-200">
-                    <span className={b.is_impossible ? "line-through text-slate-500" : ""}>
-                      {b.label}
-                    </span>
+                  <td
+                    className={`px-2.5 py-1.5 font-mono-tabular font-medium text-slate-200 ${
+                      isMarketMode ? "border-l-2 border-amber-400/80 pl-2" : ""
+                    }`}
+                  >
+                    <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                      <span className={b.is_impossible ? "line-through text-slate-500" : ""}>
+                        {b.label}
+                      </span>
+                      {isMarketMode && (
+                        <span
+                          data-testid={`bucket-mode-badge-${b.bucket_id}`}
+                          className="inline-block px-1 py-0.2 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-950/70 text-amber-300 border border-amber-700/60"
+                        >
+                          MODE
+                        </span>
+                      )}
+                      {!isMarketMode && distFromMode !== null && !b.is_impossible && (
+                        <span
+                          data-testid={`bucket-dist-badge-${b.bucket_id}`}
+                          className={`text-[9px] font-mono-tabular ${
+                            distFromMode === 1 ? "text-amber-400/75" : "text-slate-500"
+                          }`}
+                        >
+                          d={distFromMode}
+                        </span>
+                      )}
+                    </div>
                   </td>
 
-                  <td className="px-2.5 py-1.5">
+                  <td
+                    className="px-2.5 py-1.5"
+                    title={`Fair NO ${fmtPct(noMetrics.fairNo)} • Fair YES ${fmtPct(b.fair_probability)}`}
+                  >
                     <div className="flex items-center gap-2">
                       <div className="flex-1 h-2 bg-slate-800/80 rounded overflow-hidden">
                         <div
-                          className="h-full bg-sky-400"
+                          className={`h-full ${isNo ? "bg-cyan-400/75" : "bg-sky-400"}`}
                           style={{ width: `${fairPctWidth}%` }}
                         />
                       </div>
-                      <span className="font-mono-tabular text-[11px] text-sky-300 w-12 text-right">
-                        {fmtPct(b.fair_probability)}
+                      <span
+                        data-testid={`bucket-fair-${b.bucket_id}`}
+                        className={`font-mono-tabular text-[11px] w-12 text-right ${
+                          isNo ? "text-cyan-300" : "text-sky-300"
+                        }`}
+                      >
+                        {fmtPct(displayFair)}
                       </span>
                     </div>
                   </td>
 
-                  <td className="px-2.5 py-1.5 text-right font-mono-tabular whitespace-nowrap">
-                    <span className="text-emerald-400">{fmtPrice(b.best_bid)}</span>
+                  <td
+                    data-testid={`bucket-bid-ask-${b.bucket_id}`}
+                    className="px-2.5 py-1.5 text-right font-mono-tabular whitespace-nowrap"
+                  >
+                    <span className="text-emerald-400">{fmtPrice(displayBid)}</span>
                     <span className="text-slate-600 mx-1">/</span>
-                    <span className="text-rose-400">{fmtPrice(b.best_ask)}</span>
+                    <span className="text-rose-400">{fmtPrice(displayAsk)}</span>
                   </td>
 
                   <td className="px-2.5 py-1.5">
                     <div className="grid grid-cols-2 gap-1 items-center font-mono-tabular text-[10px]">
                       <div className="flex items-center justify-end gap-1">
-                        <span className="text-emerald-400/90">${b.bid_depth_usd.toFixed(0)}</span>
+                        <span className="text-emerald-400/90">${displayBidDepth.toFixed(0)}</span>
                         <div className="w-12 h-2 bg-slate-800/70 rounded-l overflow-hidden flex justify-end">
                           <div
                             className="h-full bg-emerald-500/70"
@@ -629,18 +909,23 @@ export function CityXRayPanel({
                             style={{ width: `${askDepthWidth}%` }}
                           />
                         </div>
-                        <span className="text-rose-400/90">${b.ask_depth_usd.toFixed(0)}</span>
+                        <span className="text-rose-400/90">${displayAskDepth.toFixed(0)}</span>
                       </div>
                     </div>
                   </td>
 
                   <td className="px-2.5 py-1.5 text-right font-mono-tabular whitespace-nowrap">
                     <span
+                      data-testid={`bucket-net-edge-${b.bucket_id}`}
                       className={
-                        b.net_edge >= 0.05 ? "text-emerald-400 font-semibold" : "text-slate-400"
+                        displayEdge >= 0.05
+                          ? isNo
+                            ? "text-cyan-300 font-semibold"
+                            : "text-emerald-400 font-semibold"
+                          : "text-slate-400"
                       }
                     >
-                      {b.net_edge > 0 ? `+${(b.net_edge * 100).toFixed(1)}¢` : "—"}
+                      {displayEdge > 0 ? `+${(displayEdge * 100).toFixed(1)}¢` : "—"}
                     </span>
                   </td>
 
@@ -691,6 +976,8 @@ export function CityXRayPanel({
         fan={xray.ensemble_fan}
         stationTimezone={xray.event.station.timezone}
         eventLocalDate={xray.event.local_date}
+        polarity={xray.event.polarity}
+        marketMean={resolvedMarketMean}
         serverTimeUtc={serverTimeUtc}
         nowMs={effectiveNowMs}
         latestMetarTempInUnit={latestMetarTempInUnit}

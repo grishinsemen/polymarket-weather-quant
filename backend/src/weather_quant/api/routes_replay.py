@@ -7,6 +7,7 @@ import json
 import math
 import threading
 import time
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -52,6 +53,7 @@ from weather_quant.probability.calibration import (
 )
 from weather_quant.probability.engine import (
     EnsembleProbabilityEngine,
+    bucket_effective_bounds,
     get_latest_event_probability_snapshot,
     list_latest_event_probability_snapshots,
     list_station_routine_metars,
@@ -287,6 +289,10 @@ class EnsembleFanSeries(BaseModel):
     adjusted_p50: list[float | None] = Field(default_factory=list)
     adjusted_p90: list[float | None] = Field(default_factory=list)
     intraday_residual_c: float | None = None
+    wn3_mean: float | None = None
+    wn3_p10: float | None = None
+    wn3_p90: float | None = None
+    market_mean: float | None = None
     metar_points: list[MetarChartPoint] = Field(default_factory=list)
     unit: Literal["C", "F"] = "C"
 
@@ -307,6 +313,9 @@ class XRayBucketRow(BaseModel):
     bid_depth_usd: float = 0.0
     ask_depth_usd: float = 0.0
     net_edge: float = 0.0
+    no_net_edge: float | None = None
+    no_bid_depth_usd: float | None = None
+    no_ask_depth_usd: float | None = None
     is_impossible: bool = False
     resting_order: MakerOrder | None = None
     open_position: PositionRecord | None = None
@@ -458,15 +467,167 @@ def _fan_quantiles(
     )
 
 
+def _extract_wn3_fan_summary(
+    event: WeatherEvent,
+    ensemble: EnsembleSnapshot | None,
+    tz: Any,
+) -> tuple[float | None, float | None, float | None]:
+    """Read-only extraction of WeatherNext 3 daily extreme (mean, p10, p90) in event.unit."""
+    if ensemble is None or not isinstance(ensemble.metadata, Mapping):
+        return None, None, None
+    wn3 = ensemble.metadata.get("weathernext3_gee")
+    if not isinstance(wn3, Mapping):
+        return None, None, None
+
+    is_highest = event.polarity == Polarity.HIGHEST
+    prefix = "tmax" if is_highest else "tmin"
+    mean_c: float | None = None
+    p10_c: float | None = None
+    p90_c: float | None = None
+
+    def _finite_float(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
+    daily_map = wn3.get("daily_extremes_c")
+    if isinstance(daily_map, Mapping):
+        entry = daily_map.get(event.local_date.isoformat())
+        if isinstance(entry, Mapping):
+            mean_c = _finite_float(entry.get(f"{prefix}_mean_c"))
+            p10_c = _finite_float(entry.get(f"{prefix}_p10_c"))
+            p90_c = _finite_float(entry.get(f"{prefix}_p90_c"))
+
+    if mean_c is None or p10_c is None or p90_c is None:
+        hourly = wn3.get("hourly_temp_c")
+        if isinstance(hourly, Mapping):
+            hrs_mean: set[int] = set()
+            vals_mean: list[float] = []
+            hrs_p10: set[int] = set()
+            vals_p10: list[float] = []
+            hrs_p90: set[int] = set()
+            vals_p90: list[float] = []
+            for ts_raw, h_entry in hourly.items():
+                if not isinstance(h_entry, Mapping):
+                    continue
+                try:
+                    dt_utc = _ensure_utc(datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")))
+                except ValueError:
+                    continue
+                dt_local = dt_utc.astimezone(tz)
+                if dt_local.date() != event.local_date:
+                    continue
+                v_m = _finite_float(h_entry.get("mean"))
+                if v_m is not None:
+                    hrs_mean.add(dt_local.hour)
+                    vals_mean.append(v_m)
+                v_10 = _finite_float(h_entry.get("p10"))
+                if v_10 is not None:
+                    hrs_p10.add(dt_local.hour)
+                    vals_p10.append(v_10)
+                v_90 = _finite_float(h_entry.get("p90"))
+                if v_90 is not None:
+                    hrs_p90.add(dt_local.hour)
+                    vals_p90.append(v_90)
+            req_hrs = {13, 14, 15, 16} if is_highest else {4, 5, 6, 7}
+            agg = max if is_highest else min
+            if mean_c is None and vals_mean and len(hrs_mean) >= 18 and req_hrs.issubset(hrs_mean):
+                mean_c = agg(vals_mean)
+            if p10_c is None and vals_p10 and len(hrs_p10) >= 18 and req_hrs.issubset(hrs_p10):
+                p10_c = agg(vals_p10)
+            if p90_c is None and vals_p90 and len(hrs_p90) >= 18 and req_hrs.issubset(hrs_p90):
+                p90_c = agg(vals_p90)
+
+    def _to_unit(v: float | None) -> float | None:
+        return round(to_event_unit(v, event.unit), 2) if v is not None else None
+
+    return _to_unit(mean_c), _to_unit(p10_c), _to_unit(p90_c)
+
+
+def _compute_market_implied_mean(
+    ordered_buckets: list[Bucket],
+    books: Mapping[str, OrderBookSnapshot],
+) -> float | None:
+    """Compute implied market mean temperature in event.unit (matching StrategyEngine valid_book_dist)."""
+    n_b = len(ordered_buckets)
+    if n_b == 0:
+        return None
+    mids: list[float | None] = []
+    valid_count = 0
+    mid_sum = 0.0
+    eps = 1e-9
+    for b in ordered_buckets:
+        bk = books.get(b.bucket_id)
+        if bk is None:
+            mids.append(None)
+            continue
+        best_bid = bk.best_bid
+        best_ask = bk.best_ask
+        midpoint = bk.midpoint if bk.midpoint is not None else (
+            (best_bid + best_ask) / 2.0 if (best_bid is not None and best_ask is not None) else None
+        )
+        spread = bk.spread if bk.spread is not None else (
+            (best_ask - best_bid) if (best_bid is not None and best_ask is not None) else None
+        )
+        if (
+            midpoint is not None
+            and best_bid is not None
+            and best_ask is not None
+            and spread is not None
+            and float(spread) <= 0.25 + eps
+            and float(midpoint) >= 0.0
+        ):
+            mv_f = float(midpoint)
+            mids.append(mv_f)
+            valid_count += 1
+            mid_sum += mv_f
+        else:
+            mids.append(None)
+
+    min_req_covered = max(3, int(0.60 * n_b))
+    covered_ok = valid_count >= min_req_covered or (valid_count >= 3 and mid_sum >= 0.80 - eps)
+    if not (covered_ok and 0.80 - eps <= mid_sum <= 1.35 + eps):
+        return None
+
+    bounds = [bucket_effective_bounds(b) for b in ordered_buckets]
+    finite_widths = sorted(hi - lo for lo, hi, _ in bounds if math.isfinite(lo) and math.isfinite(hi))
+    step = finite_widths[len(finite_widths) // 2] if finite_widths else 1.0
+    centers: list[float] = []
+    for lo, hi, _ in bounds:
+        if math.isfinite(lo) and math.isfinite(hi):
+            centers.append(0.5 * (lo + hi))
+        elif math.isfinite(hi):
+            centers.append(hi - 0.5 * step)
+        elif math.isfinite(lo):
+            centers.append(lo + 0.5 * step)
+        else:
+            centers.append(0.0)
+
+    p_raw = [max(1e-4, float(m) / mid_sum) if m is not None else 1e-4 for m in mids]
+    s_raw = sum(p_raw)
+    if s_raw <= eps:
+        return None
+    mu = sum((p / s_raw) * c for p, c in zip(p_raw, centers))
+    return round(mu, 2) if math.isfinite(mu) else None
+
+
 def _build_ensemble_fan(
     event: WeatherEvent,
     ensemble: EnsembleSnapshot | None,
     metars: list[MetarObservation],
+    *,
+    market_mean: float | None = None,
 ) -> EnsembleFanSeries:
     try:
         tz: Any = ZoneInfo(event.station.timezone)
     except ZoneInfoNotFoundError:
         tz = timezone.utc
+
+    wn3_mean, wn3_p10, wn3_p90 = _extract_wn3_fan_summary(event, ensemble, tz)
 
     day_metars = [
         m
@@ -485,7 +646,14 @@ def _build_ensemble_fan(
         for m in day_metars
     ]
     if ensemble is None or not ensemble.hourly_timestamps_utc or not ensemble.member_temps_c:
-        return EnsembleFanSeries(metar_points=points, unit=event.unit)
+        return EnsembleFanSeries(
+            wn3_mean=wn3_mean,
+            wn3_p10=wn3_p10,
+            wn3_p90=wn3_p90,
+            market_mean=market_mean,
+            metar_points=points,
+            unit=event.unit,
+        )
 
     indices = [
         i
@@ -502,7 +670,14 @@ def _build_ensemble_fan(
         if len(traj) > max(indices)
     ]
     if not day_trajectories:
-        return EnsembleFanSeries(metar_points=points, unit=event.unit)
+        return EnsembleFanSeries(
+            wn3_mean=wn3_mean,
+            wn3_p10=wn3_p10,
+            wn3_p90=wn3_p90,
+            market_mean=market_mean,
+            metar_points=points,
+            unit=event.unit,
+        )
 
     prob_engine = EnsembleProbabilityEngine()
     cal_trajectories = prob_engine.calibrate_day_trajectories(
@@ -551,6 +726,10 @@ def _build_ensemble_fan(
         adjusted_p50=adjusted_p50,
         adjusted_p90=adjusted_p90,
         intraday_residual_c=intraday_residual_c,
+        wn3_mean=wn3_mean,
+        wn3_p10=wn3_p10,
+        wn3_p90=wn3_p90,
+        market_mean=market_mean,
         metar_points=points,
         unit=event.unit,
     )
@@ -1313,10 +1492,12 @@ def _build_terminal_views(
         best_edge = -1.0
         best_spread: float | None = None
         total_top_liq = 0.0
+        ordered_buckets = sorted(event.buckets, key=lambda x: x.outcome_index)
 
-        for b in sorted(event.buckets, key=lambda x: x.outcome_index):
+        for b in ordered_buckets:
             p_rec = prob_map.get(b.bucket_id)
-            fair = 0.0 if (p_rec and p_rec.is_impossible) else (p_rec.fair_probability if p_rec else 0.0)
+            is_imp = bool(p_rec and p_rec.is_impossible)
+            fair = 0.0 if is_imp else (p_rec.fair_probability if p_rec else 0.0)
             book = books.get(b.bucket_id)
             best_bid = book.best_bid if book else None
             best_ask = book.best_ask if book else None
@@ -1345,6 +1526,28 @@ def _build_terminal_views(
             else:
                 net_edge = 0.0
 
+            no_book = derive_no_book(book) if book is not None else None
+            no_bid = no_book.best_bid if no_book is not None else (
+                round(1.0 - best_ask, 4) if (best_ask is not None and 0.0 < best_ask < 1.0) else None
+            )
+            no_ask = no_book.best_ask if no_book is not None else (
+                round(1.0 - best_bid, 4) if (best_bid is not None and 0.0 < best_bid < 1.0) else None
+            )
+            no_bid_depth = _bucket_depth_usd(no_book.bids) if no_book is not None else None
+            no_ask_depth = _bucket_depth_usd(no_book.asks) if no_book is not None else None
+            fair_no = max(0.0, min(1.0, 1.0 - fair))
+            if not is_imp and no_bid is not None and 0.0 <= no_bid <= 1.0 and fair_no > 0.0:
+                if no_ask is not None and (no_ask - no_bid) > 0.01 + 1e-9:
+                    no_ref = min(0.99, no_bid + 0.01)
+                else:
+                    no_ref = min(0.99, no_bid)
+                no_net_edge = round(
+                    calculate_net_edge(fair_no, no_ref, side="BUY", is_maker=True, event=event),
+                    4,
+                )
+            else:
+                no_net_edge = 0.0
+
             if net_edge > best_edge:
                 best_edge = net_edge
                 best_spread = spread
@@ -1364,14 +1567,23 @@ def _build_terminal_views(
                     bid_depth_usd=bid_depth,
                     ask_depth_usd=ask_depth,
                     net_edge=net_edge,
-                    is_impossible=p_rec.is_impossible if p_rec else False,
+                    no_net_edge=no_net_edge,
+                    no_bid_depth_usd=no_bid_depth,
+                    no_ask_depth_usd=no_ask_depth,
+                    is_impossible=is_imp,
                     resting_order=resting_by_bucket.get(b.bucket_id),
                     open_position=open_pos_by_bucket.get(b.bucket_id),
                 )
             )
 
         secs, countdown_label = _countdown(event, now)
-        fan = _build_ensemble_fan(event, ensembles_by_event.get(eid), station_metars)
+        market_mean = _compute_market_implied_mean(ordered_buckets, books)
+        fan = _build_ensemble_fan(
+            event,
+            ensembles_by_event.get(eid),
+            station_metars,
+            market_mean=market_mean,
+        )
 
         screener.append(
             ScreenerRow(

@@ -1362,3 +1362,158 @@ async def test_terminal_snapshot_filters_old_settled_and_never_registers_expired
         assert not ({b.token_id for b in ev_ancient.buckets} & registered_tokens)
         assert not ({b.token_id for b in ev_recent_settled.buckets} & registered_tokens)
 
+
+def test_terminal_views_expose_no_edge_wn3_summary_and_market_mean_without_mutating_ensemble() -> None:
+    """_build_terminal_views populates no_net_edge, NO depths, wn3_mean/p10/p90, and market_mean read-only."""
+    from copy import deepcopy
+    from weather_quant.api.routes_replay import _build_terminal_views
+    from weather_quant.domain.models import (
+        BucketFairProbability,
+        EventProbabilitySnapshot,
+        ModelVersionRecord,
+        OrderBookSnapshot,
+        OrderLevel,
+        StrategyVersionRecord,
+    )
+
+    eddm = get_station("EDDM")
+    assert eddm is not None
+    ev = _make_event(eddm, date(2026, 12, 26), "ev-wn3-ui")
+    now = datetime(2026, 12, 25, 18, 0, tzinfo=timezone.utc)
+
+    tz_eddm = ZoneInfo(eddm.timezone)
+    day_start = datetime(2026, 12, 26, 0, 0, tzinfo=tz_eddm).astimezone(timezone.utc)
+    hourly_ts = [day_start + timedelta(hours=h) for h in range(24)]
+    ens = EnsembleSnapshot(
+        event_id=ev.event_id,
+        station_icao="EDDM",
+        fetched_at_utc=now,
+        ingested_at_utc=now,
+        models=["ecmwf_ifs025"],
+        member_count=5,
+        hourly_timestamps_utc=hourly_ts,
+        member_temps_c=[[8.0 + 0.2 * h + 0.3 * m for h in range(24)] for m in range(5)],
+        metadata={
+            "weathernext3_gee": {
+                "collection_id": "projects/gcp-public-data-weathernext/assets/weathernext_3_0_0_0p05deg",
+                "init_time_utc": "2026-12-25T11:00:00+00:00",
+                "daily_extremes_c": {
+                    "2026-12-26": {
+                        "tmax_mean_c": 10.4,
+                        "tmax_p10_c": 8.9,
+                        "tmax_p90_c": 12.1,
+                        "tmin_mean_c": 2.2,
+                        "tmin_p10_c": 0.5,
+                        "tmin_p90_c": 3.8,
+                    }
+                },
+            }
+        },
+    )
+    meta_before = deepcopy(ens.metadata)
+
+    # 7 buckets from _make_event: center around index 3 (label "10°C", bounds 10..10)
+    fairs = [0.02, 0.08, 0.20, 0.40, 0.125, 0.10, 0.075]
+    bids = [0.01, 0.06, 0.18, 0.46, 0.17, 0.05, 0.02]
+    asks = [0.04, 0.10, 0.22, 0.50, 0.22, 0.09, 0.05]
+
+    prob_snap = EventProbabilitySnapshot(
+        event_id=ev.event_id,
+        station_icao=eddm.icao,
+        model_version="emos-phys-ai-v4.6.2b+wn3",
+        computed_at_utc=now,
+        buckets=[
+            BucketFairProbability(
+                event_id=ev.event_id,
+                model_version="emos-phys-ai-v4.6.2b+wn3",
+                bucket_id=b.bucket_id,
+                label=b.label,
+                outcome_index=b.outcome_index,
+                fair_probability=fairs[i],
+                raw_ensemble_probability=fairs[i],
+                bias_adjusted_probability=fairs[i],
+                intraday_adjusted_probability=fairs[i],
+                is_impossible=False,
+            )
+            for i, b in enumerate(ev.buckets)
+        ],
+    )
+    books = {
+        b.bucket_id: OrderBookSnapshot(
+            event_id=ev.event_id,
+            bucket_id=b.bucket_id,
+            token_id=b.token_id,
+            bids=[OrderLevel(price=bids[i], size=200.0)],
+            asks=[OrderLevel(price=asks[i], size=200.0)],
+            best_bid=bids[i],
+            best_ask=asks[i],
+            midpoint=round((bids[i] + asks[i]) / 2.0, 4),
+            spread=round(asks[i] - bids[i], 4),
+            tick_size=0.01,
+            ingested_at_utc=now,
+            is_stale=False,
+        )
+        for i, b in enumerate(ev.buckets)
+    }
+
+    mv_rec = ModelVersionRecord(
+        model_version="emos-phys-ai-v4.6.2b+wn3",
+        model_type="ensemble_3layer",
+        description="test",
+        feature_schema_hash="h",
+        config_json={},
+        is_active=True,
+        created_at_utc=now,
+    )
+    sv_rec = StrategyVersionRecord(
+        strategy_version="kelly-multi-strict-v6.5.4",
+        description="test",
+        reference_bankroll=100.0,
+        kelly_fraction=0.2,
+        max_bucket_usd=5.0,
+        max_city_exposure_usd=8.0,
+        intraday_cash_reserve_ratio=0.4,
+        min_edge=0.05,
+        min_top_liquidity_usd=5.0,
+        stale_feed_seconds=30.0,
+        cutoff_minutes_before_settlement=30,
+        config_json={},
+        is_active=True,
+        created_at_utc=now,
+    )
+
+    _, xrays = _build_terminal_views(
+        now=now,
+        events=[ev],
+        model_versions=[mv_rec],
+        strategy_versions=[sv_rec],
+        selected_mv=mv_rec.model_version,
+        selected_sv=sv_rec.strategy_version,
+        probs_by_event={ev.event_id: prob_snap},
+        books_by_event={ev.event_id: books},
+        ensembles_by_event={ev.event_id: ens},
+        metars_by_station={eddm.icao: []},
+        orders=[],
+        fills=[],
+        positions=[],
+        audit_items=[],
+    )
+
+    # Zero mutation of live ensemble metadata
+    assert ens.metadata == meta_before
+
+    xray = xrays[ev.event_id]
+    # Bucket index 4: fair_YES=0.125 -> fair_NO=0.875; YES 17c/22c -> NO 78c/83c -> maker ref 79c -> NO edge = +8.5c
+    b4 = xray.buckets[4]
+    assert b4.no_net_edge == pytest.approx(0.085, abs=1e-4)
+    assert b4.no_bid_depth_usd == pytest.approx(200.0 * 0.78, abs=1e-2)
+    assert b4.no_ask_depth_usd == pytest.approx(200.0 * 0.83, abs=1e-2)
+
+    # Fan carries WN3 daily extreme summary & valid market implied mean
+    assert xray.ensemble_fan.wn3_mean == pytest.approx(10.4, abs=1e-2)
+    assert xray.ensemble_fan.wn3_p10 == pytest.approx(8.9, abs=1e-2)
+    assert xray.ensemble_fan.wn3_p90 == pytest.approx(12.1, abs=1e-2)
+    assert xray.ensemble_fan.market_mean is not None
+    assert 9.0 <= xray.ensemble_fan.market_mean <= 11.5
+
+

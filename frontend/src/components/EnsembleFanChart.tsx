@@ -30,6 +30,8 @@ interface EnsembleFanChartProps {
   fan: EnsembleFanSeries;
   stationTimezone?: string;
   eventLocalDate?: string;
+  polarity?: "HIGHEST" | "LOWEST";
+  marketMean?: number | null;
   serverTimeUtc?: string;
   nowMs?: number;
   latestMetarTempInUnit?: number | null;
@@ -106,6 +108,8 @@ export function EnsembleFanChart({
   fan,
   stationTimezone,
   eventLocalDate,
+  polarity = "HIGHEST",
+  marketMean = null,
   serverTimeUtc,
   nowMs: controlledNowMs,
   latestMetarTempInUnit = null,
@@ -223,6 +227,37 @@ export function EnsembleFanChart({
     })
     .filter((o): o is NonNullable<typeof o> => o !== null);
 
+  const wn3Mean =
+    typeof fan.wn3_mean === "number" && Number.isFinite(fan.wn3_mean)
+      ? fan.wn3_mean
+      : null;
+  const wn3P10 =
+    typeof fan.wn3_p10 === "number" && Number.isFinite(fan.wn3_p10)
+      ? fan.wn3_p10
+      : null;
+  const wn3P90 =
+    typeof fan.wn3_p90 === "number" && Number.isFinite(fan.wn3_p90)
+      ? fan.wn3_p90
+      : null;
+  const resolvedMarketMean =
+    typeof marketMean === "number" && Number.isFinite(marketMean)
+      ? marketMean
+      : typeof fan.market_mean === "number" && Number.isFinite(fan.market_mean)
+        ? fan.market_mean
+        : null;
+  const wn3RiskBound =
+    polarity === "LOWEST"
+      ? (wn3P10 ?? wn3Mean)
+      : (wn3P90 ?? wn3Mean);
+  const wn3RiskLabel =
+    polarity === "LOWEST"
+      ? wn3P10 !== null
+        ? "WN3 p10"
+        : "WN3"
+      : wn3P90 !== null
+        ? "WN3 p90"
+        : "WN3";
+
   const allVals = [
     ...fan.p10,
     ...fan.p90,
@@ -231,6 +266,9 @@ export function EnsembleFanChart({
     ...parsedMarkers.map((m) => m.targetTemp),
     ...parsedOrderMarkers.map((m) => m.targetTemp),
     ...(currentTemp !== null ? [currentTemp] : []),
+    ...(wn3Mean !== null ? [wn3Mean] : []),
+    ...(wn3P10 !== null ? [wn3P10] : []),
+    ...(wn3P90 !== null ? [wn3P90] : []),
   ];
   const minT = Math.floor(Math.min(...allVals) - 1);
   const maxT = Math.ceil(Math.max(...allVals) + 1);
@@ -403,7 +441,7 @@ export function EnsembleFanChart({
           </span>
           <div
             data-testid="ensemble-day-extremes"
-            className="flex items-center gap-1.5 text-[10px] font-mono-tabular"
+            className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-tabular"
           >
             <span className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-cyan-950/50 text-cyan-300 border border-cyan-800/60">
               MIN {dayMinTemp !== null ? `${dayMinTemp.toFixed(1)}°${fan.unit}` : "—"}
@@ -411,6 +449,27 @@ export function EnsembleFanChart({
             <span className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-amber-950/50 text-amber-300 border border-amber-800/60">
               MAX {dayMaxTemp !== null ? `${dayMaxTemp.toFixed(1)}°${fan.unit}` : "—"}
             </span>
+            {wn3Mean !== null && (
+              <span
+                data-testid="ensemble-wn3-chip"
+                title="WeatherNext 3 daily extreme forecast (mean and P10–P90)"
+                className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-violet-950/50 text-violet-300 border border-violet-700/60"
+              >
+                WN3 {wn3Mean.toFixed(1)}°{fan.unit}
+                {wn3P10 !== null && wn3P90 !== null
+                  ? ` (${wn3P10.toFixed(1)}–${wn3P90.toFixed(1)})`
+                  : ""}
+              </span>
+            )}
+            {resolvedMarketMean !== null && (
+              <span
+                data-testid="ensemble-mkt-chip"
+                title="Polymarket orderbook implied mean temperature"
+                className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-indigo-950/50 text-indigo-300 border border-indigo-700/60"
+              >
+                MKT {resolvedMarketMean.toFixed(1)}°{fan.unit}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-3 text-[10px] font-mono-tabular text-slate-400">
@@ -435,6 +494,15 @@ export function EnsembleFanChart({
             <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" />
             METAR
           </span>
+          {wn3Mean !== null && (
+            <span
+              data-testid="ensemble-wn3-legend"
+              className="flex items-center gap-1 text-violet-300"
+            >
+              <span className="inline-block w-3 h-0 border-t border-dotted border-violet-400" />
+              {wn3RiskLabel}
+            </span>
+          )}
           {resolvedOrderMarkers.length > 0 && (
             <span
               data-testid="ensemble-order-legend"
@@ -585,6 +653,68 @@ export function EnsembleFanChart({
             </text>
           );
         })}
+
+        {wn3RiskBound !== null && (
+          <g data-testid="ensemble-wn3-overlay">
+            <line
+              data-testid="ensemble-wn3-bound-line"
+              x1={padL}
+              x2={width - padR}
+              y1={yForVal(wn3RiskBound)}
+              y2={yForVal(wn3RiskBound)}
+              stroke="#a78bfa"
+              strokeWidth={1}
+              strokeOpacity={0.55}
+              strokeDasharray="2 4"
+            />
+            <text
+              data-testid="ensemble-wn3-bound-label"
+              x={width - padR - 2}
+              y={yForVal(wn3RiskBound) - 3}
+              textAnchor="end"
+              className="fill-violet-300/80 text-[8.5px] font-mono-tabular"
+            >
+              {wn3RiskLabel} {wn3RiskBound.toFixed(1)}°
+            </text>
+            {wn3Mean !== null && wn3P10 !== null && wn3P90 !== null && (
+              <g data-testid="ensemble-wn3-range-bar">
+                <line
+                  x1={width - padR + 5}
+                  x2={width - padR + 5}
+                  y1={yForVal(wn3P90)}
+                  y2={yForVal(wn3P10)}
+                  stroke="#a78bfa"
+                  strokeWidth={1.5}
+                  strokeOpacity={0.75}
+                />
+                <line
+                  x1={width - padR + 2.5}
+                  x2={width - padR + 7.5}
+                  y1={yForVal(wn3P90)}
+                  y2={yForVal(wn3P90)}
+                  stroke="#a78bfa"
+                  strokeWidth={1.2}
+                />
+                <line
+                  x1={width - padR + 2.5}
+                  x2={width - padR + 7.5}
+                  y1={yForVal(wn3P10)}
+                  y2={yForVal(wn3P10)}
+                  stroke="#a78bfa"
+                  strokeWidth={1.2}
+                />
+                <circle
+                  cx={width - padR + 5}
+                  cy={yForVal(wn3Mean)}
+                  r={2.4}
+                  fill="#c4b5fd"
+                  stroke="#0a101b"
+                  strokeWidth={0.8}
+                />
+              </g>
+            )}
+          </g>
+        )}
 
         {resolvedOrderMarkers.map((m) => (
           <g key={`order-${m.orderId}`} data-testid={`ensemble-order-marker-${m.orderId}`}>
