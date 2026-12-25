@@ -939,4 +939,97 @@ def test_live_cold_start_after_06z_recovers_day_d_and_d1_ewma_reads_premarket_ca
     assert obs_list[0].shadow_extremes_c[GEE_WN3_SLOT_NAME] == pytest.approx(15.5)
 
 
+def test_wn3_daily_extremes_propagates_p10_p90_across_merge_seed_and_zero_diff_on_v462b_brains(tmp_path: Path) -> None:
+    """p10/p90 extremes propagate through extract/merge/seed and cause bitwise 0-diff on existing v4.6.2b+wn3 brains."""
+    from weather_quant.feeds.weathernext import (
+        extract_valid_wn3_daily_extremes,
+        merge_wn3_shadow_payload,
+    )
+    from weather_quant.probability.manifests import (
+        v4_6_2b_aicon_wn3_model_manifest,
+        v4_6_2b_wn3_model_manifest,
+    )
+
+    st = _station("RJTT", "JP", "Asia/Tokyo")  # UTC+9
+    day_d = date(2026, 12, 23)
+    day_d1 = date(2026, 12, 24)
+    ev_d = _make_event(st, day_d, Polarity.HIGHEST)
+
+    def _build_hourly_q(start_utc: datetime, n_hours: int, peak: float, trough: float, half_sp: float) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for h in range(n_hours):
+            ts = start_utc + timedelta(hours=h)
+            loc_h = (ts.hour + 9) % 24
+            m = peak if loc_h == 14 else (trough if loc_h == 5 else 0.5 * (peak + trough))
+            out[ts.isoformat()] = {
+                "mean": m,
+                "p10": round(m - half_sp, 4),
+                "p90": round(m + half_sp, 4),
+            }
+        return out
+
+    pre_payload = {
+        "source": "google_weathernext3_gee",
+        "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+        "init_time_utc": "2026-12-22T12:00:00+00:00",
+        "ingestion_time_utc": "2026-12-22T14:30:00+00:00",
+        "hourly_temp_c": _build_hourly_q(datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc), 54, peak=14.0, trough=5.0, half_sp=1.8),
+    }
+    ext = extract_valid_wn3_daily_extremes(pre_payload, st.timezone)
+    assert ext["2026-12-23"]["tmax_mean_c"] == pytest.approx(14.0)
+    assert ext["2026-12-23"]["tmax_p10_c"] == pytest.approx(12.2)
+    assert ext["2026-12-23"]["tmax_p90_c"] == pytest.approx(15.8)
+    assert ext["2026-12-23"]["tmin_mean_c"] == pytest.approx(5.0)
+    assert ext["2026-12-23"]["tmin_p10_c"] == pytest.approx(3.2)
+    assert ext["2026-12-23"]["tmin_p90_c"] == pytest.approx(6.8)
+
+    # Intraday <18h cycle preserves day-D p10/p90 and updates day-D+1 p10/p90
+    intra_payload = {
+        "source": "google_weathernext3_gee",
+        "collection_id": WN3_GEE_COLLECTION_0P05DEG,
+        "init_time_utc": "2026-12-23T02:00:00+00:00",
+        "ingestion_time_utc": "2026-12-23T08:20:00+00:00",
+        "hourly_temp_c": _build_hourly_q(datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc), 48, peak=16.0, trough=6.0, half_sp=2.1),
+    }
+    now_u = datetime(2026, 12, 23, 8, 30, tzinfo=timezone.utc)
+    merged = merge_wn3_shadow_payload(pre_payload, intra_payload, st.timezone, now_u)
+    assert merged["daily_extremes_c"]["2026-12-23"]["tmax_p10_c"] == pytest.approx(12.2)
+    assert merged["daily_extremes_c"]["2026-12-23"]["tmax_p90_c"] == pytest.approx(15.8)
+    assert merged["daily_extremes_c"]["2026-12-24"]["tmax_p10_c"] == pytest.approx(13.9)
+    assert merged["daily_extremes_c"]["2026-12-24"]["tmax_p90_c"] == pytest.approx(18.1)
+
+    # seed_daily_extremes_from_snapshots preserves p10/p90 on cold start
+    ens_with_q = _make_ensemble(ev_d, wn3_payload=merged)
+    feed = WeatherNextGeeShadowFeed(clock=VirtualClock(now_u), enabled=True)
+    assert feed.seed_daily_extremes_from_snapshots([ens_with_q], now_utc=now_u) == 1
+    seeded = feed._daily_extremes_by_icao["RJTT"]
+    assert seeded["2026-12-23"]["tmax_p10_c"] == pytest.approx(12.2)
+    assert seeded["2026-12-23"]["tmax_p90_c"] == pytest.approx(15.8)
+    assert seeded["2026-12-23"]["tmin_p10_c"] == pytest.approx(3.2)
+    assert seeded["2026-12-23"]["tmin_p90_c"] == pytest.approx(6.8)
+
+    # Bitwise 0-diff on both v4.6.2b+wn3 and v4.6.2b+aicon+wn3 when p10/p90 are present vs stripped
+    ws_path = tmp_path / "wn3_ws.json"
+    _write_warmstart(ws_path, station_icao="RJTT", region3="ASIA_OTHER", target_day=day_d)
+    merged_no_q = json.loads(json.dumps(merged))
+    for d_entry in merged_no_q["daily_extremes_c"].values():
+        for qk in ("tmax_p10_c", "tmax_p90_c", "tmin_p10_c", "tmin_p90_c"):
+            d_entry.pop(qk, None)
+    ens_no_q = _make_ensemble(ev_d, wn3_payload=merged_no_q)
+    clk = VirtualClock(now_u)
+
+    for manifest in (v4_6_2b_wn3_model_manifest(), v4_6_2b_aicon_wn3_model_manifest()):
+        cfg = {
+            **manifest.config_json,
+            "warmstart_bias_path": None,
+            "enable_layer0_warmstart": False,
+            "wn3_gee_warmstart_path": str(ws_path),
+        }
+        eng = EnsembleProbabilityEngine.from_model_config(cfg)
+        p_with = eng.compute_probabilities(st, ev_d, ens_with_q, clock=clk)
+        p_without = eng.compute_probabilities(st, ev_d, ens_no_q, clock=clk)
+        assert [b.fair_probability for b in p_with.buckets] == [b.fair_probability for b in p_without.buckets]
+
+
+
 

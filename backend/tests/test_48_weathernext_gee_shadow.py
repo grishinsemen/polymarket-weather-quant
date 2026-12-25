@@ -24,6 +24,10 @@ class _FakeEE:
         self.fail_on_get_info = fail_on_get_info
         self.init_calls = 0
         self.get_info_calls = 0
+        self.sample_regions_calls: list[dict[str, Any]] = []
+
+    def Image(self, img: Any) -> Any:
+        return img
 
     def Initialize(self, project: str | None = None) -> None:
         self.init_calls += 1
@@ -48,8 +52,8 @@ class _FakeEE:
             return {"type": "Point", "coordinates": coords}
 
     @staticmethod
-    def Feature(geom: Any, props: dict[str, Any]) -> dict[str, Any]:
-        return {"geometry": geom, "properties": props}
+    def Feature(geom: Any, props: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {"geometry": geom, "properties": props or {}}
 
     @staticmethod
     def FeatureCollection(features: list[dict[str, Any]]) -> dict[str, Any]:
@@ -57,6 +61,18 @@ class _FakeEE:
 
     def ImageCollection(self, cid: str) -> "_FakeCol":
         return _FakeCol(self, cid)
+
+
+class _FakeSampledFC:
+    def __init__(self, ee: _FakeEE) -> None:
+        self.ee = ee
+
+    def map(self, _fn: Any) -> "_FakeSampledFC":
+        return self
+
+    def getInfo(self) -> dict[str, Any]:
+        self.ee.get_info_calls += 1
+        return {"features": self.ee.features}
 
 
 class _FakeCol:
@@ -67,13 +83,21 @@ class _FakeCol:
     def filter(self, _flt: Any) -> "_FakeCol":
         return self
 
+    def filterDate(self, _start: str, _end: str) -> "_FakeCol":
+        return self
+
+    def limit(self, _n: int) -> "_FakeCol":
+        return self
+
     def sort(self, _prop: str, _asc: bool = True) -> "_FakeCol":
         return self
 
     def first(self) -> "_FakeImg":
         return _FakeImg(self.ee)
 
-    def map(self, _fn: Any) -> "_FakeCol":
+    def map(self, fn: Any) -> "_FakeCol":
+        # Invoke the mapped sampling function on a fake image so tests can assert exact sampleRegions kwargs.
+        fn(_FakeImg(self.ee))
         return self
 
     def flatten(self) -> "_FakeFlat":
@@ -83,6 +107,20 @@ class _FakeCol:
 class _FakeImg:
     def __init__(self, ee: _FakeEE) -> None:
         self.ee = ee
+        self._proj_token = {"type": "Projection", "crs": "EPSG:4326", "transform": [0.05, 0, -180.025, 0, -0.05, 90.025]}
+
+    def toDictionary(self, _keys: list[str]) -> dict[str, Any]:
+        return {"start_time": self.ee.init_ms}
+
+    def select(self, _bands: list[str]) -> "_FakeImg":
+        return self
+
+    def projection(self) -> dict[str, Any]:
+        return self._proj_token
+
+    def sampleRegions(self, **kwargs: Any) -> _FakeSampledFC:
+        self.ee.sample_regions_calls.append(dict(kwargs))
+        return _FakeSampledFC(self.ee)
 
     def getInfo(self) -> dict[str, Any]:
         self.ee.get_info_calls += 1
@@ -231,3 +269,46 @@ def test_weathernext_strict_pub_latency_rejects_unreleased_cycle() -> None:
     # Without strict_pub_latency -> accepted; with strict_pub_latency -> rejected (3h < 6h).
     assert "KLGA" in feed.fetch_batch_sync([klga], as_of_utc=cutoff, strict_pub_latency=False)
     assert feed.fetch_batch_sync([klga], as_of_utc=cutoff, strict_pub_latency=True) == {}
+
+
+def test_weathernext_uses_native_projection_without_scale_override() -> None:
+    """Both fetch_batch_sync and probe_collection_sync must pass projection=img.projection() with NO scale= arg."""
+    init_utc = datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
+    valid_utc = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    ksfo = get_station("KSFO")
+    assert ksfo is not None
+
+    fake_ee = _FakeEE(
+        init_ms=int(init_utc.timestamp() * 1000),
+        features=[
+            {
+                "properties": {
+                    "icao": "KSFO",
+                    "forecast_time": int(valid_utc.timestamp() * 1000),
+                    "temperature_2m_mean": 285.15,
+                    "temperature_2m_p10": 283.15,
+                    "temperature_2m_p90": 287.15,
+                }
+            }
+        ],
+    )
+    feed = WeatherNextGeeShadowFeed(enabled=True, ee_module=fake_ee)
+
+    batch = feed.fetch_batch_sync([ksfo], as_of_utc=datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc))
+    assert "KSFO" in batch
+    assert len(fake_ee.sample_regions_calls) == 1
+    call_batch = fake_ee.sample_regions_calls[0]
+    assert "scale" not in call_batch
+    assert call_batch.get("projection") == {
+        "type": "Projection",
+        "crs": "EPSG:4326",
+        "transform": [0.05, 0, -180.025, 0, -0.05, 90.025],
+    }
+
+    probe = feed.probe_collection_sync(sample_station=ksfo)
+    assert probe["accessible"] is True
+    assert probe["sample_temp_c"]["mean"] == pytest.approx(12.0)
+    assert len(fake_ee.sample_regions_calls) == 2
+    call_probe = fake_ee.sample_regions_calls[1]
+    assert "scale" not in call_probe
+    assert call_probe.get("projection") == call_batch["projection"]

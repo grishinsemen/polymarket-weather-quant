@@ -166,6 +166,10 @@ def extract_valid_wn3_daily_extremes(
     by_day_mean_hours: dict[str, set[int]] = {}
     by_day_p50: dict[str, list[float]] = {}
     by_day_p50_hours: dict[str, set[int]] = {}
+    by_day_p10: dict[str, list[float]] = {}
+    by_day_p10_hours: dict[str, set[int]] = {}
+    by_day_p90: dict[str, list[float]] = {}
+    by_day_p90_hours: dict[str, set[int]] = {}
     for iso_ts, stats_map in hourly.items():
         if not isinstance(stats_map, Mapping):
             continue
@@ -192,6 +196,24 @@ def extract_valid_wn3_daily_extremes(
                     by_day_p50_hours.setdefault(d_iso, set()).add(local_dt.hour)
             except (TypeError, ValueError):
                 pass
+        p10_v = stats_map.get("p10")
+        if p10_v is not None:
+            try:
+                fp10 = float(p10_v)
+                if math.isfinite(fp10):
+                    by_day_p10.setdefault(d_iso, []).append(fp10)
+                    by_day_p10_hours.setdefault(d_iso, set()).add(local_dt.hour)
+            except (TypeError, ValueError):
+                pass
+        p90_v = stats_map.get("p90")
+        if p90_v is not None:
+            try:
+                fp90 = float(p90_v)
+                if math.isfinite(fp90):
+                    by_day_p90.setdefault(d_iso, []).append(fp90)
+                    by_day_p90_hours.setdefault(d_iso, set()).add(local_dt.hour)
+            except (TypeError, ValueError):
+                pass
 
     out: dict[str, dict[str, Any]] = {}
     for d_iso in sorted(set(by_day_means) | set(by_day_p50)):
@@ -207,6 +229,10 @@ def extract_valid_wn3_daily_extremes(
         has_trough = {4, 5, 6, 7}.issubset(covered)
         if not (has_peak or has_trough):
             continue
+        p10_vals = by_day_p10.get(d_iso) or []
+        p10_hrs = by_day_p10_hours.get(d_iso) or set()
+        p90_vals = by_day_p90.get(d_iso) or []
+        p90_hrs = by_day_p90_hours.get(d_iso) or set()
         entry: dict[str, Any] = {
             "collection_id": str(cid),
             "init_time_utc": payload.get("init_time_utc"),
@@ -214,8 +240,16 @@ def extract_valid_wn3_daily_extremes(
         }
         if has_peak:
             entry["tmax_mean_c"] = round(max(primary), 4)
+            if p10_vals and len(p10_hrs) >= 18 and {13, 14, 15, 16}.issubset(p10_hrs):
+                entry["tmax_p10_c"] = round(max(p10_vals), 4)
+            if p90_vals and len(p90_hrs) >= 18 and {13, 14, 15, 16}.issubset(p90_hrs):
+                entry["tmax_p90_c"] = round(max(p90_vals), 4)
         if has_trough:
             entry["tmin_mean_c"] = round(min(primary), 4)
+            if p10_vals and len(p10_hrs) >= 18 and {4, 5, 6, 7}.issubset(p10_hrs):
+                entry["tmin_p10_c"] = round(min(p10_vals), 4)
+            if p90_vals and len(p90_hrs) >= 18 and {4, 5, 6, 7}.issubset(p90_hrs):
+                entry["tmin_p90_c"] = round(min(p90_vals), 4)
         out[d_iso] = entry
     return out
 
@@ -253,14 +287,62 @@ def _merge_daily_entry(
     if not prefer_candidate:
         # Fill-only mode (e.g., cold-start lookback for missing day D): never overwrite existing fields
         merged = dict(existing)
-        for k in ("tmax_mean_c", "tmin_mean_c"):
-            if merged.get(k) is None and candidate.get(k) is not None:
-                merged[k] = candidate[k]
+        same_cycle = (
+            existing.get("init_time_utc") is None
+            or candidate.get("init_time_utc") is None
+            or existing.get("init_time_utc") == candidate.get("init_time_utc")
+        )
+        if merged.get("tmax_mean_c") is None and candidate.get("tmax_mean_c") is not None:
+            merged["tmax_mean_c"] = candidate["tmax_mean_c"]
+            for qk in ("tmax_p10_c", "tmax_p90_c"):
+                if candidate.get(qk) is not None:
+                    merged[qk] = candidate[qk]
+        elif same_cycle:
+            for qk in ("tmax_p10_c", "tmax_p90_c"):
+                if merged.get(qk) is None and candidate.get(qk) is not None:
+                    merged[qk] = candidate[qk]
+        if merged.get("tmin_mean_c") is None and candidate.get("tmin_mean_c") is not None:
+            merged["tmin_mean_c"] = candidate["tmin_mean_c"]
+            for qk in ("tmin_p10_c", "tmin_p90_c"):
+                if candidate.get(qk) is not None:
+                    merged[qk] = candidate[qk]
+        elif same_cycle:
+            for qk in ("tmin_p10_c", "tmin_p90_c"):
+                if merged.get(qk) is None and candidate.get(qk) is not None:
+                    merged[qk] = candidate[qk]
         return merged
+
     merged = dict(existing)
-    for k in ("tmax_mean_c", "tmin_mean_c", "collection_id", "init_time_utc", "ingestion_time_utc"):
+    cycle_changed = (
+        existing.get("init_time_utc") is not None
+        and candidate.get("init_time_utc") is not None
+        and existing.get("init_time_utc") != candidate.get("init_time_utc")
+    )
+    for k in ("collection_id", "init_time_utc", "ingestion_time_utc"):
         if candidate.get(k) is not None:
             merged[k] = candidate[k]
+    if candidate.get("tmax_mean_c") is not None:
+        merged["tmax_mean_c"] = candidate["tmax_mean_c"]
+        for qk in ("tmax_p10_c", "tmax_p90_c"):
+            if candidate.get(qk) is not None:
+                merged[qk] = candidate[qk]
+            elif cycle_changed:
+                merged.pop(qk, None)
+    else:
+        for qk in ("tmax_p10_c", "tmax_p90_c"):
+            if candidate.get(qk) is not None:
+                merged[qk] = candidate[qk]
+    if candidate.get("tmin_mean_c") is not None:
+        merged["tmin_mean_c"] = candidate["tmin_mean_c"]
+        for qk in ("tmin_p10_c", "tmin_p90_c"):
+            if candidate.get(qk) is not None:
+                merged[qk] = candidate[qk]
+            elif cycle_changed:
+                merged.pop(qk, None)
+    else:
+        for qk in ("tmin_p10_c", "tmin_p90_c"):
+            if candidate.get(qk) is not None:
+                merged[qk] = candidate[qk]
     return merged
 
 
@@ -480,12 +562,14 @@ class WeatherNextGeeShadowFeed:
         sample_out: dict[str, float] | None = None
         if sample_station is not None and temp_bands:
             pt = ee.Geometry.Point([sample_station.lon, sample_station.lat])
-            sampled = (
-                ee.Image(latest)
-                .select(list(temp_bands.values()))
-                .reduceRegion(reducer=ee.Reducer.first(), geometry=pt, scale=self.scale_meters)
-                .getInfo()
-            )
+            selected = ee.Image(latest).select(list(temp_bands.values()))
+            sampled_fc = selected.sampleRegions(
+                collection=ee.FeatureCollection([ee.Feature(pt)]),
+                projection=selected.projection(),
+                geometries=False,
+            ).getInfo()
+            feat_list = sampled_fc.get("features", []) if isinstance(sampled_fc, dict) else []
+            sampled = feat_list[0].get("properties") if feat_list and isinstance(feat_list[0], dict) else None
             if isinstance(sampled, dict):
                 sample_out = {
                     stat_k: _kelvin_to_celsius_if_needed(float(sampled[band_n]))
@@ -591,10 +675,11 @@ class WeatherNextGeeShadowFeed:
 
         def _sample_image(img: Any) -> Any:
             img_props = img.toDictionary(["start_time", "end_time", "forecast_hour", "forecast_time", "valid_time", "forecast_hours", "system:time_start", "system:time_end"])
-            sampled_fc = img.select(band_list).sampleRegions(
+            selected = img.select(band_list)
+            sampled_fc = selected.sampleRegions(
                 collection=fc,
                 properties=["icao"],
-                scale=self.scale_meters,
+                projection=selected.projection(),
                 geometries=False,
             )
             return sampled_fc.map(lambda f: f.set(img_props))
