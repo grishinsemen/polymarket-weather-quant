@@ -1669,6 +1669,7 @@ async def test_telegram_alerts_only_suppresses_trades_and_allows_system_alerts(
     env_bot = TelegramRadarBot.from_env(clock=clock)
     assert env_bot.enabled is True
     assert env_bot.alerts_only is True
+    assert env_bot.is_polling is False
     assert getattr(env_bot.transport, "base_url", None) == "https://tg-proxy.example.workers.dev"
 
     bot = TelegramRadarBot(

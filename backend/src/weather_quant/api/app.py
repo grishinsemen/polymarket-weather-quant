@@ -62,7 +62,7 @@ def create_app(
             if stream is not None:
                 stream.start()
             bot = getattr(app_instance.state, "telegram_bot", None)
-            if bot is not None and getattr(bot, "enabled", False):
+            if bot is not None and getattr(bot, "enabled", False) and not getattr(bot, "alerts_only", False):
                 bot.start_polling()
             app_instance.state.autonomous_runtime.start(poll_interval_seconds)
         try:
