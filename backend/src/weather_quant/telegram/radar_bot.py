@@ -195,6 +195,7 @@ class TelegramRadarBot:
         """Create a TelegramRadarBot from environment variables; disabled gracefully if unset."""
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        base_url = os.environ.get("TELEGRAM_API_BASE_URL", "").strip() or "https://api.telegram.org"
         alerts_only = os.environ.get("TELEGRAM_ALERTS_ONLY", "").strip().lower() in {
             "1",
             "true",
@@ -213,7 +214,7 @@ class TelegramRadarBot:
                 alerts_only=alerts_only,
             )
         return cls(
-            transport=HttpxTelegramTransport(token),
+            transport=HttpxTelegramTransport(token, base_url=base_url),
             chat_id=chat_id,
             clock=clock,
             min_edge=min_edge,

@@ -1661,13 +1661,15 @@ async def test_telegram_alerts_only_suppresses_trades_and_allows_system_alerts(
         async def send_message(self, chat_id: str, text: str) -> None:
             sent.append((chat_id, text))
 
-    # Verify from_env parses TELEGRAM_ALERTS_ONLY=true
+    # Verify from_env parses TELEGRAM_ALERTS_ONLY=true and optional TELEGRAM_API_BASE_URL
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
     monkeypatch.setenv("TELEGRAM_ALERTS_ONLY", "true")
+    monkeypatch.setenv("TELEGRAM_API_BASE_URL", "https://tg-proxy.example.workers.dev/")
     env_bot = TelegramRadarBot.from_env(clock=clock)
     assert env_bot.enabled is True
     assert env_bot.alerts_only is True
+    assert getattr(env_bot.transport, "base_url", None) == "https://tg-proxy.example.workers.dev"
 
     bot = TelegramRadarBot(
         transport=_FakeTransport(),
