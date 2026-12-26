@@ -5,6 +5,7 @@ Polymarket Daily Weather Quant Engine & Pro Terminal (`backend/` Python 3.11 + F
 ## Navigation & Standards Pointers
 
 - **Domain vocabulary:** Read `GLOSSARY.md` before naming types, modules, API fields, or tests.
+- **Experiment history & `.scratch/` R&D (mandatory before proposing ideas):** Before proposing any new brain, strategy, or execution hypothesis, read `docs/experiments/README.md` **and** check the most recent folders/reports under `.scratch/` (e.g. `.scratch/brain-v5-wn3spread/`, `.scratch/brain-v5-c2/`, `.scratch/v66-lowest-ab/`, `.scratch/v655-ab/` — sort by modification time). They contain full 90d walk-forward tables, 5m baked A/B JSONs, forensics, and already-killed branches; never re-test killed ideas without a clear paradigm change.
 - **Architectural trade-offs:** Read `docs/adr/` before altering station eligibility, data sources, execution rules, or backend/frontend boundaries.
 - **Runtime wiring & `app.state`:** Read `docs/architecture/runtime-wiring.md` before adding routers, background workers, or `app.state` services.
 - **Code review standards:** Read `CODING_STANDARDS.md` during `/code-review` (mechanical import/SQL/env checks are enforced automatically by `backend/tests/test_09_architecture_guardrails.py`).

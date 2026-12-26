@@ -2181,10 +2181,12 @@ def load_replay_archive_inputs(
         end_utc=dataset_end_utc,
         event_ids=event_ids or None,
     )
+    compact_replay = not bool((model_rec.config_json or {}).get("use_atmo_residual_lgb", False))
     all_ensembles = archive_store.read_ensemble_snapshots(
         start_utc=dataset_start_utc,
         end_utc=dataset_end_utc,
         dedupe_by_station_fetch=True,
+        compact_for_hist_bias=compact_replay,
     )
     all_metars = archive_store.read_metar_observations(
         start_utc=dataset_start_utc,
@@ -2231,12 +2233,14 @@ def load_replay_archive_inputs(
             end_utc=prior_end,
             dedupe_by="station_day",
             keep="latest" if use_freshest_premarket else "earliest",
+            compact_for_hist_bias=compact_replay,
         )
         recent_ens_start = max(prior_start, resolved_start - timedelta(hours=36))
         recent_prior_ens = archive_store.read_ensemble_snapshots(
             start_utc=recent_ens_start,
             end_utc=prior_end,
             dedupe_by_station_fetch=True,
+            compact_for_hist_bias=compact_replay,
         )
         prior_met = archive_store.read_metar_observations(
             start_utc=prior_start,

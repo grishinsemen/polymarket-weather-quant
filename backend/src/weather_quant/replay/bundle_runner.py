@@ -778,10 +778,12 @@ def _load_ensembles_for_bundle_window(
 ) -> tuple[list[EnsembleSnapshot], list[EnsembleSnapshot]]:
     event_ids = {e.event_id for e in events_sorted}
     icaos = {e.station.icao.upper() for e in events_sorted}
+    compact_replay = not bool((model_rec.config_json or {}).get("use_atmo_residual_lgb", False))
     all_ens = archive_store.read_ensemble_snapshots(
         start_utc=start_utc,
         end_utc=end_utc,
         dedupe_by_station_fetch=True,
+        compact_for_hist_bias=compact_replay,
     )
     if event_ids:
         all_ens = [e for e in all_ens if e.event_id in event_ids or e.station_icao.upper() in icaos]
@@ -796,11 +798,13 @@ def _load_ensembles_for_bundle_window(
         end_utc=prior_end,
         dedupe_by="station_day",
         keep="latest" if use_freshest else "earliest",
+        compact_for_hist_bias=compact_replay,
     )
     recent_ens = archive_store.read_ensemble_snapshots(
         start_utc=max(prior_start, start_utc - timedelta(hours=36)),
         end_utc=prior_end,
         dedupe_by_station_fetch=True,
+        compact_for_hist_bias=compact_replay,
     )
     if icaos:
         prior_ens = [e for e in prior_ens if e.station_icao.upper() in icaos]

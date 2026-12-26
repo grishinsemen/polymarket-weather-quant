@@ -151,7 +151,8 @@ def main() -> int:
             dt = time.perf_counter() - t0
             print(
                 f"[add-model] {bdir.name} | {rep['model_version']} | "
-                f"keys={rep['keys']} (cache_hits={rep['cache_hits']}, computed={rep['computed']}) | {dt:.1f}s"
+                f"keys={rep['keys']} (cache_hits={rep['cache_hits']}, computed={rep['computed']}) | {dt:.1f}s",
+                flush=True,
             )
             gc.collect()
             pa.default_memory_pool().release_unused()
@@ -209,7 +210,7 @@ def main() -> int:
         pad_hi = (w_end + timedelta(days=2)).date()
         window_events = [e for e in events if pad_lo <= e.local_date <= pad_hi]
 
-        print(f"[bake] {out_dir.name} | window={w_start.isoformat()}..{w_end.isoformat()} | events={len(window_events)}")
+        print(f"[bake] {out_dir.name} | window={w_start.isoformat()}..{w_end.isoformat()} | events={len(window_events)}", flush=True)
         book_scan, ensembles, metars, prior_ens, prior_met, resolved_start, resolved_end = load_replay_archive_inputs(
             archive_store=archive_store,
             events=window_events,
@@ -244,12 +245,14 @@ def main() -> int:
         print(
             f"[done] {out_dir} | ticks={manifest['tick_count']} | "
             f"5m_rows={manifest['books_5m_rows']} | sub_rows={manifest['books_subbar_rows']} "
-            f"(raw={manifest['book_scan_row_count']}) | size={disk_mb:.1f} MB | {dt:.1f}s"
+            f"(raw={manifest['book_scan_row_count']}) | size={disk_mb:.1f} MB | {dt:.1f}s",
+            flush=True,
         )
         for rep in manifest.get("model_reports", []):
             print(
                 f"       prob {rep['model_version']}: keys={rep['keys']} "
-                f"(cache_hits={rep['cache_hits']}, computed={rep['computed']})"
+                f"(cache_hits={rep['cache_hits']}, computed={rep['computed']})",
+                flush=True,
             )
         del book_scan, ensembles, metars, prior_ens, prior_met, manifest
         gc.collect()

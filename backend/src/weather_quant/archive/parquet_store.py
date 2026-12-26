@@ -955,6 +955,7 @@ class ParquetArchiveStore:
         event_id: str | None = None,
         station_icao: str | None = None,
         dedupe_by_station_fetch: bool = False,
+        compact_for_hist_bias: bool = False,
     ) -> list[EnsembleSnapshot]:
         kind_dir = self.base_dir / "ensemble"
         if not kind_dir.exists():
@@ -1019,12 +1020,22 @@ class ParquetArchiveStore:
                     selected_by_file[file_path] = matched_indices
 
         items: list[EnsembleSnapshot] = []
-        for file_path, indices in selected_by_file.items():
-            table = pq.read_table(file_path)
-            if len(indices) < table.num_rows:
-                table = table.take(indices)
-            for row in table.to_pylist():
-                items.append(_row_to_ensemble(row))
+        try:
+            for file_path, indices in selected_by_file.items():
+                table = pq.read_table(file_path)
+                if len(indices) < table.num_rows:
+                    table = table.take(indices)
+                rows = table.to_pylist()
+                del table
+                for row in rows:
+                    snap = _row_to_ensemble(row)
+                    items.append(
+                        compact_historical_bias_snapshot(snap) if compact_for_hist_bias else snap
+                    )
+                del rows
+        finally:
+            if compact_for_hist_bias:
+                self.release_unused_memory()
 
         items.sort(key=lambda s: _ensure_utc(s.ingested_at_utc))
         return items
@@ -1038,6 +1049,7 @@ class ParquetArchiveStore:
         keep: Literal["latest", "earliest"] = "latest",
         tz_by_icao: Mapping[str, str] | None = None,
         stations_filter: set[str] | frozenset[str] | None = None,
+        compact_for_hist_bias: bool = False,
     ) -> list[EnsembleSnapshot]:
         """Fast metadata-first ensemble reader that skips giant JSON payloads for non-selected files.
 
@@ -1146,7 +1158,10 @@ class ParquetArchiveStore:
                 rows = table.to_pylist()
                 del table
                 for row in rows:
-                    items.append(_row_to_ensemble(row))
+                    snap = _row_to_ensemble(row)
+                    items.append(
+                        compact_historical_bias_snapshot(snap) if compact_for_hist_bias else snap
+                    )
                 del rows
         finally:
             self.release_unused_memory()
