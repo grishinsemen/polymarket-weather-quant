@@ -165,6 +165,7 @@ class TelegramRadarBot:
         metar_shift_threshold_c: float = 1.5,
         state_provider: TelegramStateProvider | None = None,
         enabled: bool | None = None,
+        alerts_only: bool = False,
     ) -> None:
         self.transport = transport
         self.chat_id = (chat_id or "").strip()
@@ -172,6 +173,7 @@ class TelegramRadarBot:
         self.min_edge = min_edge
         self.metar_shift_threshold_c = metar_shift_threshold_c
         self.state_provider = state_provider
+        self.alerts_only = bool(alerts_only)
         if enabled is not None:
             self.enabled = bool(enabled and transport is not None and self.chat_id)
         else:
@@ -193,6 +195,12 @@ class TelegramRadarBot:
         """Create a TelegramRadarBot from environment variables; disabled gracefully if unset."""
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        alerts_only = os.environ.get("TELEGRAM_ALERTS_ONLY", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         if not token or not chat_id:
             return cls(
                 transport=None,
@@ -202,6 +210,7 @@ class TelegramRadarBot:
                 metar_shift_threshold_c=metar_shift_threshold_c,
                 state_provider=state_provider,
                 enabled=False,
+                alerts_only=alerts_only,
             )
         return cls(
             transport=HttpxTelegramTransport(token),
@@ -211,6 +220,7 @@ class TelegramRadarBot:
             metar_shift_threshold_c=metar_shift_threshold_c,
             state_provider=state_provider,
             enabled=True,
+            alerts_only=alerts_only,
         )
 
     @property
@@ -264,7 +274,7 @@ class TelegramRadarBot:
         bypass_dedup: bool = False,
     ) -> bool:
         """Deliver an actionable SignalCard if enabled, high-conviction, and not duplicated."""
-        if not self.enabled:
+        if not self.enabled or self.alerts_only:
             return False
         if signal.side == "BUY" and signal.edge < self.min_edge - _EPS:
             return False
@@ -291,7 +301,7 @@ class TelegramRadarBot:
         is_early_exit: bool | None = None,
     ) -> bool:
         """Notify on PaperExecutor fill or early exit, deduplicated per transition."""
-        if not self.enabled:
+        if not self.enabled or self.alerts_only:
             return False
         resolved_phase = phase or ("INTRADAY_REPRICING" if fill.side == "SELL" else "PREMARKET_ENTRY")
         early_exit = is_early_exit if is_early_exit is not None else (fill.side == "SELL")
@@ -324,7 +334,7 @@ class TelegramRadarBot:
         min_delta_c: float | None = None,
     ) -> bool:
         """Alert on sharp intraday Routine METAR shifts while strictly ignoring SPECI."""
-        if not self.enabled:
+        if not self.enabled or self.alerts_only:
             return False
         if not previous.is_routine or not current.is_routine:
             return False
@@ -413,7 +423,7 @@ class TelegramRadarBot:
         digest_date: date | None = None,
     ) -> bool:
         """Send end-of-day PnL and Closing Line Value (CLV) summary digest once per day."""
-        if not self.enabled:
+        if not self.enabled or self.alerts_only:
             return False
         day_str = (digest_date or summary.as_of_utc.date()).isoformat()
         key: DedupKey = ("DAILY_DIGEST", day_str, summary.active_strategy_version, "EOD_DIGEST")

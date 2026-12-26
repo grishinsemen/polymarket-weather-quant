@@ -1645,4 +1645,126 @@ async def test_stall_watchdog_warns_and_alerts_without_aborting_slow_feed(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_telegram_alerts_only_suppresses_trades_and_allows_system_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TELEGRAM_ALERTS_ONLY=true must suppress signals/fills/METAR/digest while keeping runtime & stale alerts."""
+    from weather_quant.domain.models import FillRecord, PortfolioSummary, SignalCard
+    from weather_quant.telegram.radar_bot import TelegramRadarBot
+
+    t0 = datetime(2026, 12, 26, 20, 0, tzinfo=timezone.utc)
+    clock = VirtualClock(t0)
+    sent: list[tuple[str, str]] = []
+
+    class _FakeTransport:
+        async def send_message(self, chat_id: str, text: str) -> None:
+            sent.append((chat_id, text))
+
+    # Verify from_env parses TELEGRAM_ALERTS_ONLY=true
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("TELEGRAM_ALERTS_ONLY", "true")
+    env_bot = TelegramRadarBot.from_env(clock=clock)
+    assert env_bot.enabled is True
+    assert env_bot.alerts_only is True
+
+    bot = TelegramRadarBot(
+        transport=_FakeTransport(),
+        chat_id="123456",
+        clock=clock,
+        alerts_only=True,
+    )
+
+    sig = SignalCard(
+        signal_id="sig-1",
+        event_id="ev-1",
+        station_icao="KATL",
+        bucket_id="b-1",
+        bucket_label="14°C",
+        side="BUY",
+        phase="PREMARKET_ENTRY",
+        fair_probability=0.80,
+        limit_price=0.70,
+        edge=0.10,
+        suggested_size_usd=5.0,
+        model_version="emos-phys-ai-v5-beta1",
+        strategy_version="kelly-multi-strict-v6.5.4",
+        created_at_utc=t0,
+    )
+    fill = FillRecord(
+        fill_id="fill-1",
+        order_id="ord-1",
+        event_id="ev-1",
+        station_icao="KATL",
+        bucket_id="b-1",
+        side="BUY",
+        fill_price=0.70,
+        fill_shares=7.14,
+        fill_usd=4.998,
+        fee_usd=0.0,
+        is_maker=True,
+        model_version="emos-phys-ai-v5-beta1",
+        strategy_version="kelly-multi-strict-v6.5.4",
+        filled_at_utc=t0,
+    )
+    prev_m = MetarObservation(
+        station_icao="KATL",
+        raw_report="METAR KATL 261900Z 10/05",
+        observed_at_utc=t0 - timedelta(hours=1),
+        ingested_at_utc=t0 - timedelta(hours=1),
+        temp_c=10.0,
+        whole_temp_c=10.0,
+        is_routine=True,
+    )
+    curr_m = MetarObservation(
+        station_icao="KATL",
+        raw_report="METAR KATL 262000Z 13/05",
+        observed_at_utc=t0,
+        ingested_at_utc=t0,
+        temp_c=13.0,
+        whole_temp_c=13.0,
+        is_routine=True,
+    )
+    summary = PortfolioSummary(
+        equity_usd=100.0,
+        cash_usd=95.0,
+        locked_collateral_usd=5.0,
+        realized_pnl_usd=0.0,
+        unrealized_pnl_usd=0.0,
+        intraday_cash_reserve_usd=40.0,
+        available_premarket_cash_usd=55.0,
+        open_positions_count=1,
+        resting_orders_count=0,
+        operator_paused=False,
+        active_model_version="emos-phys-ai-v5-beta1",
+        active_strategy_version="kelly-multi-strict-v6.5.4",
+        as_of_utc=t0,
+    )
+
+    # Trading / routine notifications MUST be suppressed
+    assert await bot.send_signal(sig) is False
+    assert await bot.notify_fill(fill) is False
+    assert await bot.notify_metar_shift(prev_m, curr_m) is False
+    assert await bot.send_daily_digest(summary) is False
+    assert len(sent) == 0
+
+    # Failure / health alerts MUST still be delivered
+    assert await bot.notify_runtime_alert(
+        alert_code="CYCLE_STAGE_STALL",
+        summary="Cycle stuck in mos_hub:KATL for 185s",
+        now_utc=t0,
+    ) is True
+    assert await bot.notify_stale_feed(
+        stale_count=50,
+        total_count=2000,
+        dead_seconds=150.0,
+        now_utc=t0,
+    ) is True
+    assert len(sent) == 2
+    assert "CYCLE_STAGE_STALL" in sent[0][1]
+    assert "CLOB STALE_FEED" in sent[1][1]
+
+
+
 
