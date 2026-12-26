@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import logging
 import math
 import os
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -217,6 +219,9 @@ class AutonomousRuntime:
         intraday_lead_archive_min_interval_seconds: float = 900.0,
         direct_nwp_archive_min_interval_seconds: float = 3600.0,
         hist_reload_alert_threshold: int = 3,
+        stall_watchdog_threshold_seconds: float = 180.0,
+        stall_watchdog_poll_seconds: float = 30.0,
+        stall_watchdog_repeat_seconds: float = 900.0,
     ) -> None:
         self.app = app
         self.ensemble_refresh_minutes = ensemble_refresh_minutes
@@ -238,9 +243,17 @@ class AutonomousRuntime:
             0.0, float(direct_nwp_archive_min_interval_seconds)
         )
         self.hist_reload_alert_threshold = max(1, int(hist_reload_alert_threshold))
+        self.stall_watchdog_threshold_seconds = max(0.0, float(stall_watchdog_threshold_seconds))
+        self.stall_watchdog_poll_seconds = max(0.0, float(stall_watchdog_poll_seconds))
+        self.stall_watchdog_repeat_seconds = max(1.0, float(stall_watchdog_repeat_seconds))
         self._task: asyncio.Task[None] | None = None
         self._metar_task: asyncio.Task[None] | None = None
         self._orderbook_archive_task: asyncio.Task[None] | None = None
+        self._stall_watchdog_task: asyncio.Task[None] | None = None
+        self._active_stage: str | None = None
+        self._active_stage_started_mono: float | None = None
+        self._active_stage_alerted_at_mono: float | None = None
+        self._active_stage_was_stalled: bool = False
         self._pending_ws_event_ids: dict[str, None] = {}
         self._ws_drain_task: asyncio.Task[None] | None = None
         self._priority_waiters: int = 0
@@ -281,6 +294,83 @@ class AutonomousRuntime:
     def get_cached_ensembles(self) -> dict[str, EnsembleSnapshot]:
         """Return shallow copy of in-memory station ensemble cache."""
         return dict(self._ensemble_cache)
+
+    @asynccontextmanager
+    async def _acquire_cycle_lock(self):
+        """Acquire `_cycle_lock` and always clear active stall-watchdog stage on exit."""
+        async with self._cycle_lock:
+            try:
+                yield
+            finally:
+                self._set_cycle_stage(None)
+
+    def _set_cycle_stage(self, stage: str | None) -> None:
+        """Track the active cycle stage for non-invasive stall detection (zero feed interruption)."""
+        now_mono = time.monotonic()
+        if (
+            self._active_stage_was_stalled
+            and self._active_stage is not None
+            and stage != self._active_stage
+        ):
+            elapsed = (
+                max(0.0, now_mono - self._active_stage_started_mono)
+                if self._active_stage_started_mono is not None
+                else 0.0
+            )
+            logger.warning(
+                "[STALL WATCHDOG] Recovered from stage=%s after %.1fs",
+                self._active_stage,
+                elapsed,
+            )
+        self._active_stage = stage
+        self._active_stage_started_mono = now_mono if stage is not None else None
+        self._active_stage_alerted_at_mono = None
+        self._active_stage_was_stalled = False
+
+    async def check_cycle_stall_once(self) -> dict[str, Any]:
+        """Emit warning log + Telegram alert if the current cycle stage exceeds the stall threshold."""
+        stage = self._active_stage
+        started = self._active_stage_started_mono
+        if stage is None or started is None or self.stall_watchdog_threshold_seconds <= 0.0:
+            return {"stalled": False, "alerted": False, "stage": stage, "elapsed_seconds": 0.0}
+        now_mono = time.monotonic()
+        elapsed = max(0.0, now_mono - started)
+        if elapsed < self.stall_watchdog_threshold_seconds:
+            return {"stalled": False, "alerted": False, "stage": stage, "elapsed_seconds": elapsed}
+        should_alert = (
+            self._active_stage_alerted_at_mono is None
+            or (now_mono - self._active_stage_alerted_at_mono) >= self.stall_watchdog_repeat_seconds
+        )
+        if not should_alert:
+            return {"stalled": True, "alerted": False, "stage": stage, "elapsed_seconds": elapsed}
+        self._active_stage_alerted_at_mono = now_mono
+        self._active_stage_was_stalled = True
+        logger.warning(
+            "[STALL WATCHDOG] Cycle stuck in stage=%s for %.0fs (>= %.0fs threshold); "
+            "METAR & trading wait on _cycle_lock (check VPN / AWS S3 / upstream feed)",
+            stage,
+            elapsed,
+            self.stall_watchdog_threshold_seconds,
+        )
+        bot = getattr(self.app.state, "telegram_bot", None)
+        if bot is not None and hasattr(bot, "notify_runtime_alert"):
+            clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
+            try:
+                await bot.notify_runtime_alert(
+                    alert_code="CYCLE_STAGE_STALL",
+                    summary=(
+                        f"Cycle stuck in {stage} for {int(elapsed)}s "
+                        f"(>= {int(self.stall_watchdog_threshold_seconds)}s)"
+                    ),
+                    detail=(
+                        "METAR poll & strategy ticks are waiting on _cycle_lock. "
+                        "Check VPN / AWS S3 speed or logs/backend.log."
+                    ),
+                    now_utc=ensure_utc(clock.now()),
+                )
+            except Exception:
+                logger.exception("[STALL WATCHDOG] Failed sending Telegram stall alert")
+        return {"stalled": True, "alerted": True, "stage": stage, "elapsed_seconds": elapsed}
 
     def _resolve_wn3_coverage_ready(
         self,
@@ -1030,6 +1120,7 @@ class AutonomousRuntime:
         )
         if allow_enrichment:
             if mos_hub is not None:
+                self._set_cycle_stage(f"mos_hub:{icao}")
                 event_snap = await mos_hub.enrich_ensemble_for_dates(
                     event_snap,
                     event.station,
@@ -1038,9 +1129,11 @@ class AutonomousRuntime:
                 )
                 self._ensemble_cache[icao] = event_snap
             if shadow_hub is not None:
+                self._set_cycle_stage(f"shadow_hub:{icao}")
                 event_snap = await shadow_hub.enrich_ensemble(event_snap, event.station)
                 self._ensemble_cache[icao] = event_snap
             if direct_nwp_feed is not None:
+                self._set_cycle_stage(f"direct_nwp:{icao}")
                 direct_payload = await direct_nwp_feed.get_shadow_payload(
                     event.station,
                     active_events=active_events or (),
@@ -1051,6 +1144,7 @@ class AutonomousRuntime:
                     event_snap = event_snap.model_copy(update={"metadata": merged_meta})
                     self._ensemble_cache[icao] = event_snap
             if wn3_gee_feed is not None and wn3_gee_feed.enabled:
+                self._set_cycle_stage(f"wn3_gee:{icao}")
                 wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
                 if wn3_payload:
                     merged_meta = dict(event_snap.metadata or {})
@@ -1185,6 +1279,7 @@ class AutonomousRuntime:
         try:
             if inter_fetch_delay_seconds > 0.0:
                 await asyncio.sleep(inter_fetch_delay_seconds)
+            self._set_cycle_stage(f"fetch_ensemble:{icao}")
             snap = await fetcher.fetch_ensemble(
                 station=event.station,
                 event_id=event.event_id,
@@ -1193,6 +1288,7 @@ class AutonomousRuntime:
             self._ensemble_consecutive_429s = 0
             if allow_enrichment:
                 if mos_hub is not None:
+                    self._set_cycle_stage(f"mos_hub:{icao}")
                     snap = await mos_hub.enrich_ensemble_for_dates(
                         snap,
                         event.station,
@@ -1200,8 +1296,10 @@ class AutonomousRuntime:
                         primary_date=event.local_date,
                     )
                 if shadow_hub is not None:
+                    self._set_cycle_stage(f"shadow_hub:{icao}")
                     snap = await shadow_hub.enrich_ensemble(snap, event.station)
                 if direct_nwp_feed is not None:
+                    self._set_cycle_stage(f"direct_nwp:{icao}")
                     direct_payload = await direct_nwp_feed.get_shadow_payload(
                         event.station,
                         active_events=active_events or (),
@@ -1211,6 +1309,7 @@ class AutonomousRuntime:
                         merged_meta["direct_nwp"] = direct_payload
                         snap = snap.model_copy(update={"metadata": merged_meta})
                 if wn3_gee_feed is not None and wn3_gee_feed.enabled:
+                    self._set_cycle_stage(f"wn3_gee:{icao}")
                     wn3_payload = await wn3_gee_feed.get_shadow_payload(event.station)
                     if wn3_payload:
                         merged_meta = dict(snap.metadata or {})
@@ -1283,13 +1382,14 @@ class AutonomousRuntime:
                 self._priority_clear_event.set()
 
     async def _run_cycle_locked(self) -> dict[str, int]:
-        async with self._cycle_lock:
+        async with self._acquire_cycle_lock():
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
             radar = self.app.state.radar_service
             now_utc = ensure_utc(clock.now())
 
             # 1. Discovery + Routine METAR sync
+            self._set_cycle_stage("radar_sync")
             state = await radar.sync_once()
             events = [entry.event for entry in state.stations]
             latest_metars = await db.list_latest_metar_by_station()
@@ -1315,6 +1415,7 @@ class AutonomousRuntime:
                 stale_threshold_seconds=stale_threshold,
             )
             if stale_tokens:
+                self._set_cycle_stage("clob_resync")
                 try:
                     await stream.resync_snapshots(token_ids=stale_tokens)
                 except Exception:
@@ -1393,6 +1494,7 @@ class AutonomousRuntime:
             if not prob_engine.warmstart_prewarmed:
                 await asyncio.to_thread(prob_engine.prewarm_warmstart_caches)
             probs_computed = 0
+            self._set_cycle_stage("hist_ensembles")
             hist_ensembles = await self._load_hist_ensembles(archive, prob_engine, now_utc)
             mos_hub = self._get_mos_feed_hub()
             shadow_hub = self._get_shadow_feed_hub()
@@ -1423,6 +1525,7 @@ class AutonomousRuntime:
                 Polarity.LOWEST: [],
             }
             if not self._hist_ensembles_degraded:
+                self._set_cycle_stage("bias_pools")
                 for event in live_events:
                     icao = event.station.icao.upper()
                     if icao not in event_metars_cache:
@@ -1479,6 +1582,7 @@ class AutonomousRuntime:
                     continue
                 intraday_metars = event_metars_cache.get(event.station.icao.upper(), [])
                 recent_bias_obs = station_bias_by_event.get(event.event_id, [])
+                self._set_cycle_stage(f"compute_probabilities:{event.station.icao.upper()}")
                 try:
                     if mos_provider is not None and mos_provider.is_station_covered(event.station.icao):
                         prob_snap = await asyncio.to_thread(
@@ -1577,6 +1681,7 @@ class AutonomousRuntime:
                     if wn3_enabled
                     else None
                 )
+                self._set_cycle_stage("strategy_run_cycle")
                 tick_results = await strategy_engine.run_cycle(
                     strategy_events,
                     stream,
@@ -1604,6 +1709,7 @@ class AutonomousRuntime:
                     strategy_engine=strategy_engine,
                 )
                 if db.db_path != ":memory:":
+                    self._set_cycle_stage("parquet_compaction")
                     try:
                         report = await archive.acompact_completed_partitions(
                             before_date_utc=now_utc.date(),
@@ -1904,7 +2010,7 @@ class AutonomousRuntime:
                 self._priority_clear_event.set()
 
     async def _run_metar_poll_once_locked(self) -> dict[str, int]:
-        async with self._cycle_lock:
+        async with self._acquire_cycle_lock():
             db: Database = self.app.state.db
             clock: Clock = getattr(self.app.state, "clock", None) or SystemClock()
             radar = self.app.state.radar_service
@@ -2118,6 +2224,14 @@ class AutonomousRuntime:
             self._orderbook_archive_task = asyncio.create_task(
                 self._orderbook_archive_loop(self.orderbook_archive_interval_seconds)
             )
+        if (
+            self.stall_watchdog_poll_seconds > 0.0
+            and self.stall_watchdog_threshold_seconds > 0.0
+            and (self._stall_watchdog_task is None or self._stall_watchdog_task.done())
+        ):
+            self._stall_watchdog_task = asyncio.create_task(
+                self._stall_watchdog_loop(self.stall_watchdog_poll_seconds)
+            )
         if not self._ws_callback_attached:
             stream = getattr(self.app.state, "clob_stream", None)
             add_cb = getattr(stream, "add_snapshot_callback", None)
@@ -2126,7 +2240,7 @@ class AutonomousRuntime:
                 self._ws_callback_attached = True
 
     async def stop(self) -> None:
-        for task_attr in ("_task", "_metar_task", "_orderbook_archive_task"):
+        for task_attr in ("_task", "_metar_task", "_orderbook_archive_task", "_stall_watchdog_task"):
             task = getattr(self, task_attr, None)
             if task is not None and not task.done():
                 task.cancel()
@@ -2181,3 +2295,13 @@ class AutonomousRuntime:
                 raise
             except Exception:
                 logger.exception("AutonomousRuntime orderbook Parquet snapshot loop failed")
+
+    async def _stall_watchdog_loop(self, interval_seconds: float) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self.check_cycle_stall_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("AutonomousRuntime stall watchdog loop failed")

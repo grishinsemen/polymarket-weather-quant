@@ -1528,3 +1528,121 @@ def test_terminal_views_expose_no_edge_wn3_summary_and_market_mean_without_mutat
     assert 9.0 <= xray.ensemble_fan.market_mean <= 11.5
 
 
+# ---------------------------------------------------------------------------
+# 8. Cycle Stage Stall Watchdog (non-invasive warning + Telegram alert)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stall_watchdog_warns_and_alerts_without_aborting_slow_feed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a feed stage stalls past threshold, watchdog must log WARNING + Telegram alert without cutting off the feed."""
+    import logging
+
+    t0 = datetime(2026, 12, 26, 19, 0, tzinfo=timezone.utc)
+    clock = VirtualClock(t0)
+    db = Database(str(tmp_path / "watchdog.db"))
+    await db.initialize()
+    try:
+        katl = get_station("KATL")
+        assert katl is not None
+        ev = _make_event(katl, date(2026, 12, 27), "ev-katl-stall")
+        await db.upsert_weather_event(ev)
+
+        archive = ParquetArchiveStore(str(tmp_path / "arch"))
+        alerts: list[dict[str, Any]] = []
+
+        class _FakeBot:
+            async def notify_runtime_alert(self, **kwargs: Any) -> bool:
+                alerts.append(kwargs)
+                return True
+
+        app = FastAPI()
+        app.state.db = db
+        app.state.clock = clock
+        app.state.archive_store = archive
+        app.state.telegram_bot = _FakeBot()
+
+        rt = AutonomousRuntime(
+            app,
+            stall_watchdog_threshold_seconds=0.05,
+            stall_watchdog_poll_seconds=0.02,
+            stall_watchdog_repeat_seconds=60.0,
+        )
+
+        release_mos = asyncio.Event()
+        entered_mos = asyncio.Event()
+
+        class _FakeFetcher:
+            async def fetch_ensemble(self, *, station: Any, event_id: str, local_date: Any = None) -> EnsembleSnapshot:
+                return _rich_ensemble(
+                    station,
+                    event_id=event_id,
+                    start_utc=t0 - timedelta(hours=12),
+                    fetched_at_utc=t0,
+                    ingested_at_utc=t0,
+                )
+
+        class _SlowMosHub:
+            async def enrich_ensemble_for_dates(
+                self, snap: EnsembleSnapshot, station: Any, target_dates: Any, *, primary_date: Any
+            ) -> EnsembleSnapshot:
+                entered_mos.set()
+                await release_mos.wait()
+                meta = dict(snap.metadata or {})
+                meta["slow_mos_marker"] = "completed"
+                return snap.model_copy(update={"metadata": meta})
+
+        with caplog.at_level(logging.WARNING):
+            fetch_task = asyncio.create_task(
+                rt._ensure_event_ensemble(
+                    ev,
+                    _FakeFetcher(),  # type: ignore[arg-type]
+                    archive,
+                    t0,
+                    mos_hub=_SlowMosHub(),  # type: ignore[arg-type]
+                    allow_network_fetch=True,
+                    allow_enrichment=True,
+                )
+            )
+            await asyncio.wait_for(entered_mos.wait(), timeout=2.0)
+
+            # Before threshold: not stalled yet
+            res_early = await rt.check_cycle_stall_once()
+            assert res_early["stage"] == "mos_hub:KATL"
+
+            # Wait past 50ms threshold -> must alert ONCE with exact stage & station
+            await asyncio.sleep(0.08)
+            res_stalled = await rt.check_cycle_stall_once()
+            assert res_stalled["stalled"] is True
+            assert res_stalled["alerted"] is True
+            assert res_stalled["stage"] == "mos_hub:KATL"
+            assert len(alerts) == 1
+            assert alerts[0]["alert_code"] == "CYCLE_STAGE_STALL"
+            assert "mos_hub:KATL" in alerts[0]["summary"]
+            assert any("[STALL WATCHDOG]" in r.message and "mos_hub:KATL" in r.message for r in caplog.records)
+
+            # Immediate repeat check must be deduplicated (no spam)
+            res_dedup = await rt.check_cycle_stall_once()
+            assert res_dedup["stalled"] is True
+            assert res_dedup["alerted"] is False
+            assert len(alerts) == 1
+
+            # Feed MUST NOT be cancelled/aborted: once unblocked, enrichment finishes intact
+            release_mos.set()
+            snap_out = await fetch_task
+            assert snap_out is not None
+            assert (snap_out.metadata or {}).get("slow_mos_marker") == "completed"
+
+            # Clearing stage after stall logs recovery and resets state
+            rt._set_cycle_stage(None)
+            assert any("Recovered from stage=mos_hub:KATL" in r.message for r in caplog.records)
+            res_after = await rt.check_cycle_stall_once()
+            assert res_after["stalled"] is False
+            assert res_after["stage"] is None
+    finally:
+        await db.close()
+
+
+
